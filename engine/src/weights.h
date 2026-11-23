@@ -97,7 +97,9 @@ class Weights {
   // device as they are (LinearGg), the value-head order of the GDN tensors undone (ssm_out: its activation is
   // permuted instead, LinearGg::vtiled), the small tensors as BF16 (ssm_alpha / ssm_beta decoded and rounded), the
   // embedding table decoded to BF16 in pinned host memory. cfg: the HF config.json the GGUF must match.
-  void plan_gguf(const SafeTensors& gg, const SafeTensors& cfg, Pool& dev, Pool& host);
+  // fp4_head / head_pool as plan's: an NVFP4 copy of the lm_head for the draft model, made at load from its blocks.
+  void plan_gguf(const SafeTensors& gg, const SafeTensors& cfg, Pool& dev, Pool& host, bool fp4_head = false,
+                 Pool* head_pool = nullptr);
   bool gguf = false;
   LinearGg lm_head_g;  // (gguf)
   // Reads the checkpoints into the committed pools.
@@ -128,7 +130,8 @@ class Weights {
     const LinearFp8* from8 = nullptr;  // (q4) the source is this FP8 layer on the device, not BF16 (fp4_from_fp8)
     bool f32 = false;  // per-channel scales (BF16 or F32, [out] or [out][1]) stored as f32
     // GGUF (load_gguf): 1 blocks tiled on the device, 2 F32 -> BF16 on the device, 3 blocks decoded to BF16 (on the
-    // device, or in pinned host memory: the embedding).
+    // device, or in pinned host memory: the embedding), 4 blocks decoded and quantized to NVFP4 (q4, the lm_head's
+    // copy for the draft model).
     int gg = 0;
     int gg_v0 = -1;   // >= 0: the rows from gg_v0 on are value heads in the tiled order (undone here)
     int gg_fx = 0;    // F32: 1 x - 1 (a zero-centred norm stored as 1 + w), 2 log(-x) (ssm_a = -exp(A_log))
@@ -171,6 +174,7 @@ class Weights {
   void gg_job(const SafeTensors& gg, const std::string& name, Pool& pool, const void** dst, int kind, int v0 = -1,
               int fx = 0);
   void gg_linear(const SafeTensors& gg, const std::string& name, Pool& dev, LinearGg& l, int v0 = -1);
+  float gg_amax(const Job& j, cudaStream_t s);  // the largest |value| of a block tensor (kind 4)
   void load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur, size_t stage_bytes, void*& dtmp,
                  cudaStream_t s);
 };

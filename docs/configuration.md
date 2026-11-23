@@ -539,7 +539,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | Variable | Meaning |
 | --- | --- |
 | `Q27_PROFILE=1` | GPU time per operation, also inside CUDA graphs (`Engine.profile_dump()`) |
-| `Q27_GGUF=/path/model.gguf` | Experimental (static): take the text model's weights from a GGUF file of Qwen3.8-27B (llama.cpp's `qwen35` export, e.g. unsloth's `UD-Q4_K_XL`; block types Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS) instead of the model directory, whose `config.json`, `generation_config.json` and vision tower are still used. The GEMMs run on the blocks as they are, with q8_1 activations as llama.cpp's. No speculative decoding yet |
+| `Q27_GGUF=/path/model.gguf` | Experimental (static): take the text model's weights from a GGUF file of Qwen3.8-27B (llama.cpp's `qwen35` export, e.g. unsloth's `UD-Q4_K_XL`; block types Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS) instead of the model directory, whose `config.json`, `generation_config.json` and vision tower are still used. The GEMMs run on the blocks as they are, with q8_1 activations as llama.cpp's. With a draft model, an NVFP4 copy of the GGUF's `lm_head` is made at load for it (with the draft vocabulary, in load-time scratch only) |
 | `Q27_NO_GRAPH=1` / `Q27_NO_PDL=1` / `Q27_NO_SKINNY=1` | Disable CUDA graphs / programmatic dependent launch / the skinny GEMMs |
 | `Q27_SKINNY_CHECK=1` | Compare the skinny GEMMs with the prefill GEMMs and log the difference |
 | `Q27_SKINNY_EXACT=1` | Split K for every row count as decode did before v0.6.2 (2 waves rounded up; a row's result stays independent of M) |

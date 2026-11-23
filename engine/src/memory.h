@@ -33,6 +33,8 @@ class Pool {
   // Places the planned regions at `base` instead: memory of another committed pool that is unused while these are
   // (not owned; e.g. load-time scratch in the KV pool before the first request).
   void commit_at(void* base);
+  // Frees an owned, plainly committed pool (load-time scratch); the planned regions are then gone.
+  void free_owned();
   void* base() const { return base_; }
   template <class T>
   T* at(size_t offset) const {

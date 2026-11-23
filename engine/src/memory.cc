@@ -151,6 +151,12 @@ void Pool::commit() {
     Q27_CUDA(cudaMalloc(&base_, size_));
 }
 
+void Pool::free_owned() {
+  if (!base_ || !owned_ || host_ || !chunks_.empty()) return;
+  Q27_CUDA(cudaFree(base_));
+  base_ = nullptr;
+}
+
 void Pool::commit_at(void* base) {
   Q27_CHECK(!base_ && base, "pool " + name_ + ": commit_at");
   base_ = base, owned_ = false;

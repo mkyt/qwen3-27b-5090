@@ -823,6 +823,22 @@ void silu_mul_quant_q8_1(const float* gate, const float* up, int64_t ld, int T, 
   Q27_CUDA(cudaGetLastError());
 }
 
+namespace {
+__global__ void amax_bf16_kernel(const bf16* x, int64_t n, unsigned* out) {
+  float m = 0.f;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x)
+    m = fmaxf(m, fabsf(__bfloat162float(x[i])));
+  for (int o = 16; o; o /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  if (threadIdx.x % 32 == 0) atomicMax(out, __float_as_uint(m));  // (non-negative floats order as their bits)
+}
+}  // namespace
+
+void amax_bf16(const bf16* x, int64_t n, unsigned* out, cudaStream_t s) {
+  if (n == 0) return;
+  amax_bf16_kernel<<<1024, 256, 0, s>>>(x, n, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void dequant_fp8_rows(const uint8_t* w, const float* scale, int rows, int K, bf16* out, cudaStream_t s) {
   Q27_CHECK(K % 16 == 0, "dequant_fp8_rows: K must be a multiple of 16");
   if (rows == 0) return;

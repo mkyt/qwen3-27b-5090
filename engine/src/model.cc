@@ -54,10 +54,10 @@ Model::Model(const Options& opt) : opt_(opt) {
   const bool draft_vocab = !opt.draft_dir.empty() && !env_path("Q27_DRAFT_VOCAB").empty();
   if (const std::string gg = env_path("Q27_GGUF"); !gg.empty()) {
     // (config.json, generation_config.json and the vision tower still come from model_dir)
-    Q27_CHECK(opt.draft_dir.empty(), "Q27_GGUF: speculative decoding with GGUF weights is not supported yet");
     gg_ckpt_ = std::make_unique<SafeTensors>(gg);
     Q27_CHECK(gg_ckpt_->gguf(), "Q27_GGUF must name a .gguf file");
-    w_.plan_gguf(*gg_ckpt_, *ckpt_, dev_weights_, host_weights_);
+    w_.plan_gguf(*gg_ckpt_, *ckpt_, dev_weights_, host_weights_, !opt.draft_dir.empty(),
+                 draft_vocab ? &load_tmp_ : nullptr);
   } else {
     w_.plan(*ckpt_, lm_ckpt_.get(), dev_weights_, host_weights_, !opt.draft_dir.empty(),
             draft_vocab ? &load_tmp_ : nullptr);
@@ -254,8 +254,12 @@ Model::Model(const Options& opt) : opt_(opt) {
   for (Pool* p : {&dev_weights_, &host_weights_, &kv_, &state_, &act_, &host_mm_}) p->commit();
   log("pools allocated in %.2f s", since(t_commit));
   if (load_tmp_.size()) {
-    Q27_CHECK(load_tmp_.size() <= kv_.size(), "the KV pool is smaller than the load-time scratch");
-    load_tmp_.commit_at(kv_.base());
+    if (load_tmp_.size() <= kv_.size()) {
+      load_tmp_.commit_at(kv_.base());
+    } else {  // (a small KV pool, e.g. a test's: an allocation of its own, freed after the load)
+      log("load-time scratch: %.2f GiB of its own (larger than the KV pool)", load_tmp_.size() / double(1 << 30));
+      load_tmp_.commit();
+    }
   }
   log("kv pool: %d pages (%d tokens), max_tokens %d%s", pool_pages, pool_pages * kPageTokens, opt_.max_tokens,
       cache_on_ ? "" : " (prefix cache off)");
@@ -382,6 +386,8 @@ Model::Model(const Options& opt) : opt_(opt) {
     if (load_tmp_.size()) {  // (the copy was in the KV pool: nothing reads it from here on)
       Q27_CHECK(draft_->has_vocab(), "the draft vocabulary was not loaded");
       w_.lm_head.w = nullptr, w_.lm_head.sf = nullptr;
+      Q27_CUDA(cudaStreamSynchronize(s_));
+      load_tmp_.free_owned();
     }
   }
   reset();

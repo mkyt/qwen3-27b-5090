@@ -437,7 +437,8 @@ void Weights::gg_linear(const SafeTensors& gg, const std::string& name, Pool& de
   gg_job(gg, name, dev, reinterpret_cast<const void**>(&l.w), 1, v0);
 }
 
-void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors& ckpt, Pool& dev, Pool& host) {
+void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors& ckpt, Pool& dev, Pool& host, bool fp4_head,
+                        Pool* head_pool) {
   using namespace dims;
   const Json& cfg = ckpt.config().has("text_config") ? ckpt.config()["text_config"] : ckpt.config();
   Q27_CHECK(cfg["hidden_size"].as_int() == kHidden && cfg["num_hidden_layers"].as_int() == kLayers &&
@@ -493,8 +494,54 @@ void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors& ckpt, Pool& de
   bf("output_norm.weight", &final_norm, 2, -1, 1);
   gg_linear(gg, "output.weight", dev, lm_head_g);
   Q27_CHECK(lm_head_g.out == kVocab, "output.weight: unexpected vocabulary");
+  if (fp4_head) {  // (as fp4_from_bf16, from the decoded blocks)
+    Pool& hp = head_pool ? *head_pool : dev;
+    LinearFp4& l = lm_head;
+    l.out = kVocab, l.in = kHidden, l.in_scale = kBf16InScale;
+    const size_t off = hp.add("output.weight (NVFP4 at load)", size_t(l.out) * l.in / 2);
+    const size_t soff = hp.add("output.weight scales (NVFP4 at load)", size_t(sf_bytes(l.out, l.in / 16)));
+    Job j{&gg, "output.weight", &hp, off};
+    j.gg = 4, j.q4 = &l, j.q8_scale = soff;
+    jobs_.push_back(std::move(j));
+    ptrs_.push_back({reinterpret_cast<const void**>(&l.w), {&hp, off}});
+    ptrs_.push_back({reinterpret_cast<const void**>(&l.sf), {&hp, soff}});
+    log("lm_head: GGUF blocks (and an NVFP4 copy at load for the draft model%s)",
+        head_pool ? "'s vocabulary head" : "");
+  }
   gg_job(gg, "token_embd.weight", host, reinterpret_cast<const void**>(&embed), 3);
   log("text model: GGUF blocks (%s)", m.has("general.name") ? m["general.name"].as_str().c_str() : "unnamed");
+}
+
+float Weights::gg_amax(const Job& j, cudaStream_t s) {
+  const SafeTensors& gg = *j.src;
+  const auto& info = gg.info(j.name);
+  const int64_t rows = info.shape[0], cols = info.shape[1], rb = info.row_bytes;
+  constexpr size_t kBuf = 64 << 20;
+  const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(int64_t(kBuf) / rb, int64_t(kBuf) / (cols * 2)));
+  void *host = nullptr, *raw = nullptr, *dec = nullptr;
+  unsigned* top = nullptr;
+  Q27_CUDA(cudaHostAlloc(&host, kBuf, cudaHostAllocDefault));
+  Q27_CUDA(cudaMalloc(&raw, kBuf));
+  Q27_CUDA(cudaMalloc(&dec, kBuf));
+  Q27_CUDA(cudaMalloc(&top, 4));
+  Q27_CUDA(cudaMemsetAsync(top, 0, 4, s));
+  for (int64_t r0 = 0; r0 < rows; r0 += chunk) {
+    const int64_t n = std::min(chunk, rows - r0);
+    Q27_CUDA(cudaStreamSynchronize(s));  // (host is reused)
+    gg.read_range(j.name, r0 * rb, n * rb, host);
+    Q27_CUDA(cudaMemcpyAsync(raw, host, size_t(n * rb), cudaMemcpyHostToDevice, s));
+    gg_dequant(GgType(info.ggml), static_cast<uint8_t*>(raw), int(n), int(cols), rb, static_cast<bf16*>(dec), s);
+    amax_bf16(static_cast<bf16*>(dec), n * cols, top, s);
+  }
+  unsigned bits = 0;
+  Q27_CUDA(cudaMemcpyAsync(&bits, top, 4, cudaMemcpyDeviceToHost, s));
+  Q27_CUDA(cudaStreamSynchronize(s));
+  for (void* p : {raw, dec, static_cast<void*>(top)}) Q27_CUDA(cudaFree(p));
+  Q27_CUDA(cudaFreeHost(host));
+  float v;
+  std::memcpy(&v, &bits, 4);
+  Q27_CHECK(std::isfinite(v), j.name + ": not finite");
+  return v;
 }
 
 void Weights::load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur, size_t stage_bytes, void*& dtmp,
@@ -527,9 +574,10 @@ void Weights::load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur,
   const int64_t rb = info.row_bytes;
   const size_t half = stage_bytes / 2;  // (each temporary)
   int64_t chunk = int64_t(half) / rb;
-  if (j.gg == 3) chunk = std::min<int64_t>(chunk, int64_t(half) / (cols * 2));
-  chunk = std::max<int64_t>(16, chunk / 16 * 16);
-  Q27_CHECK(size_t(chunk * rb) <= half && (j.gg != 3 || size_t(chunk * cols * 2) <= half), j.name + ": rows too long");
+  if (j.gg >= 3) chunk = std::min<int64_t>(chunk, int64_t(half) / (cols * 2));
+  const int64_t align = j.gg == 4 ? 128 : 16;  // (NVFP4 scale factors of rows r0.. start at sf_bytes(r0): r0 % 128 == 0)
+  chunk = std::max<int64_t>(align, chunk / align * align);
+  Q27_CHECK(size_t(chunk * rb) <= half && (j.gg < 3 || size_t(chunk * cols * 2) <= half), j.name + ": rows too long");
   if (!dtmp) Q27_CUDA(cudaMalloc(&dtmp, stage_bytes));
   uint8_t* raw = static_cast<uint8_t*>(dtmp);
   bf16* dec = reinterpret_cast<bf16*>(raw + half);
@@ -549,6 +597,10 @@ void Weights::load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur,
     Q27_CUDA(cudaMemcpyAsync(raw, st, size_t(n * rb), cudaMemcpyHostToDevice, s));
     if (j.gg == 1) {
       gg_tile(raw, type, int(n), int(cols), rb, reinterpret_cast<uint8_t*>(dst) + gg_tiled_bytes(type, r0, cols), s);
+    } else if (j.gg == 4) {
+      gg_dequant(type, raw, int(n), int(cols), rb, dec, s);
+      quant_fp4_weight(dec, int(n), int(cols), j.q4->w_scale2, reinterpret_cast<uint8_t*>(dst) + r0 * cols / 2,
+                       j.pool->at<uint8_t>(j.q8_scale) + sf_bytes(r0, cols / 16), s);
     } else {
       gg_dequant(type, raw, int(n), int(cols), rb, dec, s);
       Q27_CUDA(cudaMemcpyAsync(reinterpret_cast<bf16*>(dst) + r0 * cols, dec, size_t(n * cols) * 2,
@@ -647,7 +699,9 @@ void Weights::load(cudaStream_t s) {
     if (j.q4) {
       // (an FP8 source: its rows' largest values are 448 times their scales)
       float amax = 0.f;
-      if (j.from8) {
+      if (j.gg == 4) {
+        amax = gg_amax(j, s);
+      } else if (j.from8) {
         const std::string sname = j.name.substr(0, j.name.size() - 7) + ".weight_scale";  // (j.name: <prefix>.weight)
         for (float v : read_scales(*j.src, sname)) amax = std::max(amax, 448.f * std::fabs(v));
       } else {
