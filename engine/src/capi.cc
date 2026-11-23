@@ -630,6 +630,14 @@ int q27t_rmsnorm_quant_q8_1(const float* x, const bf16* w, int T, float eps, flo
                                       reinterpret_cast<float*>(ds)}, ts());
   });
 }
+int q27t_gg_tile(const uint8_t* src, int type, int rows, int K, int64_t src_row_bytes, uint8_t* dst) {
+  return kernel([&] { gg_tile(src, GgType(type), rows, K, src_row_bytes, dst, ts()); });
+}
+int64_t q27t_gg_tiled_bytes(int type, int64_t N, int64_t K) { return gg_tiled_bytes(GgType(type), N, K); }
+int q27t_skinny_gg(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
+                   float beta, float* d, void* ws, size_t ws_bytes) {
+  return kernel([&] { skinny_gg(GgType(type), M, N, K, a, ds, w, c, beta, d, ws, ws_bytes, ts()); });
+}
 int q27t_dequant_fp8_rows(const uint8_t* w, const float* scale, int rows, int K, bf16* out) {
   return kernel([&] { dequant_fp8_rows(w, scale, rows, K, out, ts()); });
 }
@@ -668,6 +676,28 @@ int q27t_bench_gemm(int fp4, int many, int M, int N, int K, const uint8_t* a, co
       else skinny_fp8(M, N, K, a, wi, AlphaSegments::one(1.f), nullptr, 0.f, d, ws, ws_bytes, ts());
     };
     for (int i = 0; i < std::max(nbuf, iters); i++) run(i);  // warm-up (clocks, L2 state)
+    Q27_CUDA(cudaEventRecord(e0, ts()));
+    for (int i = 0; i < iters; i++) run(i);
+    Q27_CUDA(cudaEventRecord(e1, ts()));
+    Q27_CUDA(cudaEventSynchronize(e1));
+    float ms = 0;
+    Q27_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+    *us = 1000.f * ms / iters;
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+  });
+}
+// The same for skinny_gg (tiled GGUF weights, nbuf copies w_stride bytes apart).
+int q27t_bench_gg(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, int64_t w_stride,
+                  int nbuf, int iters, float* d, void* ws, size_t ws_bytes, float* us) {
+  return kernel([&] {
+    cudaEvent_t e0, e1;
+    Q27_CUDA(cudaEventCreate(&e0));
+    Q27_CUDA(cudaEventCreate(&e1));
+    auto run = [&](int i) {
+      skinny_gg(GgType(type), M, N, K, a, ds, w + (i % nbuf) * w_stride, nullptr, 0.f, d, ws, ws_bytes, ts());
+    };
+    for (int i = 0; i < std::max(nbuf, iters); i++) run(i);
     Q27_CUDA(cudaEventRecord(e0, ts()));
     for (int i = 0; i < iters; i++) run(i);
     Q27_CUDA(cudaEventRecord(e1, ts()));

@@ -291,6 +291,33 @@ void skinny_fp4_scaled(int M, int N, int K, const uint8_t* a, const uint8_t* a_s
 void skinny_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha, const float* c, float beta, float* d,
                  void* ws, size_t ws_bytes, cudaStream_t s);
 
+// ---------------------------------------------------------------- GGUF block weights (gguf.cu, Phase G)
+
+// The ggml types of the supported blocks (their ggml type ids).
+enum class GgType : int { kQ8_0 = 8, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ4NL = 20, kIQ4XS = 23 };
+bool gg_supported(int ggml_type);
+// Bytes of a row's 256 values in the tiled layout (gguf.cu): Q6_K / Q3_K padded to words, Q8_0 / IQ4_NL with the
+// 8 blocks' scales first.
+__host__ __device__ constexpr int gg_unit_bytes(GgType t) {
+  return t == GgType::kQ3K ? 112 : t == GgType::kQ4K ? 144 : t == GgType::kQ5K ? 176 : t == GgType::kQ6K ? 212
+       : t == GgType::kQ8_0 ? 272 : t == GgType::kIQ4NL ? 144 : 136;
+}
+// Bytes of 256 values in the GGUF file.
+__host__ __device__ constexpr int gg_source_bytes(GgType t) {
+  return t == GgType::kQ3K ? 110 : t == GgType::kQ4K ? 144 : t == GgType::kQ5K ? 176 : t == GgType::kQ6K ? 210
+       : t == GgType::kQ8_0 ? 8 * 34 : t == GgType::kIQ4NL ? 8 * 18 : 136;
+}
+int64_t gg_tiled_bytes(GgType t, int64_t N, int64_t K);
+// GGUF rows [rows][K] (src_row_bytes apart, on the device) into the tiled layout at dst (rows a multiple of 16:
+// rows r0.. of a larger matrix go to dst + gg_tiled_bytes(t, r0, K) for r0 a multiple of 16).
+void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_bytes, uint8_t* dst, cudaStream_t s);
+// D[M][N] = A . W^T (+ beta * C) for M = 1..64 q8_1 tokens (a [M][K] int8, ds [M][K / 32], kernels.h QuantOut::kQ8_1)
+// and tiled GGUF weights w [N][K] (N a multiple of 16, K of 256). The K split depends on (N, K) only (gg_splits): a
+// token's outputs do not depend on M. ws: the splits' partials, gg_splits(N, K) * M * N floats.
+void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
+               float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s);
+int gg_splits(int N, int K);
+
 // W4A4x2 for the lm_head (skinny_a4x2.cu): d = alpha * (x0 + x1) . W^T with the two NVFP4 terms of quant_fp4x2
 // (q [2 M][K / 2], q_sf [2 M][K / 16] row-major; row 2 tok + term) x NVFP4 weights [N][K] (skinny_fp4's layout);
 // alpha = input_scale * the weight's global scale; M = 1..64, N a multiple of 128, K of 256.

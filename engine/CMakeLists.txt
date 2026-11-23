@@ -38,6 +38,7 @@ add_library(q27 SHARED
   src/gemm_mma.cu
   src/skinny.cu
   src/skinny_a4x2.cu
+  src/gguf.cu
   src/gdn.cu
   src/attention.cu
   src/sampling.cu
