@@ -4,7 +4,7 @@ Plain PyTorch, fp32 by default, written for clarity rather than speed. Layers ar
 checkpoint on each forward (the dequantized model does not fit in RAM or VRAM), so it runs on the CPU
 for short prompts and on the GPU for long ones.
 
-Numerics follow the checkpoint: NVFP4 W4A4 (MLP, lm_head) and FP8 W8A8 (GDN / attention projections)
+Numerics follow the checkpoint (a GGUF: block weights with q8_1 activations, as llama.cpp; gguf.py): NVFP4 W4A4 (MLP, lm_head) and FP8 W8A8 (GDN / attention projections)
 with activation quantization emulated (`act_quant=True`), BF16 for the rest. The NVFP4 lm_head takes its
 activations in two terms, as the engine does by default (W4A4x2; `head_terms=1`: W4A4, the checkpoint's own
 numerics and Q27_LM_HEAD_A4X2=0). Turning `act_quant` off
@@ -170,7 +170,7 @@ class Qwen38Reference:
         self.act_quant = act_quant
         self.head_terms = head_terms
         self.act_terms = act_terms  # of every other NVFP4 linear's activations (2: the engine's Q27_ACT_A4X2=1)
-        self.kv_dtype = kv_dtype  # "bf16" | "fp8" (e4m3, scale 1.0, as stored by the engines) | "fp32"
+        self.kv_dtype = kv_dtype  # "bf16" | "fp8" (e4m3, scale 1.0, as stored by the engines) | "fp32" | "f16" | "q8_0"
         self.state_dtype = state_dtype  # storage precision of the GDN state between calls
         self.gdn = gdn  # "chunked" | "recurrent"
         self.attn_block = 512  # queries per attention block (bounds the scores buffer)
@@ -196,8 +196,11 @@ class Qwen38Reference:
         T = x.shape[0]
         qkv = self._linear(f"{p}.in_proj_qkv")(x)  # [T, conv_dim]
         z = self._linear(f"{p}.in_proj_z")(x).view(T, cfg.v_heads, cfg.v_dim)
-        b = x.float() @ self.ckpt.bf16_weight(f"{p}.in_proj_b", self.device).float().T  # BF16, no activation quant
-        a = x.float() @ self.ckpt.bf16_weight(f"{p}.in_proj_a", self.device).float().T
+        if getattr(self.ckpt, "gdn_ab_quantized", False):  # GGUF Q8_0 blocks: q8_1 activations, as llama.cpp
+            b, a = self._linear(f"{p}.in_proj_b")(x).float(), self._linear(f"{p}.in_proj_a")(x).float()
+        else:
+            b = x.float() @ self.ckpt.bf16_weight(f"{p}.in_proj_b", self.device).float().T  # BF16, no activation quant
+            a = x.float() @ self.ckpt.bf16_weight(f"{p}.in_proj_a", self.device).float().T
 
         # Causal depthwise conv over [previous conv_k-1 inputs, this call's inputs], then SiLU.
         prev = st.conv.get(i, torch.zeros(cfg.conv_dim, cfg.conv_k - 1, device=self.device))
@@ -230,6 +233,11 @@ class Qwen38Reference:
             return quant_act_nvfp4(t, torch.ones((), device=t.device))
         if self.kv_dtype == "bf16":
             return t.to(torch.bfloat16).float()
+        if self.kv_dtype == "f16":
+            return t.to(torch.float16).float()
+        if self.kv_dtype == "q8_0":  # llama.cpp's KV q8_0: 32-dim blocks, d = amax / 127 in f16
+            from .quant import quant_act_q8_1
+            return quant_act_q8_1(t)
         return t
 
     def attn_layer(self, i, x, st: SeqState, cos, sin):
@@ -266,6 +274,8 @@ class Qwen38Reference:
 
     # --- whole model ------------------------------------------------------
     def embed(self, ids):
+        if hasattr(self.ckpt, "embed_rows"):  # GGUF: decode only the rows used (the table is block-quantized)
+            return self.ckpt.embed_rows(ids, self.device)
         if not hasattr(self, "_embed"):
             self._embed = self._get(f"{LM}.embed_tokens.weight")  # BF16, 2.4 GiB; kept after first use
         return self._embed[ids.to(self.device)].float()

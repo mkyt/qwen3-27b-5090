@@ -19,6 +19,8 @@ BF16 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")  # the o
 # The gdnfp4 weight profile as published: scripts/build-gdnfp4.sh + scripts/export_gdnfp4.py (the GDN projections in
 # NVFP4, the rest as TARGET). The serve default; scripts/download-weights.sh fetches it.
 GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41e25")
+# A GGUF (Phase G): llama.cpp blocks, read by reference/qwen27b/gguf.py (repo, revision, file).
+GGUF_Q4KXL = ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-UD-Q4_K_XL.gguf")
 
 
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
@@ -38,6 +40,14 @@ def snapshot(repo: str, rev: str) -> pathlib.Path:
     if not path.is_dir():
         raise FileNotFoundError(f"{repo}@{rev} is not in {HF_HUB} (scripts/download-weights.sh)")
     return path
+
+
+def gguf_file(repo: str, rev: str, name: str) -> pathlib.Path:
+    """A GGUF file of a pinned revision: the local copy (cache/weights/<repo>/<rev>/<name>) or the HF cache."""
+    for base in (LOCAL_COPIES / repo.replace("/", "--") / rev, HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / rev):
+        if (base / name).is_file():
+            return base / name
+    raise FileNotFoundError(f"{repo}@{rev}/{name} is not in {LOCAL_COPIES} or {HF_HUB}")
 
 
 def draft_snapshot(spec: str | None = None) -> pathlib.Path:

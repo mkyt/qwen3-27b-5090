@@ -66,7 +66,11 @@ def cmd_ref(args):
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.weights import BF16, QUASAR, TARGET, Checkpoint, snapshot
 
-    if args.model == "quasar":
+    if args.model == "gguf":
+        from qwen27b.gguf import GGUFCheckpoint
+        from qwen27b.paths import GGUF_Q4KXL, gguf_file
+        ckpt = GGUFCheckpoint(args.gguf or gguf_file(*GGUF_Q4KXL), snapshot(*BF16))
+    elif args.model == "quasar":
         ckpt = Checkpoint(snapshot(*QUASAR), lm_head_from=Checkpoint(snapshot(*TARGET)))
     else:
         ckpt = Checkpoint(snapshot(*(BF16 if args.model == "bf16" else TARGET)))
@@ -188,9 +192,10 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--device", default="cpu")
     p.add_argument("--max-len", type=int, default=0, help="skip longer prompts (CPU runs)")
-    p.add_argument("--kv-dtype", default="bf16", choices=["fp32", "bf16", "fp8", "nvfp4"])
-    p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16"],
-                   help="checkpoint (quasar: allfp4 candidate, bf16: the original)")
+    p.add_argument("--kv-dtype", default="bf16", choices=["fp32", "bf16", "fp8", "nvfp4", "f16", "q8_0"])
+    p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16", "gguf"],
+                   help="checkpoint (quasar: allfp4 candidate, bf16: the original, gguf: unsloth UD-Q4_K_XL or --gguf)")
+    p.add_argument("--gguf", help="a GGUF file for --model gguf (default: the pinned UD-Q4_K_XL)")
     p.add_argument("--no-act-quant", action="store_true")
     p.add_argument("--lm-head-terms", type=int, default=2, choices=[1, 2],
                    help="terms of an NVFP4 lm_head's activations (2: the engine's default, 1: W4A4)")

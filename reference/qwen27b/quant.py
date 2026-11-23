@@ -10,6 +10,10 @@ NVFP4 (MLP, lm_head; W4A4):
   Activations are quantized per 16 elements at run time the way FlashInfer's fp4_quantize does:
   gs = 1 / input_scale, sf = e4m3(gs * amax / 6), q = rne_e2m1(x * gs / sf), x' = q * sf / gs.
 
+GGUF blocks (Phase G; gguf.py decodes the weights): activations in q8_1 as llama.cpp's CUDA backend
+  quantizes them for every block-quantized matrix product: per 32 elements d = amax / 127,
+  q = round(x / d) (halves away from zero), x' = q * f16(d).
+
 FP8 (GDN and attention projections; W8A8, per tensor):
   weight        e4m3  [out, in],  weight_scale f32 [],  input_scale f32 []
   W = weight * weight_scale;  x' = e4m3(x / input_scale) * input_scale
@@ -76,6 +80,20 @@ def quant_act_nvfp4_terms(x: torch.Tensor, input_scale: torch.Tensor, terms: int
     return out
 
 
+Q8_1_BLOCK = 32
+
+
+def quant_act_q8_1(x: torch.Tensor) -> torch.Tensor:
+    """Fake-quantize activations [..., k] (k % 32 == 0) to q8_1 and back, in fp32 (quantize_q8_1 in ggml-cuda)."""
+    shape = x.shape
+    xb = x.to(torch.float32).reshape(*shape[:-1], -1, Q8_1_BLOCK)
+    d = xb.abs().amax(-1, keepdim=True) / 127.0
+    safe = torch.where(d != 0, d, torch.ones_like(d))
+    s = xb / safe
+    q = torch.where(d != 0, torch.sign(s) * torch.floor(s.abs() + 0.5), torch.zeros_like(s))  # roundf
+    return (q * d.to(torch.float16).float()).reshape(shape)
+
+
 def dequant_fp8(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
     return weight.to(torch.float32) * weight_scale.to(torch.float32)
 
@@ -88,7 +106,7 @@ def quant_act_fp8(x: torch.Tensor, input_scale: torch.Tensor) -> torch.Tensor:
 class QLinear:
     """y = x @ W^T with the checkpoint's weight format and (optionally) its activation quantization.
 
-    kind: "nvfp4" | "fp8" | "bf16". Weights are dequantized once to `dtype` on `device`.
+    kind: "nvfp4" | "fp8" | "q8_1" (GGUF blocks) | "bf16". Weights are dequantized once to `dtype` on `device`.
     """
 
     def __init__(self, kind, weight, input_scale=None, act_quant=True, act_terms=1):
@@ -96,7 +114,7 @@ class QLinear:
         self.act_terms = act_terms  # nvfp4: terms of the activation (quant_act_nvfp4_terms)
         self.weight = weight  # dequantized [out, in]
         self.input_scale = input_scale
-        self.act_quant = act_quant and input_scale is not None
+        self.act_quant = act_quant and (input_scale is not None or kind == "q8_1")
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if self.act_quant:
@@ -104,4 +122,6 @@ class QLinear:
                 x = quant_act_nvfp4_terms(x, self.input_scale, self.act_terms)
             elif self.kind == "fp8":
                 x = quant_act_fp8(x, self.input_scale)
+            elif self.kind == "q8_1":
+                x = quant_act_q8_1(x)
         return x.to(self.weight.dtype) @ self.weight.T
