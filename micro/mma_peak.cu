@@ -6,6 +6,7 @@
 //   mxfp8  mma.sync m16n8k32  kind::mxf8f6f4 block_scale 1X e4m3 x e4m3, ue8m0 scales of 1 -> f32
 //          (same products as fp8; NInfer's note: the block-scaled form avoids the half-rate FP32 accumulation)
 //   nvfp4  mma.sync m16n8k64  kind::mxf4nvf4 block_scale 4X e2m1 x e2m1, ue4m3 scales -> f32 (MLP, lm_head)
+//   s8     mma.sync m16n8k32  s8 x s8 -> s32                  (GGUF weights with q8_1 activations, llama.cpp's mmq)
 //   f16f32 mma.sync m16n8k16  f16 x f16 -> f32                (reference for f16f16)
 //   f16f16 mma.sync m16n8k16  f16 x f16 -> f16 accumulators   (candidate for the GDN chunk products)
 // The f16 kinds multiply 1.0 by (+1, -1) pairs so the f16 accumulators stay at 0 without zero products.
@@ -106,9 +107,31 @@ __global__ void __launch_bounds__(256) mma_loop_f16(uint32_t seed, long iters, f
   if (s == 1234.5f) out[threadIdx.x] = s;
 }
 
+// s8 x s8 -> s32. Operands are 0x01 and 0xff (+1 / -1) so the s32 accumulators stay small.
+__global__ void __launch_bounds__(256) mma_loop_s8(uint32_t seed, long iters, float* out) {
+  const uint32_t one = 0x01010101u, pm = 0xff01ff01u;
+  uint32_t a[4] = {one, one ^ (seed & 1), one, one};
+  uint32_t b[2] = {pm, pm};
+  int d[kAcc][4] = {};
+  for (long i = 0; i < iters; ++i) {
+#pragma unroll
+    for (int k = 0; k < kAcc; ++k)
+      asm volatile(
+          "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+          "{%0,%1,%2,%3};"
+          : "+r"(d[k][0]), "+r"(d[k][1]), "+r"(d[k][2]), "+r"(d[k][3])
+          : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  }
+  int s = 0;
+#pragma unroll
+  for (int k = 0; k < kAcc; ++k) s += d[k][0] + d[k][1] + d[k][2] + d[k][3];
+  if (s == 12345) out[threadIdx.x] = float(s);
+}
+
 template <int kKind>
 static void launch(int blocks, int threads, uint32_t seed, long iters, float* out) {
-  if constexpr (kKind == 4) mma_loop_f16<false><<<blocks, threads>>>(seed, iters, out);
+  if constexpr (kKind == 6) mma_loop_s8<<<blocks, threads>>>(seed, iters, out);
+  else if constexpr (kKind == 4) mma_loop_f16<false><<<blocks, threads>>>(seed, iters, out);
   else if constexpr (kKind == 5) mma_loop_f16<true><<<blocks, threads>>>(seed, iters, out);
   else mma_loop<kKind><<<blocks, threads>>>(seed, iters, out);
 }
@@ -149,6 +172,7 @@ int main(int argc, char** argv) {
   if (want("fp8")) run<1>("fp8", 2.0 * 16 * 8 * 32, seconds);
   if (want("mxfp8")) run<3>("mxfp8", 2.0 * 16 * 8 * 32, seconds);
   if (want("nvfp4")) run<2>("nvfp4", 2.0 * 16 * 8 * 64, seconds);
+  if (want("s8")) run<6>("s8", 2.0 * 16 * 8 * 32, seconds);
   if (want("f16f32")) run<4>("f16f32", 2.0 * 16 * 8 * 16, seconds);
   if (want("f16f16")) run<5>("f16f16", 2.0 * 16 * 8 * 16, seconds);
   return 0;
