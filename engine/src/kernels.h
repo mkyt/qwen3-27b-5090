@@ -123,8 +123,10 @@ struct SeqLanes {
 // Quantized copy of an activation for the next GEMM (written by the op that produces it).
 // kFp8Row: FP8 with a scale per row (token) from its absolute maximum (amax / 448: the dynamic per-token
 // quantization of compressed-tensors FP8 checkpoints), written to `scale`; in_scale is not used.
+// kQ8_1 (GGUF weights, q8_1.cuh): int8 codes [T][D] in q, `scale` the float2 pairs (d, d * sum q) per 32
+// elements, [T][D / 32].
 struct QuantOut {
-  enum Kind : int { kNone = 0, kFp8 = 1, kFp4 = 2, kFp8Row = 3 };
+  enum Kind : int { kNone = 0, kFp8 = 1, kFp4 = 2, kFp8Row = 3, kQ8_1 = 4 };
   Kind kind = kNone;
   float in_scale = 1.f;
   uint8_t* q = nullptr;   // fp8 [T][D] / packed e2m1 [T][D/2]
@@ -175,6 +177,11 @@ void quant_fp8_rows(const float* x, int64_t ld, int T, int K, uint8_t* q, float*
 // The same of silu(gate) * up ([T][I], gate / up rows ld floats apart): the down GEMM's input of an FP8 MLP.
 void silu_mul_quant_fp8_rows(const float* gate, const float* up, int64_t ld, int T, int I, uint8_t* q, float* scale,
                              cudaStream_t s);
+// q8_1 (QuantOut::kQ8_1) of x [T][K] (rows ld floats apart, K a multiple of 32): q [T][K] int8, ds [T][K / 32].
+void quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds, cudaStream_t s);
+// The same of silu(gate) * up (gate / up rows ld floats apart): the down GEMM's input of a GGUF MLP.
+void silu_mul_quant_q8_1(const float* gate, const float* up, int64_t ld, int T, int I, int8_t* q, float2* ds,
+                         cudaStream_t s);
 // out[r][k] = BF16(e4m3 w[r][k] * scale[r]) for an FP8 weight with per-row (output channel) scales: the input of
 // quant_fp4_weight for an NVFP4 copy (the draft model's view of an FP8 lm_head).
 void dequant_fp8_rows(const uint8_t* w, const float* scale, int rows, int K, bf16* out, cudaStream_t s);

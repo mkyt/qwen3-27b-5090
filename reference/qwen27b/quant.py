@@ -90,7 +90,9 @@ def quant_act_q8_1(x: torch.Tensor) -> torch.Tensor:
     d = xb.abs().amax(-1, keepdim=True) / 127.0
     safe = torch.where(d != 0, d, torch.ones_like(d))
     s = xb / safe
-    q = torch.where(d != 0, torch.sign(s) * torch.floor(s.abs() + 0.5), torch.zeros_like(s))  # roundf
+    r = torch.trunc(s)  # roundf: halves away from zero (s - trunc(s) is exact)
+    r = r + torch.where((s - r).abs() >= 0.5, torch.sign(s), torch.zeros_like(s))
+    q = torch.where(d != 0, r, torch.zeros_like(s))
     return (q * d.to(torch.float16).float()).reshape(shape)
 
 

@@ -12,6 +12,7 @@
 #include "kernels.h"
 #include "launch.cuh"
 #include "mma.cuh"
+#include "q8_1.cuh"
 
 namespace q27 {
 namespace {
@@ -310,12 +311,40 @@ __global__ void rmsnorm_quant_kernel(const float* x, const bf16* w, float eps, f
       quant_block16_x2(v, qo.in_scale, t, kb, D, qo.q, qo.sf, qo.row2);
     else
       quant_block16(v, qo.in_scale, t, kb, D, qo.q, qo.sf);
+  } else if (qo.kind == QuantOut::kQ8_1) {
+    quant_q8_1_16(v, reinterpret_cast<int8_t*>(qo.q) + int64_t(t) * D + kb * 16,
+                  reinterpret_cast<float2*>(qo.scale) + int64_t(t) * (D / kQ8Block) + kb / 2, kb % 2 == 0);
   } else if (qo.kind == QuantOut::kFp8) {
     uint32_t packed[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int j = 0; j < 16; j++) packed[j / 4] |= uint32_t(to_fp8(v[j], qo.in_scale)) << (8 * (j % 4));
     *reinterpret_cast<uint4*>(qo.q + int64_t(t) * D + kb * 16) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
   }
+}
+
+// q8_1 of x (kSilu: of silu(x) * up), one thread per 16 elements (pairs of lanes per block of 32).
+template <bool kSilu>
+__global__ void quant_q8_1_kernel(const float* x, const float* up, int64_t ld, int T, int K, int8_t* q, float2* ds) {
+  pdl_trigger();
+  pdl_wait();
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;  // (K / 16 even: pairs never straddle rows)
+  const int per_row = K / 16;
+  const bool live = i < int64_t(T) * per_row;
+  const int64_t row = live ? i / per_row : 0;
+  const int h = live ? int(i % per_row) : 0;
+  float v[16] = {};
+  if (live) {
+    load16(x + row * ld + h * 16, v);
+    if constexpr (kSilu) {
+      float u[16];
+      load16(up + row * ld + h * 16, u);
+#pragma unroll
+      for (int j = 0; j < 16; j++) v[j] = v[j] / (1.f + expf(-v[j])) * u[j];
+    }
+  }
+  // (every lane takes part in the shuffles; a dead lane's pair is dead too)
+  quant_q8_1_16(v, live ? q + row * K + h * 16 : nullptr, live ? ds + row * (K / kQ8Block) + h / 2 : nullptr,
+                h % 2 == 0);
 }
 
 // Dynamic per-row FP8 of x (kSilu: of silu(x) * up): block per row, the row's maximum first (the second pass
@@ -757,6 +786,24 @@ void silu_mul_quant_fp8_rows(const float* gate, const float* up, int64_t ld, int
   Q27_CHECK(I % 16 == 0 && ld % 4 == 0, "silu_mul_quant_fp8_rows: I must be a multiple of 16");
   if (T == 0) return;
   launch_pdl(quant_fp8_rows_kernel<true>, dim3(T), dim3(256), 0, s, gate, up, ld, I, q, scale);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds, cudaStream_t s) {
+  if (T == 0) return;
+  Q27_CHECK(K % kQ8Block == 0 && ld % 4 == 0, "quant_q8_1: K must be a multiple of 32");
+  const int64_t n = int64_t(T) * (K / 16);
+  launch_pdl(quant_q8_1_kernel<false>, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, x,
+             static_cast<const float*>(nullptr), ld, T, K, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void silu_mul_quant_q8_1(const float* gate, const float* up, int64_t ld, int T, int I, int8_t* q, float2* ds,
+                         cudaStream_t s) {
+  if (T == 0) return;
+  Q27_CHECK(I % kQ8Block == 0 && ld % 4 == 0, "silu_mul_quant_q8_1: I must be a multiple of 32");
+  const int64_t n = int64_t(T) * (I / 16);
+  launch_pdl(quant_q8_1_kernel<true>, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, gate, up, ld, T, I, q, ds);
   Q27_CUDA(cudaGetLastError());
 }
 

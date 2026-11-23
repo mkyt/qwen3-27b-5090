@@ -251,3 +251,53 @@ def test_norm_linear_bf16_pair_fused_is_bit_identical(monkeypatch):
         a0, b0 = run(T, False)
         a1, b1 = run(T, True)
         assert torch.equal(a0, a1) and torch.equal(b0, b1), T
+
+
+# ---------------------------------------------------------------- q8_1 (GGUF activations, Phase G)
+
+def q8_1_values(q, ds):
+    """Dequantized q8_1 rows: codes [T][K] int8 times d [T][K / 32]."""
+    return q.float().cpu() * ds[..., 0].cpu().repeat_interleave(32, -1)
+
+
+@pytest.mark.parametrize("K", [5120, 6144, 17408])
+def test_quant_q8_1_matches_reference(K):
+    from qwen27b.quant import quant_act_q8_1
+    T = 13
+    x = torch.randn(T, K + 64, device=dev) * torch.logspace(-3, 2, T, device=dev)[:, None]
+    x[2, :32] = 0  # an all-zero block
+    x[4, 32:64] = torch.arange(32, device=dev) - 15.5  # halves: codes at x.5 multiples of d
+    q = torch.empty(T, K, dtype=torch.int8, device=dev)
+    ds = torch.empty(T, K // 32, 2, device=dev)
+    call("q27t_quant_q8_1", x, K + 64, T, K, q, ds)  # (rows K + 64 floats apart)
+    ref = quant_act_q8_1(x[:, :K].cpu())
+    torch.testing.assert_close(q8_1_values(q, ds), ref, rtol=0, atol=0)
+    sums = q.float().cpu().view(T, -1, 32).sum(-1)
+    torch.testing.assert_close(ds[..., 1].cpu(), ds[..., 0].cpu() * sums, rtol=0, atol=0)
+    assert (ds[2, 0] == 0).all() and (q[2, :32] == 0).all()
+
+
+def test_rmsnorm_quant_q8_1():
+    from qwen27b.quant import quant_act_q8_1
+    T = 5
+    x = torch.randn(T, 5120, device=dev) * 3
+    w = (torch.randn(5120, device=dev) * 0.1).bfloat16()
+    out = torch.empty_like(x)
+    q = torch.empty(T, 5120, dtype=torch.int8, device=dev)
+    ds = torch.empty(T, 160, 2, device=dev)
+    call("q27t_rmsnorm_quant_q8_1", x, w, T, 1e-6, out, q, ds)
+    torch.testing.assert_close(q8_1_values(q, ds), quant_act_q8_1(out.cpu()), rtol=0, atol=0)
+
+
+def test_silu_mul_quant_q8_1():
+    T, I = 9, 17408
+    gu = torch.randn(T, 2 * I, device=dev) * 2
+    q = torch.empty(T, I, dtype=torch.int8, device=dev)
+    ds = torch.empty(T, I // 32, 2, device=dev)
+    call("q27t_silu_mul_quant_q8_1", gu, gu[:, I:], 2 * I, T, I, q, ds)
+    h = torch.empty(T, I, device=dev)
+    for t in range(T):
+        call("q27t_silu_mul", gu[t], gu[t, I:], I, h[t])
+    q2, ds2 = torch.empty_like(q), torch.empty_like(ds)
+    call("q27t_quant_q8_1", h, I, T, I, q2, ds2)
+    assert torch.equal(q, q2) and torch.equal(ds, ds2)

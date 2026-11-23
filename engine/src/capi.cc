@@ -618,6 +618,18 @@ int q27t_silu_mul_quant_fp8_rows(const float* g, const float* u, int64_t ld, int
 int q27t_rmsnorm_quant_rows(const float* x, const bf16* w, int T, float eps, float* out, uint8_t* q, float* scale) {
   return kernel([&] { rmsnorm_quant(x, w, T, eps, out, {QuantOut::kFp8Row, 1.f, q, nullptr, scale}, ts()); });
 }
+int q27t_quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds) {
+  return kernel([&] { quant_q8_1(x, ld, T, K, q, ds, ts()); });
+}
+int q27t_silu_mul_quant_q8_1(const float* g, const float* u, int64_t ld, int T, int I, int8_t* q, float2* ds) {
+  return kernel([&] { silu_mul_quant_q8_1(g, u, ld, T, I, q, ds, ts()); });
+}
+int q27t_rmsnorm_quant_q8_1(const float* x, const bf16* w, int T, float eps, float* out, int8_t* q, float2* ds) {
+  return kernel([&] {
+    rmsnorm_quant(x, w, T, eps, out, {QuantOut::kQ8_1, 1.f, reinterpret_cast<uint8_t*>(q), nullptr,
+                                      reinterpret_cast<float*>(ds)}, ts());
+  });
+}
 int q27t_dequant_fp8_rows(const uint8_t* w, const float* scale, int rows, int K, bf16* out) {
   return kernel([&] { dequant_fp8_rows(w, scale, rows, K, out, ts()); });
 }
