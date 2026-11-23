@@ -180,6 +180,9 @@ void silu_mul_quant_fp8_rows(const float* gate, const float* up, int64_t ld, int
 // q8_1 (QuantOut::kQ8_1) of x [T][K] (rows ld floats apart, K a multiple of 32): q [T][K] int8, ds [T][K / 32].
 void quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds, cudaStream_t s);
 // The same of silu(gate) * up (gate / up rows ld floats apart): the down GEMM's input of a GGUF MLP.
+// The same of the GDN output (48 value heads of 128, grouped order) in llama.cpp's tiled head order (head j * 16 + g
+// of the output is grouped head g * 3 + j): the input of a GGUF ssm_out, whose columns are in that order.
+void quant_q8_1_vtiled(const float* x, int64_t ld, int T, int8_t* q, float2* ds, cudaStream_t s);
 void silu_mul_quant_q8_1(const float* gate, const float* up, int64_t ld, int T, int I, int8_t* q, float2* ds,
                          cudaStream_t s);
 // out[r][k] = BF16(e4m3 w[r][k] * scale[r]) for an FP8 weight with per-row (output channel) scales: the input of
@@ -317,6 +320,9 @@ void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_b
 void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s);
 int gg_splits(int N, int K);
+// GGUF rows [rows][K] as in the file (src_row_bytes apart; src and out may be mapped host memory) decoded to BF16:
+// s * q - m as ggml dequantizes, rounded.
+void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s);
 // The same for any number of tokens (prefill): 128 x 128 tiles, no K split (a token's outputs do not depend on M
 // either, but differ from skinny_gg's where that splits K). c may alias d.
 void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,

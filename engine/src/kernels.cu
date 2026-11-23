@@ -322,8 +322,9 @@ __global__ void rmsnorm_quant_kernel(const float* x, const bf16* w, float eps, f
   }
 }
 
-// q8_1 of x (kSilu: of silu(x) * up), one thread per 16 elements (pairs of lanes per block of 32).
-template <bool kSilu>
+// q8_1 of x (kSilu: of silu(x) * up), one thread per 16 elements (pairs of lanes per block of 32). kVtiled: the
+// output's 128-element heads are the input's in llama.cpp's tiled order (quant_q8_1_vtiled).
+template <bool kSilu, bool kVtiled = false>
 __global__ void quant_q8_1_kernel(const float* x, const float* up, int64_t ld, int T, int K, int8_t* q, float2* ds) {
   pdl_trigger();
   pdl_wait();
@@ -334,7 +335,12 @@ __global__ void quant_q8_1_kernel(const float* x, const float* up, int64_t ld, i
   const int h = live ? int(i % per_row) : 0;
   float v[16] = {};
   if (live) {
-    load16(x + row * ld + h * 16, v);
+    int col = h * 16;
+    if constexpr (kVtiled) {  // output head P = j * 16 + g reads grouped head g * 3 + j
+      const int P = col / 128;
+      col = ((P % 16) * 3 + P / 16) * 128 + col % 128;
+    }
+    load16(x + row * ld + col, v);
     if constexpr (kSilu) {
       float u[16];
       load16(up + row * ld + h * 16, u);
@@ -794,6 +800,16 @@ void quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds,
   Q27_CHECK(K % kQ8Block == 0 && ld % 4 == 0, "quant_q8_1: K must be a multiple of 32");
   const int64_t n = int64_t(T) * (K / 16);
   launch_pdl(quant_q8_1_kernel<false>, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, x,
+             static_cast<const float*>(nullptr), ld, T, K, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void quant_q8_1_vtiled(const float* x, int64_t ld, int T, int8_t* q, float2* ds, cudaStream_t s) {
+  if (T == 0) return;
+  constexpr int K = 48 * 128;
+  Q27_CHECK(ld % 4 == 0, "quant_q8_1_vtiled: unaligned rows");
+  const int64_t n = int64_t(T) * (K / 16);
+  launch_pdl(quant_q8_1_kernel<false, true>, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, x,
              static_cast<const float*>(nullptr), ld, T, K, q, ds);
   Q27_CUDA(cudaGetLastError());
 }

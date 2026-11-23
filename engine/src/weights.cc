@@ -284,6 +284,10 @@ LinearQ fuseq(const LinearQ& a, const LinearQ& b, const LinearQ& c) {
 void Weights::fuse() {
   auto one8 = [](LinearFp8& l) { l.alpha = AlphaSegments::one(l.w_scales ? 1.f : l.in_scale * l.w_scale); };
   auto one4 = [](LinearFp4& l) { l.alpha = AlphaSegments::one(l.in_scale * l.w_scale2); };
+  if (gguf) {  // (no alphas, no fused projections; an NVFP4 lm_head copy for the draft model if any)
+    if (lm_head.w) one4(lm_head);
+    return;
+  }
   auto oneq = [&](LinearQ& l) { l.fp4 ? one4(l.f4) : one8(l.f8); };
   for (int i = 0; i < dims::kLayers; i++) {
     auto& L = layers[i];
@@ -386,6 +390,175 @@ void Weights::plan(const SafeTensors& ckpt, const SafeTensors* lm_ckpt, Pool& de
   tensor(ckpt, kLM + ".embed_tokens.weight", host, reinterpret_cast<const void**>(&embed));
 }
 
+namespace {
+// The source row of row r of a tensor whose rows from v0 on are 48 value heads in llama.cpp's tiled order (head
+// j * 16 + g of the file is grouped head g * 3 + j; v0 < 0: none).
+int64_t gg_src_row(int64_t r, int64_t rows, int v0) {
+  using namespace dims;
+  if (v0 < 0 || r < v0) return r;
+  const int64_t hd = (rows - v0) / kVHeads, rr = r - v0, h = rr / hd;
+  const int64_t per = kVHeads / kKHeads;
+  return v0 + ((h % per) * kKHeads + h / per) * hd + rr % hd;
+}
+}  // namespace
+
+void Weights::gg_job(const SafeTensors& gg, const std::string& name, Pool& pool, const void** dst, int kind, int v0,
+                     int fx) {
+  const auto& info = gg.info(name);
+  const int64_t rows = info.shape.size() == 1 ? info.shape[0] : info.shape[0];
+  const int64_t cols = info.shape.size() == 1 ? 1 : info.shape[1];
+  Q27_CHECK(info.shape.size() <= 2 && rows > 0 && cols > 0, name + ": unexpected GGUF tensor shape");
+  if (v0 >= 0) Q27_CHECK(v0 < rows && (rows - v0) % dims::kVHeads == 0, name + ": unexpected value-head rows");
+  size_t bytes = 0;
+  if (kind == 1) {
+    Q27_CHECK(gg_supported(info.ggml) && rows % 16 == 0 && cols % 256 == 0, name + ": unsupported GGUF blocks");
+    bytes = size_t(gg_tiled_bytes(GgType(info.ggml), rows, cols));
+  } else if (kind == 2) {
+    Q27_CHECK(info.ggml == 0, name + ": expected F32");
+    bytes = size_t(rows * cols) * 2;
+  } else {
+    Q27_CHECK(gg_supported(info.ggml) && cols % 256 == 0, name + ": unsupported GGUF blocks");
+    bytes = size_t(rows * cols) * 2;
+  }
+  const size_t off = pool.add(name, bytes);
+  Job j{&gg, name, &pool, off};
+  j.gg = kind, j.gg_v0 = v0, j.gg_fx = fx;
+  jobs_.push_back(std::move(j));
+  ptrs_.push_back({dst, {&pool, off}});
+}
+
+void Weights::gg_linear(const SafeTensors& gg, const std::string& name, Pool& dev, LinearGg& l, int v0) {
+  const auto& info = gg.info(name);
+  Q27_CHECK(info.shape.size() == 2 && info.shape[0] <= INT32_MAX && info.shape[1] <= INT32_MAX,
+            name + ": expected a matrix");
+  l.type = GgType(info.ggml);
+  l.out = int(info.shape[0]);
+  l.in = int(info.shape[1]);
+  gg_job(gg, name, dev, reinterpret_cast<const void**>(&l.w), 1, v0);
+}
+
+void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors& ckpt, Pool& dev, Pool& host) {
+  using namespace dims;
+  const Json& cfg = ckpt.config().has("text_config") ? ckpt.config()["text_config"] : ckpt.config();
+  Q27_CHECK(cfg["hidden_size"].as_int() == kHidden && cfg["num_hidden_layers"].as_int() == kLayers &&
+                cfg["vocab_size"].as_int() == kVocab && cfg["intermediate_size"].as_int() == kInter,
+            "config.json does not match the dimensions this runtime is built for");
+  const Json& m = gg.gguf_meta();
+  Q27_CHECK(m.has("general.architecture") && m["general.architecture"].as_str() == "qwen35" &&
+                m.has("qwen35.embedding_length") && m["qwen35.embedding_length"].as_int() == kHidden &&
+                m.has("qwen35.block_count") && m["qwen35.block_count"].as_int() >= kLayers,
+            "the GGUF is not the Qwen3.8-27B text model (architecture qwen35, 5120 wide, 64 layers)");
+  gguf = true;
+  auto lin = [&](const std::string& name, LinearQ& l, int v0 = -1) {
+    l.gg = true;
+    gg_linear(gg, name, dev, l.g, v0);
+  };
+  auto bf = [&](const std::string& name, const bf16** dst, int kind, int v0 = -1, int fx = 0) {
+    gg_job(gg, name, dev, reinterpret_cast<const void**>(dst), kind, v0, fx);
+  };
+  const int v0 = 2 * kKHeads * kKDim;  // (q | k | v: the v rows / channels)
+  layers.resize(kLayers);
+  for (int i = 0; i < kLayers; i++) {
+    auto& L = layers[i];
+    const std::string b = "blk." + std::to_string(i) + ".";
+    bf(b + "attn_norm.weight", &L.in_norm, 2, -1, 1);
+    bf(b + "post_attention_norm.weight", &L.post_norm, 2, -1, 1);
+    if (is_attn(i)) {
+      lin(b + "attn_q.weight", L.attn.q);
+      lin(b + "attn_k.weight", L.attn.k);
+      lin(b + "attn_v.weight", L.attn.v);
+      lin(b + "attn_output.weight", L.attn.o);
+      bf(b + "attn_q_norm.weight", &L.attn.q_norm, 2, -1, 1);
+      bf(b + "attn_k_norm.weight", &L.attn.k_norm, 2, -1, 1);
+    } else {
+      auto& G = L.gdn;
+      lin(b + "attn_qkv.weight", G.qkv, v0);
+      lin(b + "attn_gate.weight", G.z, 0);
+      lin(b + "ssm_out.weight", G.out);
+      G.out.g.vtiled = true;
+      bf(b + "ssm_alpha.weight", &G.a, 3, 0);
+      bf(b + "ssm_beta.weight", &G.b, 3, 0);
+      bf(b + "ssm_a", &G.A_log, 2, 0, 2);
+      bf(b + "ssm_dt.bias", &G.dt_bias, 2, 0);
+      bf(b + "ssm_conv1d.weight", &G.conv, 2, v0);
+      bf(b + "ssm_norm.weight", &G.norm, 2);
+      Q27_CHECK(G.qkv.g.out == kConvDim && G.z.g.out == kVHeads * kVDim && G.out.g.in == kVHeads * kVDim,
+                b + ": unexpected GDN shapes");
+    }
+    gg_linear(gg, b + "ffn_gate.weight", dev, L.gate_g);
+    gg_linear(gg, b + "ffn_up.weight", dev, L.up_g);
+    gg_linear(gg, b + "ffn_down.weight", dev, L.down_g);
+    Q27_CHECK(L.gate_g.out == kInter && L.up_g.out == kInter && L.down_g.in == kInter, b + ": unexpected MLP shapes");
+  }
+  bf("output_norm.weight", &final_norm, 2, -1, 1);
+  gg_linear(gg, "output.weight", dev, lm_head_g);
+  Q27_CHECK(lm_head_g.out == kVocab, "output.weight: unexpected vocabulary");
+  gg_job(gg, "token_embd.weight", host, reinterpret_cast<const void**>(&embed), 3);
+  log("text model: GGUF blocks (%s)", m.has("general.name") ? m["general.name"].as_str().c_str() : "unnamed");
+}
+
+void Weights::load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur, size_t stage_bytes, void*& dtmp,
+                        cudaStream_t s) {
+  const SafeTensors& gg = *j.src;
+  const auto& info = gg.info(j.name);
+  const int64_t rows = info.shape[0], cols = info.shape.size() == 1 ? 1 : info.shape[1];
+  char* dst = j.pool->at<char>(j.offset);
+  if (j.gg == 2) {  // F32 -> (rows untiled, fx) -> BF16
+    std::vector<float> v(size_t(rows * cols));
+    gg.read(j.name, v.data());
+    std::vector<bf16> out(v.size());
+    for (int64_t r = 0; r < rows; r++)
+      for (int64_t c = 0; c < cols; c++) {
+        float x = v[size_t(gg_src_row(r, rows, j.gg_v0) * cols + c)];
+        if (j.gg_fx == 1) x -= 1.f;
+        if (j.gg_fx == 2) {
+          Q27_CHECK(x < 0.f, j.name + ": expected negative values");
+          x = std::log(-x);
+        }
+        out[size_t(r * cols + c)] = __float2bfloat16(x);
+      }
+    Q27_CUDA(cudaMemcpyAsync(dst, out.data(), out.size() * 2, cudaMemcpyHostToDevice, s));
+    Q27_CUDA(cudaStreamSynchronize(s));
+    return;
+  }
+  // Blocks: rows in chunks (multiples of 16) through the pinned staging buffers, read in the untiled order, copied to
+  // a device temporary, then tiled (1) or decoded (3: into a second temporary, then to dst) there. (Tiling straight
+  // from the mapped staging buffer reads the host a byte at a time: 0.23 GB/s.)
+  const int64_t rb = info.row_bytes;
+  const size_t half = stage_bytes / 2;  // (each temporary)
+  int64_t chunk = int64_t(half) / rb;
+  if (j.gg == 3) chunk = std::min<int64_t>(chunk, int64_t(half) / (cols * 2));
+  chunk = std::max<int64_t>(16, chunk / 16 * 16);
+  Q27_CHECK(size_t(chunk * rb) <= half && (j.gg != 3 || size_t(chunk * cols * 2) <= half), j.name + ": rows too long");
+  if (!dtmp) Q27_CUDA(cudaMalloc(&dtmp, stage_bytes));
+  uint8_t* raw = static_cast<uint8_t*>(dtmp);
+  bf16* dec = reinterpret_cast<bf16*>(raw + half);
+  const GgType type = GgType(info.ggml);
+  for (int64_t r0 = 0; r0 < rows; r0 += chunk) {
+    const int64_t n = std::min(chunk, rows - r0);
+    Q27_CUDA(cudaEventSynchronize(done[cur]));
+    char* st = static_cast<char*>(stage[cur]);
+    for (int64_t r = r0; r < r0 + n;) {  // runs of consecutive source rows
+      const int64_t src = gg_src_row(r, rows, j.gg_v0);
+      int64_t len = 1;
+      while (r + len < r0 + n && gg_src_row(r + len, rows, j.gg_v0) == src + len) len++;
+      gg.read_range(j.name, src * rb, len * rb, st + (r - r0) * rb);
+      r += len;
+    }
+    // (the temporaries are reused by the next chunk: the stream orders it after this one's kernels)
+    Q27_CUDA(cudaMemcpyAsync(raw, st, size_t(n * rb), cudaMemcpyHostToDevice, s));
+    if (j.gg == 1) {
+      gg_tile(raw, type, int(n), int(cols), rb, reinterpret_cast<uint8_t*>(dst) + gg_tiled_bytes(type, r0, cols), s);
+    } else {
+      gg_dequant(type, raw, int(n), int(cols), rb, dec, s);
+      Q27_CUDA(cudaMemcpyAsync(reinterpret_cast<bf16*>(dst) + r0 * cols, dec, size_t(n * cols) * 2,
+                               cudaMemcpyDefault, s));
+    }
+    Q27_CUDA(cudaEventRecord(done[cur], s));
+    cur ^= 1;
+  }
+}
+
 void Weights::plan_vision(const SafeTensors& ckpt, Pool& dev, Pool& host, VisionMode mode) {
   const Json& v = ckpt.config()["vision_config"];
   Q27_CHECK(v["hidden_size"].as_int() == vdims::kHidden && v["num_heads"].as_int() == vdims::kHeads &&
@@ -450,7 +623,7 @@ void Weights::load(cudaStream_t s) {
   }
   for (auto& j : jobs_) {
     const auto& info = j.src->info(j.name);
-    if (!j.dq.empty() || j.q8_rows || j.q4 || j.f32 || (j.sf_rows && !Prefetcher::fits(info.nbytes))) continue;
+    if (j.gg || !j.dq.empty() || j.q8_rows || j.q4 || j.f32 || (j.sf_rows && !Prefetcher::fits(info.nbytes))) continue;
     if (j.sf_rows) {
       plan.push_back({j.src, j.name, 0, info.nbytes, nullptr});
       continue;
@@ -499,12 +672,18 @@ void Weights::load(cudaStream_t s) {
   int cur = 0;
   size_t total = 0;
   void* q8_tmp = nullptr;  // (VISION=fp8: one BF16 matrix at a time)
+  void* gg_tmp = nullptr;  // (GGUF: the device side of a staged chunk)
   size_t q8_tmp_bytes = 0;
   for (auto& j : jobs_) {
     const SafeTensors& ckpt = *j.src;
     const auto& info = ckpt.info(j.name);
     if (!j.from8) total += size_t(info.nbytes);  // (an NVFP4 copy reads nothing)
     char* dst = j.pool->at<char>(j.offset);
+    if (j.gg) {
+      staging();
+      load_gguf(j, stage, done, cur, kStage, gg_tmp, s);
+      continue;
+    }
     if (j.f32) {  // per-channel scales -> f32
       const std::vector<float> v = read_scales(ckpt, j.name);
       Q27_CHECK(v.size() * 4 <= kStage, j.name + ": larger than the staging buffer");
@@ -622,6 +801,7 @@ void Weights::load(cudaStream_t s) {
   }
   Q27_CUDA(cudaStreamSynchronize(s));
   if (q8_tmp) Q27_CUDA(cudaFree(q8_tmp));
+  if (gg_tmp) Q27_CUDA(cudaFree(gg_tmp));
   for (int i = 0; i < 2; i++) {
     cudaEventDestroy(done[i]);
     if (stage[i]) cudaFreeHost(stage[i]);

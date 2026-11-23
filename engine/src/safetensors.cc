@@ -83,7 +83,150 @@ void pread_all(int fd, void* dst, int64_t len, int64_t off) {
   }
 }
 
+// ggml type id -> (values, bytes) per block; 0 for the types this runtime does not read.
+std::pair<int, int> ggml_block(int type) {
+  switch (type) {
+    case 0: return {1, 4};      // F32
+    case 1: return {1, 2};      // F16
+    case 30: return {1, 2};     // BF16
+    case 8: return {32, 34};    // Q8_0
+    case 20: return {32, 18};   // IQ4_NL
+    case 11: return {256, 110}; // Q3_K
+    case 12: return {256, 144}; // Q4_K
+    case 13: return {256, 176}; // Q5_K
+    case 14: return {256, 210}; // Q6_K
+    case 23: return {256, 136}; // IQ4_XS
+  }
+  return {0, 0};
+}
+
+// Sequential reads of a GGUF header through a window of the file.
+struct GgufCursor {
+  int fd;
+  int64_t size, pos = 0, base = 0;
+  std::vector<char> buf;
+  const char* take(int64_t n) {
+    Q27_CHECK(n >= 0 && n <= size - pos, "truncated GGUF header");
+    if (pos < base || pos + n > base + int64_t(buf.size())) {
+      base = pos;
+      buf.resize(size_t(std::min<int64_t>(std::max<int64_t>(n, 4 << 20), size - pos)));
+      pread_all(fd, buf.data(), int64_t(buf.size()), base);
+    }
+    const char* p = buf.data() + (pos - base);
+    pos += n;
+    return p;
+  }
+  template <class T>
+  T get() {
+    T v;
+    std::memcpy(&v, take(sizeof(T)), sizeof(T));
+    return v;
+  }
+  std::string str() {
+    const uint64_t n = get<uint64_t>();
+    Q27_CHECK(n < (1u << 30), "invalid GGUF string");
+    const char* p = take(int64_t(n));
+    return std::string(p, size_t(n));
+  }
+  // A value of GGUF type t (arrays are skipped: the result is null).
+  Json value(uint32_t t) {
+    Json j;
+    auto num = [&](double v) { j.kind = Json::Number, j.num = v; };
+    switch (t) {
+      case 0: num(get<uint8_t>()); break;
+      case 1: num(get<int8_t>()); break;
+      case 2: num(get<uint16_t>()); break;
+      case 3: num(get<int16_t>()); break;
+      case 4: num(get<uint32_t>()); break;
+      case 5: num(get<int32_t>()); break;
+      case 6: num(get<float>()); break;
+      case 7: j.kind = Json::Bool, j.b = get<uint8_t>() != 0; break;
+      case 8: j.kind = Json::String, j.str = str(); break;
+      case 9: {
+        const uint32_t et = get<uint32_t>();
+        const uint64_t n = get<uint64_t>();
+        static const int fixed[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+        Q27_CHECK(et <= 12 && et != 9, "invalid GGUF array type");
+        if (et == 8) {
+          for (uint64_t i = 0; i < n; i++) take(int64_t(get<uint64_t>()));
+        } else {
+          Q27_CHECK(n <= uint64_t(size), "invalid GGUF array");
+          for (uint64_t done = 0; done < n;) {  // (in pieces: the window holds a few MB)
+            const uint64_t k = std::min<uint64_t>(n - done, 1 << 20);
+            take(int64_t(k) * fixed[et]);
+            done += k;
+          }
+        }
+        break;
+      }
+      case 10: num(double(get<uint64_t>())); break;
+      case 11: num(double(get<int64_t>())); break;
+      case 12: num(get<double>()); break;
+      default: fail("invalid GGUF value type " + std::to_string(t));
+    }
+    return j;
+  }
+};
+
 }  // namespace
+
+void SafeTensors::open_gguf(const std::string& path) {
+  gguf_ = true;
+  meta_.kind = Json::Object;
+  const int fd = open_ro(path);
+  if (fd < 0) fail("cannot open " + path);
+  fds_.push_back(fd);
+  GgufCursor c{fd, file_size(fd)};
+  Q27_CHECK(std::memcmp(c.take(4), "GGUF", 4) == 0, path + ": not a GGUF file");
+  const uint32_t version = c.get<uint32_t>();
+  Q27_CHECK(version == 2 || version == 3, path + ": GGUF version " + std::to_string(version));
+  const uint64_t n_tensors = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
+  Q27_CHECK(n_tensors < (1u << 20) && n_kv < (1u << 20), path + ": invalid GGUF header");
+  for (uint64_t i = 0; i < n_kv; i++) {
+    std::string key = c.str();
+    Json v = c.value(c.get<uint32_t>());
+    if (v.kind != Json::Null) meta_.obj[key] = std::move(v);
+  }
+  struct Raw {
+    std::string name;
+    std::vector<int64_t> shape;
+    int type;
+    uint64_t offset;
+  };
+  std::vector<Raw> raw;
+  for (uint64_t i = 0; i < n_tensors; i++) {
+    Raw r;
+    r.name = c.str();
+    const uint32_t nd = c.get<uint32_t>();
+    Q27_CHECK(nd >= 1 && nd <= 4, path + ": invalid tensor rank: " + r.name);
+    for (uint32_t d = 0; d < nd; d++) r.shape.insert(r.shape.begin(), int64_t(c.get<uint64_t>()));
+    r.type = int(c.get<uint32_t>());
+    r.offset = c.get<uint64_t>();
+    raw.push_back(std::move(r));
+  }
+  int64_t align = 32;
+  if (meta_.has("general.alignment")) align = meta_["general.alignment"].as_int();
+  Q27_CHECK(align > 0 && align <= 65536, path + ": invalid alignment");
+  const int64_t data = (c.pos + align - 1) / align * align;
+  for (auto& r : raw) {
+    TensorInfo ti;
+    ti.dtype = "GGML";
+    ti.ggml = r.type;
+    ti.shape = r.shape;
+    ti.fd = fd;
+    ti.file_size = c.size;
+    const auto [bv, bb] = ggml_block(r.type);
+    const int64_t elements = ti.numel(), row = r.shape.back();
+    if (bv) {
+      Q27_CHECK(row % bv == 0, "GGUF tensor rows are not whole blocks: " + r.name);
+      ti.row_bytes = row / bv * bb;
+      ti.nbytes = row ? elements / row * ti.row_bytes : 0;
+    }  // (other types: listed, never read)
+    Q27_CHECK(r.offset <= uint64_t(c.size), "invalid GGUF tensor offset: " + r.name);
+    ti.offset = data + int64_t(r.offset);
+    Q27_CHECK(tensors_.emplace(r.name, std::move(ti)).second, "duplicate tensor: " + r.name);
+  }
+}
 
 int64_t TensorInfo::numel() const {
   int64_t n = 1;
@@ -98,6 +241,10 @@ int64_t TensorInfo::numel() const {
 
 SafeTensors::SafeTensors(const std::string& dir) : dir_(dir) {
   try {
+    if (dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0) {
+      open_gguf(dir);
+      return;
+    }
     config_ = Json::parse(slurp(dir + "/config.json"));
     std::vector<std::string> shards;
     std::ifstream idx(fs_path(dir + "/model.safetensors.index.json"));

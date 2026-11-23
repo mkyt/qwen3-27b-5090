@@ -263,13 +263,17 @@ class Model {
   // GEMM on the activation already quantized into aq_ / asf_ (out += when residual).
   void gemm_q(const char* what, const LinearFp8& l, int T, float* out, bool residual);
   void gemm_q(const char* what, const LinearFp4& l, int T, float* out, bool residual);
+  void gemm_q(const char* what, const LinearGg& l, int T, float* out, bool residual);
   void gemm_q(const char* what, const LinearQ& l, int T, float* out, bool residual) {
-    l.fp4 ? gemm_q(what, l.f4, T, out, residual) : gemm_q(what, l.f8, T, out, residual);
+    l.gg ? gemm_q(what, l.g, T, out, residual)
+         : l.fp4 ? gemm_q(what, l.f4, T, out, residual) : gemm_q(what, l.f8, T, out, residual);
   }
   QuantOut q8(float in_scale) const;  // quantize into aq_
   QuantOut q4(float in_scale, int T = 0) const;  // quantize into aq_ / asf_ (T > 0: in two terms under Q27_ACT_A4X2)
   QuantOut q8row() const;             // quantize into aq_ per token, the row scales into ascale_
+  QuantOut qg() const { return {QuantOut::kQ8_1, 1.f, aq_, nullptr, reinterpret_cast<float*>(ads_)}; }  // q8_1
   QuantOut qin(const LinearQ& l, int T = 0) const {
+    if (l.gg) return qg();
     if (!l.fp4) a2_row_ = 0;
     return l.fp4 ? q4(l.in_scale(), T) : l.dyn ? q8row() : q8(l.in_scale());
   }
@@ -280,6 +284,7 @@ class Model {
   // wrote aq_; NVFP4 ones quantize here).
   void quant_in(const LinearQ& l, const float* x, int T, int K);
   void mlp_fp8(const LayerWeights& L, int T);
+  void mlp_gg(const LayerWeights& L, int T);
   void mark(const char* label);  // start of an op (profiling only)
   void profile_collect(bool graph = false);  // after a step (graph: the replayed marks)
 
@@ -297,6 +302,7 @@ class Model {
   Options opt_;
   std::unique_ptr<SafeTensors> ckpt_;
   std::unique_ptr<SafeTensors> lm_ckpt_;  // Q27_LM_HEAD_CKPT: the NVFP4 lm_head of a BF16-lm_head model
+  std::unique_ptr<SafeTensors> gg_ckpt_;  // Q27_GGUF: the text model's weights from this GGUF file (Phase G)
   Budget vram_;                      // the VRAM budget (make_budget), for device_memory
   Pool dev_weights_{"weights"}, host_weights_{"embedding", true}, kv_{"kv"}, state_{"state"}, act_{"activations"},
       host_cache_{"state cache", true}, host_mm_{"image embeddings", true};
@@ -487,6 +493,7 @@ class Model {
   float *a_ = nullptr, *b_ = nullptr, *g_ = nullptr, *beta_ = nullptr;
   uint8_t *aq_ = nullptr, *asf_ = nullptr;
   float* ascale_ = nullptr;  // per-token scales of aq_ (FP8 layers with per-channel scales: Weights::dyn8)
+  float2* ads_ = nullptr;    // q8_1 block scales of aq_ (GGUF weights: Weights::gguf)
   int32_t* ids_ = nullptr;
   float* logits_ = nullptr;
   int32_t* topk_ids_ = nullptr;

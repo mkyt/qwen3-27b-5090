@@ -125,3 +125,30 @@ def test_gemm_gg_residual_in_place():
     want = plain + c
     call("q27t_gemm_gg", TYPE_IDS["IQ4_XS"], M, N, K, q, ds, w, c, 1.0, c)
     torch.testing.assert_close(c, want, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("name", TYPES)
+def test_gg_dequant_matches_reference(name):
+    """GGUF rows as in the file -> BF16 on the device: the reference decoders' values, rounded."""
+    N, K = 40, 768  # (rows need not be a multiple of 16)
+    raw = random_rows(name, N, K, seed=TYPE_IDS[name] + 7)
+    want = dequantize(raw, name).bfloat16()
+    out = torch.empty(N, K, dtype=torch.bfloat16, device=dev)
+    call("q27t_gg_dequant", TYPE_IDS[name], raw.to(dev), N, K, raw.shape[1], out)
+    got = out.cpu()
+    # (the decoders may differ in the last fp32 bit, s * q - m against d * sc * q - dmin * m: within a BF16 step)
+    torch.testing.assert_close(got.float(), want.float(), rtol=2 ** -7, atol=1e-6)
+    assert (got == want).float().mean() > 0.99
+
+
+def test_quant_q8_1_vtiled():
+    """The GDN output's value heads in llama.cpp's tiled order: head j * 16 + g = grouped head g * 3 + j."""
+    T = 5
+    x = torch.randn(T, 48 * 128, device=dev)
+    perm = [(P % 16) * 3 + P // 16 for P in range(48)]
+    xt = x.reshape(T, 48, 128)[:, perm].reshape(T, -1).contiguous()
+    q0, ds0 = q8_1(xt)
+    q = torch.empty_like(q0)
+    ds = torch.empty_like(ds0)
+    call("q27t_quant_q8_1_vtiled", x, 48 * 128, T, q, ds)
+    assert torch.equal(q, q0) and torch.equal(ds, ds0)

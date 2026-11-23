@@ -52,8 +52,16 @@ Model::Model(const Options& opt) : opt_(opt) {
     lm_ckpt_ = std::make_unique<SafeTensors>(lm);
   // (With a draft vocabulary the draft model reads the target's lm_head only to build its own head at load.)
   const bool draft_vocab = !opt.draft_dir.empty() && !env_path("Q27_DRAFT_VOCAB").empty();
-  w_.plan(*ckpt_, lm_ckpt_.get(), dev_weights_, host_weights_, !opt.draft_dir.empty(),
-          draft_vocab ? &load_tmp_ : nullptr);
+  if (const std::string gg = env_path("Q27_GGUF"); !gg.empty()) {
+    // (config.json, generation_config.json and the vision tower still come from model_dir)
+    Q27_CHECK(opt.draft_dir.empty(), "Q27_GGUF: speculative decoding with GGUF weights is not supported yet");
+    gg_ckpt_ = std::make_unique<SafeTensors>(gg);
+    Q27_CHECK(gg_ckpt_->gguf(), "Q27_GGUF must name a .gguf file");
+    w_.plan_gguf(*gg_ckpt_, *ckpt_, dev_weights_, host_weights_);
+  } else {
+    w_.plan(*ckpt_, lm_ckpt_.get(), dev_weights_, host_weights_, !opt.draft_dir.empty(),
+            draft_vocab ? &load_tmp_ : nullptr);
+  }
   if (w_.fp4_proj) log("GDN / attention projections: NVFP4");
   if (w_.dyn8) {
     int n = 0;
@@ -139,10 +147,11 @@ Model::Model(const Options& opt) : opt_(opt) {
     if (!strcmp(e, "all")) return 1;
     return atoi(e);
   }();
-  act_a4x2_ = a4x2 != 0;
+  act_a4x2_ = a4x2 != 0 && !w_.gguf;
   act_a4x2_small_ = a4x2 == 2;  // (2: decode / verify-sized GEMMs only)
   const int64_t Ta = !act_a4x2_ ? Tp : act_a4x2_small_ ? Tp + 2 * 128 : 2 * Tp;  // (2: second terms of <= 64 rows)
-  size_t o_aq = act_.add("act quant", size_t(Ta) * (w_.mlp8 ? kInter : std::max(kInter / 2, kHeads * kHeadDim)));
+  size_t o_aq = act_.add("act quant", size_t(Ta) * (w_.mlp8 || w_.gguf ? kInter : std::max(kInter / 2, kHeads * kHeadDim)));
+  size_t o_ads = w_.gguf ? act_.add("act q8_1 scales", size_t(Tp) * (kInter / 32) * sizeof(float2)) : 0;
   size_t o_asf = act_.add("act sf", size_t(sf_bytes(Ta, kInter / 16)));
   size_t o_asc = w_.dyn8 ? f32("act row scales", Tp) : 0;
   size_t o_ids = act_.add("ids", Tc * 4);
@@ -292,6 +301,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   beta_ = act_.at<float>(o_beta);
   aq_ = act_.at<uint8_t>(o_aq), asf_ = act_.at<uint8_t>(o_asf);
   if (w_.dyn8) ascale_ = act_.at<float>(o_asc);
+  if (w_.gguf) ads_ = act_.at<float2>(o_ads);
   ids_ = act_.at<int32_t>(o_ids);
   mpos_ = act_.at<int32_t>(o_mpos);
   if (opt.vision) {
@@ -858,6 +868,14 @@ QuantOut Model::q8row() const { return {QuantOut::kFp8Row, 1.f, aq_, nullptr, as
 // The input of an NVFP4 or per-token FP8 projection from fp32 rows (an FP8 one with a calibrated input scale was
 // quantized by the op that wrote x).
 void Model::quant_in(const LinearQ& l, const float* x, int T, int K) {
+  if (l.gg) {
+    mark("quant q8_1");
+    if (l.g.vtiled)
+      quant_q8_1_vtiled(x, K, T, reinterpret_cast<int8_t*>(aq_), ads_, s_);
+    else
+      quant_q8_1(x, K, T, K, reinterpret_cast<int8_t*>(aq_), ads_, s_);
+    return;
+  }
   if (l.dyn) {
     mark("quant fp8 rows");
     quant_fp8_rows(x, K, T, K, aq_, ascale_, s_);
@@ -945,13 +963,27 @@ void Model::gemm_q(const char* what, const LinearFp4& l, int T, float* out, bool
   gemm_fp4(T, l.out, l.in, aq_, asf_, l.w, l.sf, l.alpha.alpha[0], c, beta, out, s_);
 }
 
+// GGUF blocks on q8_1 activations (aq_ / ads_): skinny_gg up to 64 rows, gemm_gg beyond.
+void Model::gemm_q(const char* what, const LinearGg& l, int T, float* out, bool residual) {
+  mark(what);
+  if (skip("gemm")) return;
+  const float* c = residual ? out : nullptr;
+  const float beta = residual ? 1.f : 0.f;
+  const auto* a = reinterpret_cast<const int8_t*>(aq_);
+  if (T <= kSkinnyMaxM && skinny_)
+    skinny_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out, skinny_ws_, kSkinnyWsBytes, s_);
+  else
+    gemm_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out, s_);
+}
+
 // Up to 8 tokens (decode, speculative verify) run the fused projections (qkv|z, q|k|v, gate|up) on the
 // skinny path; their outputs are rows of the concatenation, so the parts are offsets with the fused
 // row stride. Larger chunks run the projections separately (the many-row GEMMs).
 // Fused projections (strided outputs: decode-style attention). A batched verify (up to 64 rows, Phase 7)
 // takes them too: its rows must run the GEMMs of a single sequence's verify (another shape splits K
 // differently).
-bool Model::fused(int T) const { return (batch_n_ ? kSpecBlock : T) <= kDecodeMaxT && skinny_; }
+// (GGUF weights: never; the parts are of different block types)
+bool Model::fused(int T) const { return !w_.gguf && (batch_n_ ? kSpecBlock : T) <= kDecodeMaxT && skinny_; }
 
 // Captured target features for the draft: the input of layer i is the output of layer i - 1.
 bf16* Model::cap_for(int i) const {
@@ -1111,6 +1143,10 @@ void Model::attn(int i, int T) {
 
 void Model::mlp(int i, int T) {
   const auto& L = w_.layers[i];
+  if (w_.gguf) {
+    mlp_gg(L, T);
+    return;
+  }
   if (L.mlp8) {
     mlp_fp8(L, T);
     return;
@@ -1176,6 +1212,17 @@ void Model::mlp_fp8(const LayerWeights& L, int T) {
   mark("mlp silu+quant");
   if (!skip("silu")) silu_mul_quant_fp8_rows(gate, up, ld, T, kInter, aq_, ascale_, s_);
   gemm_q("mlp down", L.down8, T, x_, true);
+}
+
+// A GGUF MLP: gate and up into big1_ / big2_ (fp32), silu(gate) * up as q8_1 for the down GEMM.
+void Model::mlp_gg(const LayerWeights& L, int T) {
+  mark("norm+quant");
+  if (!skip("norm")) rmsnorm_quant(x_, L.post_norm, T, kEps, nullptr, qg(), s_);
+  gemm_q("mlp gate", L.gate_g, T, big1_, false);
+  gemm_q("mlp up", L.up_g, T, big2_, false);
+  mark("mlp silu+quant");
+  if (!skip("silu")) silu_mul_quant_q8_1(big1_, big2_, kInter, T, kInter, reinterpret_cast<int8_t*>(aq_), ads_, s_);
+  gemm_q("mlp down", L.down_g, T, x_, true);
 }
 
 void Model::chunk(const int32_t* ids_dev, int T, bool advance) {
@@ -1309,6 +1356,11 @@ void Model::copy_hist(int32_t* dst, const int32_t* ids, int n) {
 
 void Model::logits(const float* x_rows, int rows) {
   mark("norm+quant");
+  if (w_.gguf) {
+    rmsnorm_quant(x_rows, w_.final_norm, rows, kEps, nullptr, qg(), s_);
+    gemm_q("lm_head", w_.lm_head_g, rows, logits_, false);
+    return;
+  }
   if (w_.lm_head8.w) {  // (an FP8 lm_head: lm_head is the draft model's NVFP4 copy)
     rmsnorm_quant(x_rows, w_.final_norm, rows, kEps, nullptr, q8row(), s_);
     gemm_q("lm_head", w_.lm_head8, rows, logits_, false);

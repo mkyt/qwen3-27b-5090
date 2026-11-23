@@ -402,6 +402,44 @@ void launch_type(const GgParams& p, dim3 grid, cudaStream_t s) {
   }
 }
 
+// ---------------------------------------------------------------- dequantization (load time)
+
+// One thread per (row, chunk of 256) of GGUF rows as in the file (src may be mapped host memory): the chunk's
+// blocks are rearranged into a unit (gg_tile's) in local memory, then decoded: s * q - m as ggml dequantizes, as
+// BF16 (out may be mapped host memory too).
+template <GgType kT>
+__global__ void gg_dequant_kernel(const uint8_t* src, int rows, int chunks, int64_t src_row_bytes, bf16* out) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= int64_t(rows) * chunks) return;
+  const int row = int(i / chunks), c = int(i % chunks);
+  constexpr int U = gg_unit_bytes(kT), S = gg_source_bytes(kT);
+  uint32_t words[U / 4];
+  uint8_t* d = reinterpret_cast<uint8_t*>(words);
+  const uint8_t* sp = src + row * src_row_bytes + int64_t(c) * S;
+  if constexpr (kT == GgType::kQ8_0 || kT == GgType::kIQ4NL) {
+    constexpr int bb = kT == GgType::kQ8_0 ? 34 : 18, nq = bb - 2;
+    for (int b = 0; b < 8; b++) {
+      d[2 * b] = sp[bb * b], d[2 * b + 1] = sp[bb * b + 1];
+      for (int j = 0; j < nq; j++) d[16 + nq * b + j] = sp[bb * b + 2 + j];
+    }
+  } else {
+    for (int j = 0; j < S; j++) d[j] = sp[j];
+    for (int j = S; j < U; j++) d[j] = 0;
+  }
+  bf16* o = out + int64_t(row) * chunks * kChunk + c * kChunk;
+  for (int u = 0; u < 8; u++)
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      const Frag f = decode<kT>(d, u, t);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int q0 = int(int8_t(f.w0 >> (8 * j))), q1 = int(int8_t(f.w1 >> (8 * j)));
+        o[32 * u + 4 * t + j] = __float2bfloat16(f.s0 * float(q0) - f.m);
+        o[32 * u + 16 + 4 * t + j] = __float2bfloat16(f.s1 * float(q1) - f.m);
+      }
+    }
+}
+
 // ---------------------------------------------------------------- many-token GEMM (prefill)
 //
 // A CTA owns 128 rows (8 groups of 16) x 128 tokens: 8 warps, 4 along the rows (32 each: two m16 tiles) x 2 along the
@@ -675,6 +713,22 @@ void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* 
     launch_pdl(gg_reduce_kernel, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, p);
     Q27_CUDA(cudaGetLastError());
   }
+}
+
+void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s) {
+  Q27_CHECK(K % kChunk == 0, "gg_dequant: K must be a multiple of 256");
+  const int chunks = K / kChunk;
+  const int64_t n = int64_t(rows) * chunks;
+  if (n == 0) return;
+  const dim3 g(unsigned((n + 127) / 128)), b(128);
+  switch (type) {
+#define Q27_GG_DQ(T) \
+  case T: gg_dequant_kernel<T><<<g, b, 0, s>>>(src, rows, chunks, src_row_bytes, out); break;
+    Q27_GG_DQ(GgType::kQ3K) Q27_GG_DQ(GgType::kQ4K) Q27_GG_DQ(GgType::kQ5K) Q27_GG_DQ(GgType::kQ6K)
+    Q27_GG_DQ(GgType::kQ8_0) Q27_GG_DQ(GgType::kIQ4NL) Q27_GG_DQ(GgType::kIQ4XS)
+#undef Q27_GG_DQ
+  }
+  Q27_CUDA(cudaGetLastError());
 }
 
 void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,

@@ -1,4 +1,7 @@
-// Reads tensors from a (sharded) safetensors checkpoint with pread, into caller-provided host memory.
+// Reads tensors from a (sharded) safetensors checkpoint with pread, into caller-provided host memory. A path ending
+// in ".gguf" opens a GGUF file (llama.cpp's format, v2 / v3) instead: its tensors by their GGUF names, dtype "GGML"
+// with the ggml type id in `ggml`, the shape row-major (the reverse of GGUF's), and no config.json (gguf_meta() has the
+// file's scalar metadata).
 #pragma once
 
 #include <map>
@@ -16,6 +19,8 @@ struct TensorInfo {
   int64_t offset = 0;           // absolute byte offset in the shard file
   int64_t nbytes = 0;
   int64_t file_size = 0;        // checked before a read; plans may use header-only files
+  int ggml = -1;                // GGUF: the ggml type id
+  int64_t row_bytes = 0;        // GGUF: bytes of a row (the last dimension) in its blocks
 
   int64_t numel() const;
 };
@@ -28,6 +33,8 @@ class SafeTensors {
   SafeTensors& operator=(const SafeTensors&) = delete;
 
   const Json& config() const { return config_; }
+  bool gguf() const { return gguf_; }
+  const Json& gguf_meta() const { return meta_; }
   bool has(const std::string& name) const { return tensors_.count(name) != 0; }
   const TensorInfo& info(const std::string& name) const;
   const std::map<std::string, TensorInfo>& tensors() const { return tensors_; }
@@ -40,6 +47,9 @@ class SafeTensors {
  private:
   std::string dir_;
   Json config_;
+  bool gguf_ = false;
+  Json meta_;  // GGUF: key -> number / string / bool (arrays are skipped)
+  void open_gguf(const std::string& path);
   std::vector<int> fds_;
   std::map<std::string, TensorInfo> tensors_;
 };

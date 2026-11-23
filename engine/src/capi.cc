@@ -637,6 +637,12 @@ int q27t_gemm_gg(int type, int M, int N, int K, const int8_t* a, const float2* d
                 float beta, float* d) {
   return kernel([&] { gemm_gg(GgType(type), M, N, K, a, ds, w, c, beta, d, ts()); });
 }
+int q27t_gg_dequant(int type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out) {
+  return kernel([&] { gg_dequant(GgType(type), src, rows, K, src_row_bytes, out, ts()); });
+}
+int q27t_quant_q8_1_vtiled(const float* x, int64_t ld, int T, int8_t* q, float2* ds) {
+  return kernel([&] { quant_q8_1_vtiled(x, ld, T, q, ds, ts()); });
+}
 int64_t q27t_gg_tiled_bytes(int type, int64_t N, int64_t K) { return gg_tiled_bytes(GgType(type), N, K); }
 int q27t_skinny_gg(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                    float beta, float* d, void* ws, size_t ws_bytes) {

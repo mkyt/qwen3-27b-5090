@@ -30,15 +30,25 @@ struct LinearFp4 {
   AlphaSegments alpha;  // in_scale * w_scale2 per output range
 };
 
-// A projection of the GDN / attention layers: FP8 (the nvidia checkpoint) or NVFP4 (allfp4 checkpoints).
+// GGUF block weights (Phase G) in the tiled layout (kernels.h gg_tile); the input is q8_1 (QuantOut::kQ8_1).
+struct LinearGg {
+  const uint8_t* w = nullptr;
+  GgType type = GgType::kQ8_0;
+  int out = 0, in = 0;
+  bool vtiled = false;  // GDN ssm_out: the input columns are in llama.cpp's tiled value-head order
+};
+
+// A projection of the GDN / attention layers: FP8 (the nvidia checkpoint), NVFP4 (allfp4 checkpoints) or GGUF blocks.
 struct LinearQ {
   LinearFp8 f8;
   LinearFp4 f4;
+  LinearGg g;
   bool fp4 = false;
   bool dyn = false;  // FP8 with per-channel scales: the input is quantized per token (f8.w_scales)
+  bool gg = false;   // GGUF blocks (g)
   float in_scale() const { return fp4 ? f4.in_scale : f8.in_scale; }
-  int out() const { return fp4 ? f4.out : f8.out; }
-  bool static8() const { return !fp4 && !dyn; }  // FP8 with a calibrated input scale (the producer may quantize)
+  int out() const { return gg ? g.out : fp4 ? f4.out : f8.out; }
+  bool static8() const { return !fp4 && !dyn && !gg; }  // FP8 with a calibrated input scale (the producer may quantize)
 };
 
 struct GdnWeights {
@@ -64,6 +74,7 @@ struct LayerWeights {
   // NVFP4 one: gate_up8 is gate | up concatenated (not interleaved).
   bool mlp8 = false;
   LinearFp8 gate8, up8, down8, gate_up8;
+  LinearGg gate_g, up_g, down_g;  // a GGUF MLP (Weights::gguf)
 };
 
 class Weights {
@@ -82,6 +93,13 @@ class Weights {
   // matrices: BF16 in dev (kDevice), BF16 in host (kHost), or e4m3 + row scales in dev quantized at load
   // (kFp8); the small tensors in dev.
   void plan_vision(const SafeTensors& ckpt, Pool& dev, Pool& host, VisionMode mode);
+  // The text model from a GGUF file (llama.cpp's Qwen3.5 export, Phase G): the block-quantized linears tiled on the
+  // device as they are (LinearGg), the value-head order of the GDN tensors undone (ssm_out: its activation is
+  // permuted instead, LinearGg::vtiled), the small tensors as BF16 (ssm_alpha / ssm_beta decoded and rounded), the
+  // embedding table decoded to BF16 in pinned host memory. cfg: the HF config.json the GGUF must match.
+  void plan_gguf(const SafeTensors& gg, const SafeTensors& cfg, Pool& dev, Pool& host);
+  bool gguf = false;
+  LinearGg lm_head_g;  // (gguf)
   // Reads the checkpoints into the committed pools.
   void load(cudaStream_t s);
   bool fp4_proj = false;  // the GDN / attention projections are NVFP4
@@ -109,6 +127,11 @@ class Weights {
     LinearFp4* q4 = nullptr;  // non-null: a BF16 matrix quantized to NVFP4 at load into this layer (fp4_from_bf16)
     const LinearFp8* from8 = nullptr;  // (q4) the source is this FP8 layer on the device, not BF16 (fp4_from_fp8)
     bool f32 = false;  // per-channel scales (BF16 or F32, [out] or [out][1]) stored as f32
+    // GGUF (load_gguf): 1 blocks tiled on the device, 2 F32 -> BF16 on the device, 3 blocks decoded to BF16 (on the
+    // device, or in pinned host memory: the embedding).
+    int gg = 0;
+    int gg_v0 = -1;   // >= 0: the rows from gg_v0 on are value heads in the tiled order (undone here)
+    int gg_fx = 0;    // F32: 1 x - 1 (a zero-centred norm stored as 1 + w), 2 log(-x) (ssm_a = -exp(A_log))
   };
   std::vector<Job> jobs_;
   struct ScalarJob {
@@ -144,6 +167,12 @@ class Weights {
   // A small BF16 weight [out][in] that may be stored as NVFP4 (dequantized at load).
   void bf16_weight(const SafeTensors& ckpt, const std::string& prefix, Pool& dev, const bf16** dst);
   void fuse();  // after load: alphas and the fused projections
+  // GGUF planning: one tensor of gg (as Job::gg), its device / host location bound to dst.
+  void gg_job(const SafeTensors& gg, const std::string& name, Pool& pool, const void** dst, int kind, int v0 = -1,
+              int fx = 0);
+  void gg_linear(const SafeTensors& gg, const std::string& name, Pool& dev, LinearGg& l, int v0 = -1);
+  void load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur, size_t stage_bytes, void*& dtmp,
+                 cudaStream_t s);
 };
 
 }  // namespace q27
