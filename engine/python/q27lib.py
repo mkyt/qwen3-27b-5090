@@ -105,6 +105,7 @@ SIGNATURES = {
     "q27t_gg_tile": ([P, I, I, I, I64, P], I),
     "q27t_gg_tiled_bytes": ([I, I64, I64], I64),
     "q27t_skinny_gg": ([I, I, I, I, P, P, P, P, F, P, P, SZ], I),
+    "q27t_gemm_gg": ([I, I, I, I, P, P, P, P, F, P], I),
     "q27t_silu_mul_quant_q8_1": ([P, P, I64, I, I, P, P], I),
     "q27t_rmsnorm_quant_q8_1": ([P, P, I, F, P, P, P], I),
     "q27t_rmsnorm_quant_rows": ([P, P, I, F, P, P, P], I),

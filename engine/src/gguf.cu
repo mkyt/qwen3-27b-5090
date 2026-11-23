@@ -402,6 +402,235 @@ void launch_type(const GgParams& p, dim3 grid, cudaStream_t s) {
   }
 }
 
+// ---------------------------------------------------------------- many-token GEMM (prefill)
+//
+// A CTA owns 128 rows (8 groups of 16) x 128 tokens: 8 warps, 4 along the rows (32 each: two m16 tiles) x 2 along the
+// tokens (64 each: eight n8 tiles). The weights move a chunk (256 values) at a time through 2 slots of shared memory:
+// the next chunk is fetched when this one starts, a whole chunk ahead. The activations move in stages of kAK values
+// (128, or 64 for the widest units) through a ring of kAS: per stage 128 tokens x kAK codes (16-byte pieces
+// XOR-swizzled by token so that ldmatrix is conflict-free) and their (d, S) pairs [sub-block][token] (the 2 tokens of
+// a lane are one 16-byte load). When a chunk starts, the CTA decodes its rows' scales once into a table (rows g and
+// g + 8 of a group side by side). Per k-step a warp decodes its 4 rows' codes (decode<kT>, as skinny), and runs them
+// against its 8 token tiles, software-pipelined by pairs of tiles (the products of one pair, then the epilogue of the
+// one before). A (row, token)'s arithmetic is that of skinny_gg without a K split, in K order (independent of M and of
+// the tile).
+// Speed (M = 2048, 400 W): 250-290 TOPS for the 4- and 5-bit types (Q6_K ~190), a quarter of the s8 peak. The
+// limit is the instructions per mma: every k-step's int32 products need, per output, a conversion, the product of
+// the two scales and an FMA (and another FMA for a K-quant's minimum): ~24 instructions per m16n8k32, at ~50% issue.
+// (Copies alone: ~680 TOPS; the same kernel without copies: 320-370.)
+constexpr int kMRows = 128, kMToks = 128;
+constexpr int kWM = 2;                    // warps along the tokens (4 along the rows)
+constexpr int kMWarps = 4 * kWM;
+constexpr int kWT = kMToks / kWM, kNT = kWT / 8;  // a warp's tokens and n8 tiles
+template <GgType kT>
+constexpr int gm_wbytes() { return 2 * kMRows * gg_unit_bytes(kT); }
+constexpr int gm_abytes(int ak) { return kMToks * ak + (ak / 32) * kMToks * 8; }
+constexpr int kSmemMax = 99 * 1024;
+constexpr int kScaleBytes = kMRows * 8 * 8;  // the chunk's (row, sub-block) scales: float2 each
+template <GgType kT>
+constexpr int gm_ak() { return gm_wbytes<kT>() + kScaleBytes + 2 * gm_abytes(128) <= kSmemMax ? 128 : 64; }
+template <GgType kT>
+constexpr int gm_as() {
+  return gm_wbytes<kT>() + kScaleBytes + 3 * gm_abytes(gm_ak<kT>()) <= kSmemMax ? 3 : 2;
+}
+template <GgType kT>
+constexpr int gm_smem() { return gm_wbytes<kT>() + kScaleBytes + gm_as<kT>() * gm_abytes(gm_ak<kT>()); }
+
+__device__ __forceinline__ void cp_async8(uint32_t smem, const void* g) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem), "l"(g));
+}
+__device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+// 16-byte piece p of token row r in a stage of kAK codes per row.
+template <int kAK>
+__device__ __forceinline__ int gm_swz(int r, int p) {
+  return kAK == 128 ? p ^ (r & 7) : p ^ ((r >> 1) & 3);
+}
+
+template <GgType kT>
+__global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
+  constexpr int U = gg_unit_bytes(kT);
+  constexpr int kWSlot = kMRows * U;
+  constexpr int kAK = gm_ak<kT>(), kAS = gm_as<kT>(), kR = kChunk / kAK, kSub = kAK / 32;
+  constexpr int kAStage = gm_abytes(kAK), kCodes = kMToks * kAK;
+  static_assert(kAS - 1 <= kR, "gg_many_kernel: the weight slot is refilled a chunk ahead");
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+  const int wn = warp % 4, wm = warp / 4;
+  const int group0 = blockIdx.x * (kMRows / 16), m0 = blockIdx.y * kMToks;
+  const int chunks = p.chunks, kb = p.K / kQ8Block;
+  const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem));
+  const uint32_t aring = sbase + 2 * kWSlot + kScaleBytes;
+  // scale table: entry ((u * 8 + group) * 8 + r % 8) * 2 + r / 8 for row r of a group: rows g and g + 8 are one
+  // 16-byte load. (s, m) for the types with a scale per 32, (s0, s1) for those with one per 16.
+  float2* stab = reinterpret_cast<float2*>(smem + 2 * kWSlot);
+  auto issue_w = [&](int c) {
+    if (c >= chunks) return;
+    const uint32_t dst = sbase + (c % 2) * kWSlot;
+    for (int i = threadIdx.x; i < 8 * U; i += kMWarps * 32) {  // 8 groups x 16 U bytes
+      const int gi = i / U, piece = i % U;
+      if ((group0 + gi) * 16 >= p.N) continue;
+      cp_async16(dst + gi * 16 * U + 16 * piece, p.w + (int64_t(group0 + gi) * chunks + c) * 16 * U + 16 * piece);
+    }
+  };
+  auto issue_a = [&](int h) {
+    if (h >= chunks * kR) return;
+    const int64_t k0 = int64_t(h) * kAK;
+    const uint32_t dst = aring + (h % kAS) * kAStage;
+    for (int i = threadIdx.x; i < kMToks * (kAK / 16); i += kMWarps * 32) {
+      const int r = i / (kAK / 16), piece = i % (kAK / 16);
+      const int tok = min(m0 + r, p.M - 1);  // (rows past M: copies of the last token, outputs discarded)
+      cp_async16(dst + r * kAK + 16 * gm_swz<kAK>(r, piece),
+                 reinterpret_cast<const uint8_t*>(p.a) + int64_t(tok) * p.K + k0 + 16 * piece);
+    }
+    for (int i = threadIdx.x; i < kMToks * kSub; i += kMWarps * 32) {
+      const int r = i / kSub, j = i % kSub;
+      const int tok = min(m0 + r, p.M - 1);
+      cp_async8(dst + kCodes + (j * kMToks + r) * 8, p.ds + int64_t(tok) * kb + k0 / 32 + j);
+    }
+  };
+
+  issue_w(0);
+  pdl_trigger();
+  pdl_wait();
+  issue_a(0);
+  cp_async_commit();
+#pragma unroll
+  for (int i = 1; i < kAS - 1; i++) {
+    issue_a(i);
+    cp_async_commit();
+  }
+
+  float acc[2][kNT][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < kNT; nt++) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f;
+
+  const int H = chunks * kR;
+  for (int h = 0; h < H; h++) {
+    cp_async_wait<kAS - 2>();
+    __syncthreads();
+    if (h % kR == 0) issue_w(h / kR + 1);
+    issue_a(h + kAS - 1);
+    cp_async_commit();
+    const uint8_t* wt = smem + ((h / kR) % 2) * kWSlot + (2 * wn) * 16 * U;
+    const uint32_t ast = aring + (h % kAS) * kAStage;
+    const uint8_t* dsp = smem + 2 * kWSlot + kScaleBytes + (h % kAS) * kAStage + kCodes;
+    if (h % kR == 0) {  // the chunk's scales (every thread is past the previous chunk)
+      const uint8_t* wc = smem + ((h / kR) % 2) * kWSlot;
+      for (int i = threadIdx.x; i < kMRows * 8; i += kMWarps * 32) {
+        const int u = i / kMRows, r = i % kMRows;
+        const Frag f = decode<kT>(wc + r * U, u, 0);
+        stab[((u * 8 + r / 16) * 8 + r % 8) * 2 + (r % 16) / 8] = make_float2(f.s0, kPer16<kT> ? f.s1 : f.m);
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int u = 0; u < kSub; u++) {
+      const int ug = (h % kR) * kSub + u;  // sub-block within the chunk
+      Frag f[2][2];
+#pragma unroll
+      for (int mt = 0; mt < 2; mt++) {
+        f[mt][0] = decode<kT>(wt + mt * 16 * U + g * U, ug, t);
+        f[mt][1] = decode<kT>(wt + mt * 16 * U + (g + 8) * U, ug, t);
+        const float4 sc = *reinterpret_cast<const float4*>(stab + ((ug * 8 + 2 * wn + mt) * 8 + g) * 2);
+        f[mt][0].s0 = sc.x, f[mt][1].s0 = sc.z;
+        if constexpr (kPer16<kT>) f[mt][0].s1 = sc.y, f[mt][1].s1 = sc.w;
+        else f[mt][0].m = sc.y, f[mt][1].m = sc.w;
+      }
+      // Software-pipelined over the step's n8 pairs: the products of pair np, then the epilogue of pair np - 1
+      // (the tensor pipe and the FMA pipe overlap, and no epilogue waits on its mma).
+      int ci[2][2][2][4], ch[2][2][2][4];  // [buffer][mt][q]; ch: the second 16 of the types with a scale per 16
+#pragma unroll
+      for (int np = 0; np <= kNT / 2; np++) {
+        if (np < kNT / 2) {
+          uint32_t b[4];  // n8 tile 2 np: b[0], b[1]; 2 np + 1: b[2], b[3]
+          const int mi = lane / 8, r = wm * kWT + (2 * np + mi / 2) * 8 + lane % 8;
+          ldsm_x4(b, ast + r * kAK + 16 * gm_swz<kAK>(r, 2 * u + mi % 2));
+#pragma unroll
+          for (int q = 0; q < 2; q++)
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+              if constexpr (kPer16<kT>) {
+                mma_s8_k16(ci[np % 2][mt][q], f[mt][0].w0, f[mt][1].w0, b[2 * q]);
+                mma_s8_k16(ch[np % 2][mt][q], f[mt][0].w1, f[mt][1].w1, b[2 * q + 1]);
+              } else {
+                const uint32_t a[4] = {f[mt][0].w0, f[mt][1].w0, f[mt][0].w1, f[mt][1].w1};
+                const uint32_t bb[2] = {b[2 * q], b[2 * q + 1]};
+                mma_s8_k32(ci[np % 2][mt][q], a, bb);
+              }
+            }
+        }
+        if (np == 0) continue;
+        const int pp = np - 1;
+#pragma unroll
+        for (int q = 0; q < 2; q++) {
+          const int nt = 2 * pp + q;
+          const float4 dd = *reinterpret_cast<const float4*>(dsp + (u * kMToks + wm * kWT + nt * 8 + 2 * t) * 8);
+          const float2 da = make_float2(dd.x, dd.y), db = make_float2(dd.z, dd.w);
+#pragma unroll
+          for (int mt = 0; mt < 2; mt++) {
+            const Frag& f0 = f[mt][0];
+            const Frag& f1 = f[mt][1];
+            float* a4 = acc[mt][nt];
+            const int* c = ci[pp % 2][mt][q];
+            if constexpr (kPer16<kT>) {
+              const int* hi = ch[pp % 2][mt][q];
+              a4[0] = fmaf(f0.s1 * da.x, float(hi[0]), fmaf(f0.s0 * da.x, float(c[0]), a4[0]));
+              a4[1] = fmaf(f0.s1 * db.x, float(hi[1]), fmaf(f0.s0 * db.x, float(c[1]), a4[1]));
+              a4[2] = fmaf(f1.s1 * da.x, float(hi[2]), fmaf(f1.s0 * da.x, float(c[2]), a4[2]));
+              a4[3] = fmaf(f1.s1 * db.x, float(hi[3]), fmaf(f1.s0 * db.x, float(c[3]), a4[3]));
+            } else {
+              a4[0] = fmaf(f0.s0 * da.x, float(c[0]), a4[0]);
+              a4[1] = fmaf(f0.s0 * db.x, float(c[1]), a4[1]);
+              a4[2] = fmaf(f1.s0 * da.x, float(c[2]), a4[2]);
+              a4[3] = fmaf(f1.s0 * db.x, float(c[3]), a4[3]);
+              if constexpr (kHasMin<kT>) {
+                a4[0] = fmaf(-f0.m, da.y, a4[0]);
+                a4[1] = fmaf(-f0.m, db.y, a4[1]);
+                a4[2] = fmaf(-f1.m, da.y, a4[2]);
+                a4[3] = fmaf(-f1.m, db.y, a4[3]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  cp_async_wait<0>();
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < kNT; nt++)
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int row = (group0 + 2 * wn + mt) * 16 + g + 8 * (j / 2);
+        const int tok = m0 + wm * kWT + nt * 8 + 2 * t + j % 2;
+        if (row >= p.N || tok >= p.M) continue;
+        const int64_t i = int64_t(tok) * p.N + row;
+        float v = acc[mt][nt][j];
+        if (p.c) v = fmaf(p.beta, p.c[i], v);
+        p.d[i] = v;
+      }
+}
+
+template <GgType kT>
+void launch_many(const GgParams& p, cudaStream_t s) {
+  constexpr int smem = gm_smem<kT>();
+  static_assert(smem <= kSmemMax, "gg_many_kernel: shared memory");
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_many_kernel<kT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    return true;
+  }();
+  (void)set;
+  const dim3 grid(unsigned((p.N + kMRows - 1) / kMRows), unsigned((p.M + kMToks - 1) / kMToks));
+  launch_pdl(gg_many_kernel<kT>, grid, dim3(kMWarps * 32), smem, s, p);
+}
+
 }  // namespace
 
 void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_bytes, uint8_t* dst, cudaStream_t s) {
@@ -446,6 +675,25 @@ void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* 
     launch_pdl(gg_reduce_kernel, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, p);
     Q27_CUDA(cudaGetLastError());
   }
+}
+
+void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
+             float beta, float* d, cudaStream_t s) {
+  if (M == 0) return;
+  Q27_CHECK(N % 16 == 0 && K % kChunk == 0, "gemm_gg: N a multiple of 16, K of 256");
+  GgParams p{};
+  p.M = M, p.N = N, p.K = K, p.chunks = K / kChunk;
+  p.a = a, p.ds = ds, p.w = w, p.c = c, p.beta = beta, p.d = d;
+  switch (type) {
+    case GgType::kQ3K: launch_many<GgType::kQ3K>(p, s); break;
+    case GgType::kQ4K: launch_many<GgType::kQ4K>(p, s); break;
+    case GgType::kQ5K: launch_many<GgType::kQ5K>(p, s); break;
+    case GgType::kQ6K: launch_many<GgType::kQ6K>(p, s); break;
+    case GgType::kQ8_0: launch_many<GgType::kQ8_0>(p, s); break;
+    case GgType::kIQ4NL: launch_many<GgType::kIQ4NL>(p, s); break;
+    case GgType::kIQ4XS: launch_many<GgType::kIQ4XS>(p, s); break;
+  }
+  Q27_CUDA(cudaGetLastError());
 }
 
 }  // namespace q27

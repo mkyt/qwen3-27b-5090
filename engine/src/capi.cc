@@ -633,6 +633,10 @@ int q27t_rmsnorm_quant_q8_1(const float* x, const bf16* w, int T, float eps, flo
 int q27t_gg_tile(const uint8_t* src, int type, int rows, int K, int64_t src_row_bytes, uint8_t* dst) {
   return kernel([&] { gg_tile(src, GgType(type), rows, K, src_row_bytes, dst, ts()); });
 }
+int q27t_gemm_gg(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
+                float beta, float* d) {
+  return kernel([&] { gemm_gg(GgType(type), M, N, K, a, ds, w, c, beta, d, ts()); });
+}
 int64_t q27t_gg_tiled_bytes(int type, int64_t N, int64_t K) { return gg_tiled_bytes(GgType(type), N, K); }
 int q27t_skinny_gg(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                    float beta, float* d, void* ws, size_t ws_bytes) {
@@ -687,7 +691,7 @@ int q27t_bench_gemm(int fp4, int many, int M, int N, int K, const uint8_t* a, co
     cudaEventDestroy(e1);
   });
 }
-// The same for skinny_gg (tiled GGUF weights, nbuf copies w_stride bytes apart).
+// The same for skinny_gg (tiled GGUF weights, nbuf copies w_stride bytes apart), gemm_gg for M > 64.
 int q27t_bench_gg(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, int64_t w_stride,
                   int nbuf, int iters, float* d, void* ws, size_t ws_bytes, float* us) {
   return kernel([&] {
@@ -695,7 +699,8 @@ int q27t_bench_gg(int type, int M, int N, int K, const int8_t* a, const float2* 
     Q27_CUDA(cudaEventCreate(&e0));
     Q27_CUDA(cudaEventCreate(&e1));
     auto run = [&](int i) {
-      skinny_gg(GgType(type), M, N, K, a, ds, w + (i % nbuf) * w_stride, nullptr, 0.f, d, ws, ws_bytes, ts());
+      if (M > 64) gemm_gg(GgType(type), M, N, K, a, ds, w + (i % nbuf) * w_stride, nullptr, 0.f, d, ts());
+      else skinny_gg(GgType(type), M, N, K, a, ds, w + (i % nbuf) * w_stride, nullptr, 0.f, d, ws, ws_bytes, ts());
     };
     for (int i = 0; i < std::max(nbuf, iters); i++) run(i);
     Q27_CUDA(cudaEventRecord(e0, ts()));

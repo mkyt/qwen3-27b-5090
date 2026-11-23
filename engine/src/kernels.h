@@ -317,6 +317,10 @@ void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_b
 void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s);
 int gg_splits(int N, int K);
+// The same for any number of tokens (prefill): 128 x 128 tiles, no K split (a token's outputs do not depend on M
+// either, but differ from skinny_gg's where that splits K). c may alias d.
+void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
+             float beta, float* d, cudaStream_t s);
 
 // W4A4x2 for the lm_head (skinny_a4x2.cu): d = alpha * (x0 + x1) . W^T with the two NVFP4 terms of quant_fp4x2
 // (q [2 M][K / 2], q_sf [2 M][K / 16] row-major; row 2 tok + term) x NVFP4 weights [N][K] (skinny_fp4's layout);

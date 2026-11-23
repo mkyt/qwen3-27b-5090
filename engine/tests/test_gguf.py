@@ -86,3 +86,42 @@ def test_gg_tile_rows_offset():
     part = tiled("Q6_K", raw[16:], N - 16, K)
     off = lib().q27t_gg_tiled_bytes(TYPE_IDS["Q6_K"], 16, K)
     assert torch.equal(whole[off:], part)
+
+
+def run_many(name, w, q, ds, N, K, c=None, beta=0.0):
+    M = q.shape[0]
+    d = torch.empty(M, N, device=dev)
+    call("q27t_gemm_gg", TYPE_IDS[name], M, N, K, q, ds, w, c, beta, d)
+    return d
+
+
+@pytest.mark.parametrize("name", TYPES)
+@pytest.mark.parametrize("N,K", [(144, 512), (256, 2560)])
+def test_gemm_gg_matches_reference(name, N, K):
+    raw = random_rows(name, N, K, seed=TYPE_IDS[name] + 1)
+    W = dequantize(raw, name).double()
+    w = tiled(name, raw, N, K)
+    x = torch.randn(300, K, device=dev)
+    q, ds = q8_1(x)
+    xq = quant_act_q8_1(x.cpu()).double()
+    ref = xq @ W.T
+    scale = (xq.abs() @ W.abs().T).max().item()
+    full = run_many(name, w, q, ds, N, K)
+    err = (full.double().cpu() - ref).abs().max().item()
+    assert err <= 2e-6 * scale, (err, scale)
+    for M in (1, 65, 129, 200):  # a token's outputs do not depend on M (bit for bit)
+        assert torch.equal(run_many(name, w, q[:M], ds[:M], N, K), full[:M]), M
+    # and not on the tile: tokens 128.. alone equal the same tokens at rows 128.. of the whole
+    assert torch.equal(run_many(name, w, q[128:], ds[128:], N, K), full[128:])
+
+
+def test_gemm_gg_residual_in_place():
+    N, K, M = 128, 1024, 130
+    raw = random_rows("IQ4_XS", N, K)
+    w = tiled("IQ4_XS", raw, N, K)
+    q, ds = q8_1(torch.randn(M, K, device=dev))
+    plain = run_many("IQ4_XS", w, q, ds, N, K)
+    c = torch.randn(M, N, device=dev)
+    want = plain + c
+    call("q27t_gemm_gg", TYPE_IDS["IQ4_XS"], M, N, K, q, ds, w, c, 1.0, c)
+    torch.testing.assert_close(c, want, rtol=0, atol=1e-5)
