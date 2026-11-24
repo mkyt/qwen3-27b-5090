@@ -7,7 +7,7 @@
 // word-aligned (kernels.h GgType): Q6_K / Q3_K get two zero bytes of padding, Q8_0 / IQ4_NL (blocks of 32) put
 // the 8 blocks' f16 scales first and their codes after.
 //
-// Skinny GEMM: a warp owns 16 rows (the mma A operand), streams its tiles through a ring in shared memory and
+// Skinny GEMM (3..64 tokens; 1..2: gg_vec_kernel, the same outputs): a warp owns 16 rows (the mma A operand), streams its tiles through a ring in shared memory and
 // decodes, per k-step of 32, its lane's A fragment (rows g / g + 8, values 4t.. and 16 + 4t..) into int8 words:
 // `mma.sync m16n8k32 s8` for the types with a scale per 32 values, the same words in two m16n8k16 for those with a
 // scale per 16 (Q6_K, Q3_K). The int32 products start from 0 at every k-step and enter the fp32 accumulator as
@@ -17,6 +17,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "common.h"
 #include "kernels.h"
@@ -219,16 +220,18 @@ struct GgParams {
 // chunks (every warp of the CTA takes the same chunks): per stage kMp tokens x 256 codes (rows kActRow bytes apart:
 // the 8 tokens of a fragment hit distinct banks) and their 8 (d, S) pairs.
 constexpr int kActRow = 256 + 16;
-// Up to 16 tokens: 4 warps (64 rows) and 3 stages, two or more CTAs per SM. More tokens: the activation chunks take
-// most of the shared memory, so the rings have 2 stages and a CTA of 8 warps (128 rows) shares them where that fits.
+// Up to 8 tokens: 4 warps (64 rows) and 3 stages, two or more CTAs per SM. More tokens: the activation chunks take
+// more of the shared memory, so the rings have 2 stages and a CTA of 8 warps (128 rows) shares them where that fits
+// (16 tokens: 13.0 -> 12.6 ms over the model's GEMMs). The k-steps of a chunk are unrolled (the decoders' scale
+// fields and shifts become constants: 11.5 -> 11.3 ms at 1 token, 14.0 -> 13.0 at 16).
 template <GgType kT, int kG>
-constexpr int gg_stages() { return kG > 2 ? 2 : kStages; }
+constexpr int gg_stages() { return kG > 1 ? 2 : kStages; }
 template <GgType kT, int kG, int kW>
 constexpr int gg_smem_w() {
   return gg_stages<kT, kG>() * (kW * 16 * gg_unit_bytes(kT) + 8 * kG * (kActRow + 64));
 }
 template <GgType kT, int kG>
-constexpr int gg_warps() { return kG > 2 && gg_smem_w<kT, kG, 8>() <= 99 * 1024 ? 8 : 4; }
+constexpr int gg_warps() { return kG > 1 && gg_smem_w<kT, kG, 8>() <= 99 * 1024 ? 8 : 4; }
 template <GgType kT, int kG>
 constexpr int gg_smem() { return gg_smem_w<kT, kG, gg_warps<kT, kG>()>(); }
 
@@ -308,7 +311,7 @@ __global__ void __launch_bounds__(gg_warps<kT, kG>() * 32) gg_skinny_kernel(GgPa
     const uint8_t* r1 = tile + (g + 8) * U;
     const uint8_t* act = smem + kWarps * kS * kTile + (ch % kS) * kActBytes;
     const float2* dsc = reinterpret_cast<const float2*>(smem + kWarps * kS * kTile + kS * kActBytes + (ch % kS) * kDsBytes);
-#pragma unroll 2
+#pragma unroll
     for (int u = 0; u < kChunk / 32; u++) {
       const Frag f0 = decode<kT>(r0, u, t), f1 = decode<kT>(r1, u, t);
 #pragma unroll
@@ -375,6 +378,302 @@ __global__ void gg_reduce_kernel(GgParams p) {
   for (int s = 0; s < p.splits; s++) v += __ldcg(p.part + s * n + i);
   if (p.c) v = fmaf(p.beta, p.c[i], v);
   p.d[i] = v;
+}
+
+// ---------------------------------------------------------------- few-token GEMV (decode, M = 1..kVecMax)
+//
+// One lane per row (a warp: 32 rows, two 16-row groups), dp4a on the row's 32 values per sub-block. A lane holds its
+// row's unit of the next chunk in registers while it works on this one (no shared memory for the weights: the
+// occupancy is set by the registers). The CTA's activations for its K range are staged in shared memory once
+// (every lane reads the same words: broadcasts). The int32 dot of a sub-block is the mma's, and the fp32 updates
+// are skinny's in the same order (sub-blocks in K order within the split, the same K split and reduce), so the
+// outputs are skinny's bit for bit: a token's outputs still do not depend on M.
+constexpr int kVecMax = 2;
+constexpr int kVecWarps = 2;
+
+// A row's sub-block u from its unit in registers (w: the unit's words): the 32 codes as int8 words in K order and
+// skinny's scales (decode<kT>: s0 / s1 for the two 16s, m the minimum).
+struct RowFrag {
+  uint32_t q[8];
+  float s0, s1, m;
+};
+template <int U>
+__device__ __forceinline__ uint32_t wb(const uint32_t (&w)[U / 4], int off) {  // byte off
+  return (w[off >> 2] >> (8 * (off & 3))) & 0xFFu;
+}
+template <int U>
+__device__ __forceinline__ float wh(const uint32_t (&w)[U / 4], int off) {  // f16 at even off
+  return __half2float(__ushort_as_half(uint16_t(w[off >> 2] >> (16 * ((off >> 1) & 1)))));
+}
+template <GgType kT>
+__device__ __forceinline__ RowFrag decode_row(const uint32_t (&w)[gg_unit_bytes(kT) / 4], int u) {
+  constexpr int U = gg_unit_bytes(kT);
+  RowFrag f;
+  f.m = 0.f;
+  if constexpr (kT == GgType::kQ4K || kT == GgType::kQ5K) {
+    const int sh = 4 * (u & 1);
+    const int qs = (kT == GgType::kQ4K ? 16 : 48) + 32 * (u >> 1);
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      f.q[t] = (w[(qs + 4 * t) / 4] >> sh) & 0x0F0F0F0Fu;
+      f.q[4 + t] = (w[(qs + 16 + 4 * t) / 4] >> sh) & 0x0F0F0F0Fu;
+      if constexpr (kT == GgType::kQ5K) {
+        f.q[t] |= ((w[(16 + 4 * t) / 4] >> u) & 0x01010101u) << 4;
+        f.q[4 + t] |= ((w[(32 + 4 * t) / 4] >> u) & 0x01010101u) << 4;
+      }
+    }
+    int sc, m;
+    if (u < 4) {
+      sc = int(wb<U>(w, 4 + u)) & 63, m = int(wb<U>(w, 8 + u)) & 63;
+    } else {
+      sc = (int(wb<U>(w, 8 + u)) & 0xF) | ((int(wb<U>(w, u)) >> 6) << 4);
+      m = (int(wb<U>(w, 8 + u)) >> 4) | ((int(wb<U>(w, 4 + u)) >> 6) << 4);
+    }
+    f.s0 = f.s1 = wh<U>(w, 0) * float(sc);
+    f.m = wh<U>(w, 2) * float(m);
+  } else if constexpr (kT == GgType::kQ6K) {
+    const int n = u >> 2, k = u & 3;
+    const int ql = 64 * n + 32 * (k & 1), qh = 128 + 32 * n;
+    const int shl = 4 * (k >> 1), shh = 2 * k;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      f.q[t] = __vsub4(((w[(ql + 4 * t) / 4] >> shl) & 0x0F0F0F0Fu) | (((w[(qh + 4 * t) / 4] >> shh) & 0x03030303u) << 4),
+                       0x20202020u);
+      f.q[4 + t] = __vsub4(
+          ((w[(ql + 16 + 4 * t) / 4] >> shl) & 0x0F0F0F0Fu) | (((w[(qh + 16 + 4 * t) / 4] >> shh) & 0x03030303u) << 4),
+          0x20202020u);
+    }
+    const float d = wh<U>(w, 208);
+    f.s0 = d * float(int8_t(wb<U>(w, 192 + 2 * u)));
+    f.s1 = d * float(int8_t(wb<U>(w, 193 + 2 * u)));
+  } else if constexpr (kT == GgType::kQ3K) {
+    const int n = u >> 2, j = u & 3;
+    const int q = 32 + 32 * n, hb = 4 * n + j;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      f.q[t] = __vsub4(((w[(q + 4 * t) / 4] >> (2 * j)) & 0x03030303u) | (((w[t] >> hb) & 0x01010101u) << 2), 0x04040404u);
+      f.q[4 + t] = __vsub4(
+          ((w[(q + 16 + 4 * t) / 4] >> (2 * j)) & 0x03030303u) | (((w[4 + t] >> hb) & 0x01010101u) << 2), 0x04040404u);
+    }
+    const uint32_t a0 = w[24], a1 = w[25], tmp = w[26];
+    constexpr uint32_t k1 = 0x03030303u, k2 = 0x0F0F0F0Fu;
+    uint32_t aux;
+    switch (u >> 1) {
+      case 0: aux = (a0 & k2) | (((tmp >> 0) & k1) << 4); break;
+      case 1: aux = (a1 & k2) | (((tmp >> 2) & k1) << 4); break;
+      case 2: aux = ((a0 >> 4) & k2) | (((tmp >> 4) & k1) << 4); break;
+      default: aux = ((a1 >> 4) & k2) | (((tmp >> 6) & k1) << 4); break;
+    }
+    const int b = 2 * (u & 1);
+    const float d = wh<U>(w, 108);
+    f.s0 = d * float(int(int8_t(aux >> (8 * b))) - 32);
+    f.s1 = d * float(int(int8_t(aux >> (8 * b + 8))) - 32);
+  } else if constexpr (kT == GgType::kIQ4XS || kT == GgType::kIQ4NL) {
+    const int qs = (kT == GgType::kIQ4XS ? 8 : 16) + 16 * u;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      const int2 v = iq4_lookup(w[(qs + 4 * t) / 4]);
+      f.q[t] = uint32_t(v.x), f.q[4 + t] = uint32_t(v.y);
+    }
+    if constexpr (kT == GgType::kIQ4XS) {
+      const int sh = int(w[0] >> 16);
+      const int ls = ((int(wb<U>(w, 4 + u / 2)) >> (4 * (u % 2))) & 0xF) | (((sh >> (2 * u)) & 3) << 4);
+      f.s0 = f.s1 = wh<U>(w, 0) * float(ls - 32);
+    } else {
+      f.s0 = f.s1 = wh<U>(w, 2 * u);
+    }
+  } else {  // Q8_0
+    const int qs = 16 + 32 * u;
+#pragma unroll
+    for (int i = 0; i < 8; i++) f.q[i] = w[qs / 4 + i];
+    f.s0 = f.s1 = wh<U>(w, 2 * u);
+  }
+  return f;
+}
+
+template <GgType kT>
+__device__ __forceinline__ void load_unit(uint32_t (&w)[gg_unit_bytes(kT) / 4], const uint8_t* p) {
+  constexpr int U = gg_unit_bytes(kT);
+  if constexpr (U % 16 == 0) {
+#pragma unroll
+    for (int i = 0; i < U / 16; i++) {
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(p) + i);
+      w[4 * i] = v.x, w[4 * i + 1] = v.y, w[4 * i + 2] = v.z, w[4 * i + 3] = v.w;
+    }
+  } else if constexpr (U % 8 == 0) {
+#pragma unroll
+    for (int i = 0; i < U / 8; i++) {
+      const uint2 v = __ldg(reinterpret_cast<const uint2*>(p) + i);
+      w[2 * i] = v.x, w[2 * i + 1] = v.y;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < U / 4; i++) w[i] = __ldg(reinterpret_cast<const uint32_t*>(p) + i);
+  }
+}
+
+__device__ __forceinline__ int dp4a(uint32_t a, uint32_t b, int c) { return __dp4a(int(a), int(b), c); }
+
+// A lane's row unit from shared memory (the widest conflict-free load for U: rows U bytes apart).
+template <GgType kT>
+__device__ __forceinline__ void lds_unit(uint32_t (&w)[gg_unit_bytes(kT) / 4], const uint8_t* p) {
+  constexpr int U = gg_unit_bytes(kT);
+  if constexpr (U % 16 == 0) {
+#pragma unroll
+    for (int i = 0; i < U / 16; i++) {
+      const uint4 v = reinterpret_cast<const uint4*>(p)[i];
+      w[4 * i] = v.x, w[4 * i + 1] = v.y, w[4 * i + 2] = v.z, w[4 * i + 3] = v.w;
+    }
+  } else if constexpr (U % 8 == 0) {
+#pragma unroll
+    for (int i = 0; i < U / 8; i++) {
+      const uint2 v = reinterpret_cast<const uint2*>(p)[i];
+      w[2 * i] = v.x, w[2 * i + 1] = v.y;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < U / 4; i++) w[i] = reinterpret_cast<const uint32_t*>(p)[i];
+  }
+}
+
+constexpr int kVecStages = 3;
+
+// Grid (P, splits): a warp owns pairs of 16-row groups (32 rows, a row per lane) k = its index, + P kVecWarps, ...
+// and streams their tiles for the split's chunks, one task after another, through its own ring (kVecStages slots of
+// the two tiles); no barrier after the start. Shared memory: the K range's activations [kM][n * 256] codes and
+// [kM][n * 8] (d, S) pairs, staged once, then the warps' rings.
+template <GgType kT, int kM>
+__global__ void __launch_bounds__(kVecWarps * 32) gg_vec_kernel(GgParams p) {
+  constexpr int U = gg_unit_bytes(kT);
+  constexpr int kSlot = 32 * U;
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int split = blockIdx.y;
+  const int c0 = split * p.chunks_per_split, c1 = min(p.chunks, c0 + p.chunks_per_split);
+  const int n = c1 - c0;
+  const int pairs = p.N / 32, wg = blockIdx.x * kVecWarps + warp, stride = gridDim.x * kVecWarps;
+  const int tasks = wg < pairs ? (pairs - wg + stride - 1) / stride : 0;
+  const int steps = tasks * n;
+  const int codes = n * kChunk;
+  const int act_bytes = (kM * codes + kM * n * 64 + 15) / 16 * 16;
+  const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem));
+  const uint32_t ring = sbase + act_bytes + warp * kVecStages * kSlot;
+  auto issue = [&](int s) {
+    if (s < steps) {
+      const int k = wg + (s / n) * stride, c = c0 + s % n;
+      const uint8_t* t0 = p.w + (int64_t(2 * k) * p.chunks + c) * (16 * U);
+      const uint8_t* t1 = t0 + int64_t(p.chunks) * (16 * U);
+      const uint32_t dst = ring + (s % kVecStages) * kSlot;
+      for (int i = lane; i < 2 * U; i += 32)  // 2 tiles of U 16-byte pieces
+        cp_async16(dst + 16 * i, (i < U ? t0 : t1 - 16 * U) + 16 * i);
+    }
+  };
+#pragma unroll
+  for (int i = 0; i < kVecStages - 1; i++) {
+    issue(i);
+    cp_async_commit();
+  }
+  pdl_trigger();
+  pdl_wait();
+  const int kb = p.K / kQ8Block;
+  for (int i = threadIdx.x; i < kM * (codes / 16); i += kVecWarps * 32) {
+    const int tok = i / (codes / 16), piece = i % (codes / 16);
+    cp_async16(sbase + tok * codes + 16 * piece,
+               reinterpret_cast<const uint8_t*>(p.a) + int64_t(tok) * p.K + int64_t(c0) * kChunk + 16 * piece);
+  }
+  for (int i = threadIdx.x; i < kM * (n * 4); i += kVecWarps * 32) {  // 4 pieces of 2 pairs per token-chunk
+    const int tok = i / (n * 4), piece = i % (n * 4);
+    cp_async16(sbase + kM * codes + tok * n * 64 + 16 * piece,
+               reinterpret_cast<const uint8_t*>(p.ds + int64_t(tok) * kb + int64_t(c0) * 8) + 16 * piece);
+  }
+  cp_async_commit();
+  cp_async_wait<0>();
+  __syncthreads();
+  const uint8_t* act = smem;
+  const float2* dsc = reinterpret_cast<const float2*>(smem + kM * codes);
+  const uint8_t* mine = smem + act_bytes + warp * kVecStages * kSlot + (lane / 16) * 16 * U + (lane % 16) * U;
+  float acc[kM];
+#pragma unroll
+  for (int i = 0; i < kM; i++) acc[i] = 0.f;
+  for (int s = 0; s < steps; s++) {
+    cp_async_wait<kVecStages - 2>();
+    __syncwarp();  // step s is in for the warp; the slot refilled below was read in step s - 1
+    issue(s + kVecStages - 1);
+    cp_async_commit();
+    uint32_t w[U / 4];
+    lds_unit<kT>(w, mine + (s % kVecStages) * kSlot);
+    const int ch = s % n;
+#pragma unroll
+    for (int u = 0; u < kChunk / 32; u++) {
+      const RowFrag f = decode_row<kT>(w, u);
+#pragma unroll
+      for (int tk = 0; tk < kM; tk++) {
+        const uint4* xa = reinterpret_cast<const uint4*>(act + tk * codes + ch * kChunk + 32 * u);
+        const uint4 x0 = xa[0], x1 = xa[1];
+        const float2 da = dsc[tk * n * 8 + ch * 8 + u];
+        if constexpr (kPer16<kT>) {
+          int lo = 0, hi = 0;
+          lo = dp4a(f.q[0], x0.x, lo), lo = dp4a(f.q[1], x0.y, lo), lo = dp4a(f.q[2], x0.z, lo), lo = dp4a(f.q[3], x0.w, lo);
+          hi = dp4a(f.q[4], x1.x, hi), hi = dp4a(f.q[5], x1.y, hi), hi = dp4a(f.q[6], x1.z, hi), hi = dp4a(f.q[7], x1.w, hi);
+          acc[tk] = fmaf(f.s1 * da.x, float(hi), fmaf(f.s0 * da.x, float(lo), acc[tk]));
+        } else {
+          int c = 0;
+          c = dp4a(f.q[0], x0.x, c), c = dp4a(f.q[1], x0.y, c), c = dp4a(f.q[2], x0.z, c), c = dp4a(f.q[3], x0.w, c);
+          c = dp4a(f.q[4], x1.x, c), c = dp4a(f.q[5], x1.y, c), c = dp4a(f.q[6], x1.z, c), c = dp4a(f.q[7], x1.w, c);
+          acc[tk] = fmaf(f.s0 * da.x, float(c), acc[tk]);
+          if constexpr (kHasMin<kT>) acc[tk] = fmaf(-f.m, da.y, acc[tk]);
+        }
+      }
+    }
+    if (ch == n - 1) {
+      const int k = wg + (s / n) * stride, row = 32 * k + lane;
+#pragma unroll
+      for (int tk = 0; tk < kM; tk++) {
+        if (tk >= p.M) break;
+        const int64_t i = int64_t(tk) * p.N + row;
+        if (p.splits > 1) {
+          p.part[int64_t(split) * p.M * p.N + i] = acc[tk];
+        } else {
+          float v = acc[tk];
+          if (p.c) v = fmaf(p.beta, p.c[i], v);
+          p.d[i] = v;
+        }
+      }
+#pragma unroll
+      for (int tk = 0; tk < kM; tk++) acc[tk] = 0.f;
+    }
+  }
+  cp_async_wait<0>();
+}
+
+template <GgType kT, int kM>
+bool launch_vec(const GgParams& p, cudaStream_t s) {
+  constexpr int U = gg_unit_bytes(kT);
+  if (p.N % 32) return false;
+  const int n = p.chunks_per_split;
+  const int act = (kM * n * (kChunk + 64) + 15) / 16 * 16;
+  const int smem = act + kVecWarps * kVecStages * 32 * U;
+  if (smem > 99 * 1024) return false;
+  static bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_vec_kernel<kT, kM>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));
+    return true;
+  }();
+  (void)set;
+  const int pairs = p.N / 32;
+  const int P = (pairs + kVecWarps - 1) / kVecWarps;  // a task per warp
+  launch_pdl(gg_vec_kernel<kT, kM>, dim3(unsigned(P), unsigned(p.splits)), dim3(kVecWarps * 32), smem, s, p);
+  return true;
+}
+
+template <GgType kT>
+bool launch_vec_type(const GgParams& p, cudaStream_t s) {
+  switch (p.M) {
+#define Q27_GV_CASE(M) \
+  case M: return launch_vec<kT, M>(p, s);
+    Q27_GV_CASE(1) Q27_GV_CASE(2)
+#undef Q27_GV_CASE
+  }
+  return false;
 }
 
 template <GgType kT, int kG>
@@ -679,6 +978,15 @@ void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_b
   Q27_CUDA(cudaGetLastError());
 }
 
+// Tokens up to which skinny_gg takes the dp4a kernel (Q27_GG_VEC_MAX, 0 = never).
+static int vec_max() {
+  static const int m = [] {
+    const char* e = getenv("Q27_GG_VEC_MAX");
+    return e ? std::clamp(atoi(e), 0, kVecMax) : kVecMax;
+  }();
+  return m;
+}
+
 int gg_splits(int N, int K) {
   const int tiles = (N + 63) / 64, chunks = K / kChunk;  // (64 rows: the CTAs of up to 16 tokens)
   int splits = std::clamp((680 + tiles - 1) / tiles, 1, chunks);
@@ -698,7 +1006,19 @@ void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* 
   p.part = static_cast<float*>(ws);
   Q27_CHECK(p.splits == 1 || size_t(p.splits) * M * N * sizeof(float) <= ws_bytes, "skinny_gg: workspace too small");
   const dim3 grid(1, p.splits);  // (x: per kG, launch_g)
-  switch (type) {
+  bool vec = false;
+  if (M <= vec_max()) {
+    switch (type) {
+      case GgType::kQ3K: vec = launch_vec_type<GgType::kQ3K>(p, s); break;
+      case GgType::kQ4K: vec = launch_vec_type<GgType::kQ4K>(p, s); break;
+      case GgType::kQ5K: vec = launch_vec_type<GgType::kQ5K>(p, s); break;
+      case GgType::kQ6K: vec = launch_vec_type<GgType::kQ6K>(p, s); break;
+      case GgType::kQ8_0: vec = launch_vec_type<GgType::kQ8_0>(p, s); break;
+      case GgType::kIQ4NL: vec = launch_vec_type<GgType::kIQ4NL>(p, s); break;
+      case GgType::kIQ4XS: vec = launch_vec_type<GgType::kIQ4XS>(p, s); break;
+    }
+  }
+  if (!vec) switch (type) {
     case GgType::kQ3K: launch_type<GgType::kQ3K>(p, grid, s); break;
     case GgType::kQ4K: launch_type<GgType::kQ4K>(p, grid, s); break;
     case GgType::kQ5K: launch_type<GgType::kQ5K>(p, grid, s); break;

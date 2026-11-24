@@ -709,13 +709,24 @@ int q27t_bench_gg(int type, int M, int N, int K, const int8_t* a, const float2* 
       else skinny_gg(GgType(type), M, N, K, a, ds, w + (i % nbuf) * w_stride, nullptr, 0.f, d, ws, ws_bytes, ts());
     };
     for (int i = 0; i < std::max(nbuf, iters); i++) run(i);
-    Q27_CUDA(cudaEventRecord(e0, ts()));
+    // replayed as one CUDA graph, as the engine's decode steps run (no per-launch host cost)
+    Q27_CUDA(cudaStreamSynchronize(ts()));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    Q27_CUDA(cudaStreamBeginCapture(ts(), cudaStreamCaptureModeThreadLocal));
     for (int i = 0; i < iters; i++) run(i);
+    Q27_CUDA(cudaStreamEndCapture(ts(), &graph));
+    Q27_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    Q27_CUDA(cudaGraphLaunch(exec, ts()));
+    Q27_CUDA(cudaEventRecord(e0, ts()));
+    Q27_CUDA(cudaGraphLaunch(exec, ts()));
     Q27_CUDA(cudaEventRecord(e1, ts()));
     Q27_CUDA(cudaEventSynchronize(e1));
     float ms = 0;
     Q27_CUDA(cudaEventElapsedTime(&ms, e0, e1));
     *us = 1000.f * ms / iters;
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
   });
