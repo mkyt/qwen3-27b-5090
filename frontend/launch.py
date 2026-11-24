@@ -28,6 +28,7 @@ MIN_BUDGET_GIB = 4.0
 VARIANTS = {"max_seqs": tuple(range(1, MAX_SEQS + 1)), "max_tokens": (32768, 65536, 131072, 196608, 262144),
             "vram_budget_gib": (None, 20.0, 22.0, 24.0, 26.0, 28.0)}  # (gdnfp4 needs about 19 GiB without a KV pool)
 LM_HEAD_ENV = os.environ.get("Q27_LM_HEAD_CKPT", "")  # (engine_target("quasar") sets it in this process)
+GGUF_ENV = os.environ.get("Q27_GGUF", "")  # (engine_target("gguf") sets it in this process)
 GiB = 1 << 30
 # Engine settings whose library default (q27lib.Engine, for the tests and scripts) is not the server's, set when
 # unset: the server starts the same with or without compose.yaml, which lists them too (tests/test_parsing.py).
@@ -208,6 +209,7 @@ class Launch:
         env = {"VISION": s["vision"], "MAX_SEQS": str(s["max_seqs"]),
                "VRAM_BUDGET_GIB": None if s["vram_budget_gib"] is None else f"{s['vram_budget_gib']:g}",
                "Q27_LM_HEAD_CKPT": str(snapshot(*TARGET)) if s["weights"] == "quasar" else LM_HEAD_ENV,
+               "Q27_GGUF": os.environ["Q27_GGUF"] if s["weights"] == "gguf" else GGUF_ENV or None,
                "Q27_ACT_A4X2": s["act_a4x2"]}
         return dict(self.base, model=str(path), weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=s["kv_dtype"], max_seqs=s["max_seqs"],

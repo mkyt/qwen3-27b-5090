@@ -1,7 +1,7 @@
 """Download the checkpoints the server starts with into the Hugging Face cache, with the Python standard library only:
 the Windows package runs it before the server (no huggingface_hub, uv or symlinks), and it works on Linux as well.
 
-    python scripts/download_weights.py [--weights gdnfp4|nvidia|quasar|ORG/NAME[@REVISION]] [--no-draft] [--jobs 4]
+    python scripts/download_weights.py [--weights gdnfp4|nvidia|quasar|gguf|ORG/NAME[@REVISION]] [--no-draft] [--jobs 4]
                                        [--also nvidia|quasar|bf16|ORG/NAME[@REVISION]]...
 
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
@@ -45,7 +45,8 @@ from qwen27b import paths  # noqa: E402
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
 RETRIES = 8  # per file, on network errors (each resumes from the .incomplete file), 5 s doubling up to 2 min apart
-PROFILE_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET]}
+PROFILE_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET],
+                "gguf": [paths.GDNFP4, paths.GGUF_Q4KXL]}  # (gguf: one file of the GGUF repository)
 # What the server reads besides the weights (frontend/tokenizer.py, launch.py); a chat template in
 # chat_template.jinja or tokenizer_config.json.
 SERVER_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json")
@@ -248,21 +249,21 @@ def main():
     pins = []
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         if w in PROFILE_PINS or w == "bf16":
-            new = [(repo, rev, None) for repo, rev in PROFILE_PINS.get(w, [paths.BF16])]
+            new = [(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in PROFILE_PINS.get(w, [paths.BF16])]
         elif repo := paths.hf_repo(w):
-            new = [(repo[0], repo[1] or "main", "check")]
+            new = [(repo[0], repo[1] or "main", "check", None)]
         else:
             sys.exit(f"{opt}: a profile ({', '.join(PROFILE_PINS)}) or ORG/NAME[@REVISION], not {w!r}")
         pins += [p for p in new if p not in pins]
     if not args.no_draft:
-        pins.append((*paths.DRAFTS.get(os.environ.get("SPEC") or "dspine", paths.DSPINE), None))
+        pins.append((*paths.DRAFTS.get(os.environ.get("SPEC") or "dspine", paths.DSPINE), None, None))
 
     todo, total = [], 0
-    for repo, rev, check in pins:
+    for repo, rev, check, only in pins:
         base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
         try:
             commit = commit_of(repo, rev)
-            listing = files_of(repo, commit)
+            listing = [f for f in files_of(repo, commit) if only is None or f[0] == only]
         except OSError as e:  # (offline: a snapshot already here is used as it is)
             try:
                 snap = paths.repo_snapshot(repo, rev)

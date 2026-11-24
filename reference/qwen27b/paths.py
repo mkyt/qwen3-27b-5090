@@ -55,7 +55,7 @@ def draft_snapshot(spec: str | None = None) -> pathlib.Path:
     return snapshot(*DRAFTS[spec or os.environ.get("SPEC") or "dspine"])
 
 
-PROFILES = ("gdnfp4", "nvidia", "quasar")
+PROFILES = ("gdnfp4", "nvidia", "quasar", "gguf")
 # Another checkpoint of the model on the Hugging Face Hub, e.g. a fine-tune quantized like NVIDIA's (modelopt) or
 # QUASAR (compressed-tensors): "org/name" (its main branch) or "org/name@revision" (a commit, branch or tag).
 HF_REPO = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
@@ -122,7 +122,11 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
     """The model directory the engine opens for a weight profile (nvidia | gdnfp4 | quasar), a Hugging Face repository
     (hf_repo: "org/name[@revision]", downloaded) or a directory, e.g. one from scripts/quantize_proj.py. QUASAR keeps
     the BF16 original lm_head, so the engine reads TARGET's NVFP4 one (Q27_LM_HEAD_CKPT, set here); other BF16
-    lm_heads are quantized at load."""
+    lm_heads are quantized at load. gguf: unsloth's UD-Q4_K_XL GGUF (GGUF_Q4KXL) for the text model, read by the engine
+    through Q27_GGUF (set here), with gdnfp4's directory for config.json, the tokenizer and the vision tower."""
+    if weights == "gguf":  # Phase G: the text model from GGUF_Q4KXL (Q27_GGUF, set here); the rest from gdnfp4
+        os.environ["Q27_GGUF"] = str(gguf_file(*GGUF_Q4KXL))
+        return engine_target("gdnfp4")
     if weights == "gdnfp4":  # Phase Q: GDN projections in NVFP4 (GPTQ), attention FP8
         try:
             return snapshot(*GDNFP4)
