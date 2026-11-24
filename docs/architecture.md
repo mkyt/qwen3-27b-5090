@@ -126,6 +126,20 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   KV cache.
 - **The draft model** (DFlash2, BF16 on disk) is quantized to NVFP4 while loading, with per-row scales and
   per-token dynamic activation scales ([§7](#7-speculative-decoding)).
+- **GGUF weights (`WEIGHTS=gguf`, experimental).** The text model can come from a llama.cpp GGUF of Qwen3.8-27B
+  (unsloth's `UD-Q4_K_XL`: Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL and IQ4_XS mixed per layer, 5.1 bits per weight on
+  average) without requantizing: the loader (`Q27_GGUF`) copies the blocks bit for bit into tiles of 16 rows x 256
+  values (`gg_tile`), undoes llama.cpp's reordering of the value heads by permuting rows (for `ssm_out`, whose input
+  columns stay in llama.cpp's order, the activations are permuted instead), and expands `ssm_alpha` / `ssm_beta` and
+  the embedding to BF16. Activations are quantized to q8_1 as in llama.cpp (int8 per 32 values with a scale). Decode
+  and verify (1 to 64 rows) run an int8 `mma.sync` skinny GEMM that unpacks 32 weights at a time (1 to 2 rows: a
+  dp4a kernel with the same results bit for bit); its split-K depends only on the matrix, so outputs do not change
+  with the row count. Prefill runs `gemm_gg`, 128 x 128 tiles without split-K. `config.json`, the tokenizer and the
+  vision tower still come from the `gdnfp4` directory; for the draft, an NVFP4 copy of the Q6_K `lm_head` is made at
+  load time. The weights take about 15.4 GiB on the GPU (14.1 for `gdnfp4`), so the KV pool holds 521,600 tokens.
+  Golden KL to the BF16 original is 0.0071 (0.043 for `gdnfp4`); prefill is about 0.35 times and decode about 0.85
+  times `gdnfp4`'s, because int8 tensor cores run at half the FP4 rate and every 32 values need a scale
+  multiply-add ([decisions.md](decisions.md#weights)).
 
 ## 5. Memory plan
 

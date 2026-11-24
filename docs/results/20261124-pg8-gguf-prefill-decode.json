@@ -1,0 +1,45 @@
+{
+ "weights": "gguf",
+ "kv_dtype": "nvfp4",
+ "tokens": 64,
+ "sampling": [
+  0.0,
+  20,
+  0.95
+ ],
+ "rows": [
+  {
+   "ctx": 19000,
+   "prefill_tok_s": 4007.6,
+   "prefill_s": [
+    4.741,
+    4.774
+   ],
+   "decode_ms": 12.534,
+   "decode_tok_s": 79.78,
+   "decode_ms_p90": 12.692
+  },
+  {
+   "ctx": 73000,
+   "prefill_tok_s": 3633.0,
+   "prefill_s": [
+    20.094,
+    20.272
+   ],
+   "decode_ms": 13.348,
+   "decode_tok_s": 74.92,
+   "decode_ms_p90": 13.497
+  },
+  {
+   "ctx": 194000,
+   "prefill_tok_s": 2983.6,
+   "prefill_s": [
+    65.023,
+    65.324
+   ],
+   "decode_ms": 14.879,
+   "decode_tok_s": 67.21,
+   "decode_ms_p90": 14.996
+  }
+ ]
+}
