@@ -244,7 +244,7 @@ gate without an explicit decision, recorded below with its numbers.
   scale 1). Decode reads it exactly in F16; prefill originally rounded it to E4M3 for the FP8 attention.
   Capacity: 1.78 times FP8 for the same memory. At first it stayed an option: KL to the BF16 original 0.0401
   against 0.0369 for FP8, needle, GSM8K and BFCL equal, decode not faster at the time. A mixed FP8-K / NVFP4-V
-  type was not built: NVFP4 keys were good enough.
+  type was not built: NVFP4 keys were good enough (it was later, for the GGUF weights: PK-7 below).
 - **P7-9: the NVFP4 KV cache became the default** (2026-10-11), after the prefill attention work below made it as
   fast as or faster than FP8. Quality with `gdnfp4` through the server:
   - Japanese set: passes (LLM-judged differences +0.0 / -1.5 / +1.5 / -0.8 points, every interval crossing 0).
@@ -259,6 +259,19 @@ gate without an explicit decision, recorded below with its numbers.
 
   Since agents send long contexts, capacity (1.73 times FP8: 589,888 against 339,968 tokens at the time) and
   prefill speed won. `KV_DTYPE=fp8` remains.
+- **PK-1: KV error measured on the GGUF weights** (2026-11-25). With `gdnfp4` (W4A4) two runs that differ only in
+  the KV type already differ by KL 0.033, so the KV cache's own error is measured with the GGUF weights (W4A8),
+  paired against the same weights with a BF16 cache (golden, 24,573 positions; perplexity against the BF16 original):
+  BF16 KV +0.33%, FP8 +0.36% (the FP8 cache's own difference is not significant), NVFP4 +0.63%. An emulation in the
+  reference model put an int8 cache (as llama.cpp's q8_0 or NInfer-all's) at FP8's size with nothing to gain, and a
+  Hadamard-rotated int8 K with int4 V (NInfer-all's rk8v4, 26,112 bytes per token) at the quality of FP8 K with
+  NVFP4 V (25,600 bytes). Neither int8 type was built.
+- **PK-7: FP8 K + NVFP4 V** (`KV_DTYPE=fp8k_nvfp4v`, 25 KiB per token). The middle type: about 1.25 times the tokens
+  of FP8 and 0.72 times those of NVFP4 (434,048 / 346,048 / 601,856 at 262K with `gdnfp4`, 376,256 / 303,040 /
+  521,600 with GGUF), and half NVFP4's error: on the GGUF weights perplexity +0.44% and KL 0.0074 to the BF16
+  original (FP8 0.0074, NVFP4 0.0099). It reuses the FP8 key path and the NVFP4 value path: the prefill runs the FP8
+  kernel (mode 2) with V from the E4M3 staging buffer, the decode and verify the FP8 MMAs with V converted per
+  chunk. A page of a layer keeps its K rows and then its V rows, so both planes have one page stride.
 
 ## Prefill
 

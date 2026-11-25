@@ -81,7 +81,8 @@ Model::Model(const Options& opt) : opt_(opt) {
 
   // Sequence state (a verify block writes up to 8 positions past the committed length).
   max_pages_ = int(ceil_div(opt.max_tokens + kSpecBlock, kPageTokens));
-  kv_page_bytes_ = size_t(kPageTokens) * kKvHeads * kv_row_bytes(opt.kv_type);
+  kv_page_bytes_ = kv_slice_page_bytes(opt.kv_type);
+  kv_slices_ = kAttnLayers * kv_slices_per_layer(opt.kv_type);
   // Pages per KV block: a block's slice spans 2 MiB at least (Q27_KV_BLOCK: another size, for A/B).
   kv_block_ = int(ceil_div(size_t(2) << 20, kv_page_bytes_));
   if (const char* e = getenv("Q27_KV_BLOCK"); e && atoi(e) > 0) kv_block_ = atoi(e);
@@ -167,8 +168,9 @@ Model::Model(const Options& opt) : opt_(opt) {
   // NVFP4 KV (P7-8): the prefill attention reads the context rounded to E4M3 from here: V only (1 KiB / token)
   // for mode 3 (the default), K and V for Q27_ATTN_FP8=2 at start.
   size_t o_fst = 0;
-  if (opt.kv_type == KvType::NVFP4 && attention_prefill_stage_on()) {
-    const bool v_only = attention_prefill_mode(KvType::NVFP4, true) == 3;
+  // K FP8 + V NVFP4 (PK-7): V only, always (its prefill reads K from the cache).
+  if ((opt.kv_type == KvType::NVFP4 || opt.kv_type == KvType::FP8_NVFP4) && attention_prefill_stage_on()) {
+    const bool v_only = opt.kv_type == KvType::FP8_NVFP4 || attention_prefill_mode(KvType::NVFP4, true) == 3;
     fa_stage_bytes_ = attention_prefill_stage_bytes(max_pages_ * kPageTokens, v_only);
     o_fst = act_.add("prefill attention E4M3 KV", fa_stage_bytes_);
   }
@@ -201,7 +203,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   // kv_total - k park_pages_), contiguous memory since the pool is block-major. An area's pages hold KV while
   // no sequence is parked there; seq_park moves them out (reserve_area).
   Q27_CHECK(opt.park_slots >= 0 && opt.park_slots <= 15, "park_slots: 0 .. 15");
-  const size_t per_page = 2 * kAttnLayers * kv_page_bytes_;
+  const size_t per_page = size_t(kv_slices_) * kv_page_bytes_;
   park_pages_ = int(round_up(ceil_div(ckpt_bytes_, per_page), kv_block_));
   const int park_all = opt.park_slots * park_pages_;
 
@@ -276,7 +278,11 @@ Model::Model(const Options& opt) : opt_(opt) {
   }
 
   kv_base_ = kv_.at<char>(o_kv);
-  for (int l = 0; l < kAttnLayers; l++) kv_layers_.push_back({kv_page(0, 2 * l), kv_page(0, 2 * l + 1)});
+  for (int l = 0; l < kAttnLayers; l++)
+    if (kv_slices_per_layer(opt.kv_type) == 1)
+      kv_layers_.push_back({kv_page(0, l), kv_page(0, l) + kv_v_offset(opt.kv_type)});
+    else
+      kv_layers_.push_back({kv_page(0, 2 * l), kv_page(0, 2 * l + 1)});
   parked_.resize(opt.park_slots);
   for (int i = 0; i < opt.park_slots; i++) {
     const int first = kv_total - (i + 1) * park_pages_;
@@ -733,7 +739,7 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
         for (size_t i = full; i < pages.size(); i++) pool_.unref(pages[i]);
         throw KvFull("KV pool exhausted");
       }
-      for (int sl = 0; sl < kKvSlices; sl++)
+      for (int sl = 0; sl < kv_slices_; sl++)
         Q27_CUDA(cudaMemcpyAsync(kv_page(p, sl), kv_page(pages[full], sl), kv_page_bytes_, cudaMemcpyDeviceToDevice, s_));
       seq_pages_.push_back(p);
     }
@@ -2001,18 +2007,19 @@ void Model::spec_stats(int64_t* out) {
 void Model::debug_kv(int layer, int pos, int n, void* out) {
   spec_flush();
   Q27_CUDA(cudaStreamSynchronize(s_));
-  const size_t row = size_t(kKvHeads) * kv_row_bytes(opt_.kv_type);
   std::vector<int32_t> pt(max_pages_);
   Q27_CUDA(cudaMemcpy(pt.data(), page_table_, pt.size() * 4, cudaMemcpyDeviceToHost));
   char* o = static_cast<char*>(out);
-  for (int kv = 0; kv < 2; kv++)
+  for (int kv = 0; kv < 2; kv++) {
+    const size_t row = size_t(kKvHeads) * kv_row_bytes(opt_.kv_type, kv == 0);  // the 4 heads of a token
     for (int i = 0; i < n; i++) {
       const int p = pos + i;
       const char* base = static_cast<const char*>(kv ? kv_layers_[layer].v : kv_layers_[layer].k);
-      Q27_CUDA(cudaMemcpy(o, base + (size_t(pt[p / kPageTokens]) * kPageTokens + p % kPageTokens) * row, row,
+      Q27_CUDA(cudaMemcpy(o, base + size_t(pt[p / kPageTokens]) * kv_page_bytes_ + size_t(p % kPageTokens) * row, row,
                           cudaMemcpyDeviceToHost));
       o += row;
     }
+  }
 }
 
 void Model::debug_ssm(int gi, float* out) {
@@ -2107,9 +2114,9 @@ void Model::reserve_range(int lo, int hi) {
       const int q = pool_.alloc_outside(lo, hi);
       pool_.move(p, q);
       to.emplace_back(p, q);
-      // The page's slices are kv_block_ pages apart: one 2D copy of kKvSlices rows.
+      // The page's slices are kv_block_ pages apart: one 2D copy of kv_slices_ rows.
       const size_t pitch = size_t(kv_block_) * kv_page_bytes_;
-      Q27_CUDA(cudaMemcpy2DAsync(kv_page(q, 0), pitch, kv_page(p, 0), pitch, kv_page_bytes_, kKvSlices,
+      Q27_CUDA(cudaMemcpy2DAsync(kv_page(q, 0), pitch, kv_page(p, 0), pitch, kv_page_bytes_, kv_slices_,
                                  cudaMemcpyDeviceToDevice, s_));
     }
     std::sort(to.begin(), to.end());
@@ -2131,7 +2138,7 @@ int Model::kv_lend(size_t bytes) {
   // (without the prefix cache the pool is sized to max_tokens and the parking areas: nothing to spare)
   if (!kv_.vmm() || !cache_on_ || bytes == 0) return -1;
   // Whole blocks (contiguous memory, the pool being block-major) covering `bytes` of whole VMM chunks.
-  const size_t block_bytes = size_t(kv_block_) * kKvSlices * kv_page_bytes_;
+  const size_t block_bytes = size_t(kv_block_) * kv_slices_ * kv_page_bytes_;
   const int blocks = int(ceil_div(bytes + 2 * Pool::kVmmChunk, block_bytes));
   // The highest gap below the parking areas that no other loan holds.
   std::vector<std::pair<int, int>> held;  // (hi, lo) of the loans out, highest first

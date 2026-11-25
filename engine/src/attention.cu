@@ -53,6 +53,29 @@ template <class KV>
 __device__ __forceinline__ const uint8_t* kv_row_ptr(const KV* base, int64_t row) {
   return reinterpret_cast<const uint8_t*>(base) + row * kKvRowBytes<KV>;
 }
+// K FP8 + V NVFP4 KV (PK-7, KvType::FP8_NVFP4): the K plane holds E4M3 rows (256 bytes, as the FP8 cache), the V
+// plane NVFP4 rows (144 bytes). A page of one layer is its 256 K rows then its 256 V rows (102,400 bytes), so the
+// two planes share one page stride: K at base + page * stride, V 65,536 bytes further (KvLayer::v).
+// KV = MixKv is the layout tag of the kernels; their K / V pointers have the plane types KPlane / VPlane.
+struct MixKv {
+  uint8_t x;
+};
+template <class KV>
+constexpr bool kKvMix = std::is_same_v<KV, MixKv>;
+template <class KV>
+using KPlane = std::conditional_t<kKvMix<KV>, uint8_t, KV>;
+template <class KV>
+using VPlane = std::conditional_t<kKvMix<KV>, Fp4Kv, KV>;
+constexpr int kPageRows = kPageTokens * kKvHeads;  // rows of a page (token, KV head)
+template <class KV>
+constexpr int64_t kKvPageStride =
+    kKvMix<KV> ? int64_t(kPageRows) * (kKvRowBytes<uint8_t> + kKvRowBytes<Fp4Kv>) : int64_t(kPageRows) * kKvRowBytes<KV>;
+// Row `row` (page * kPageRows + slot, as kv_row) of a plane P of the layout KV.
+template <class KV, class P>
+__device__ __forceinline__ const uint8_t* kv_plane_ptr(const P* base, int64_t row) {
+  if constexpr (!kKvMix<KV>) return kv_row_ptr(base, row);
+  return reinterpret_cast<const uint8_t*>(base) + (row / kPageRows) * kKvPageStride<KV> + (row % kPageRows) * kKvRowBytes<P>;
+}
 
 __device__ __forceinline__ uint8_t cvt_e2m1x2(float even, float odd) {
   uint16_t r;
@@ -105,8 +128,8 @@ __device__ __forceinline__ void load8_fp4(const uint8_t* row, int d0, float* x) 
 // kBatch (P6-10): row t belongs to lane lanes.lr.lane(t) (its position, page table and rotary delta).
 template <class KV, bool kBatch = false>
 __global__ void attn_prep_kernel(const float* qg, int ldq, const float* k, const float* v, int ldkv,
-                                 const bf16* q_norm, const bf16* k_norm, const int32_t* pos_dev, KV* kc, KV* vc,
-                                 const int32_t* page_table, float* q_out, const SpecTree* tree, RopePos rope,
+                                 const bf16* q_norm, const bf16* k_norm, const int32_t* pos_dev, KPlane<KV>* kc,
+                                 VPlane<KV>* vc, const int32_t* page_table, float* q_out, const SpecTree* tree, RopePos rope,
                                  SeqLanes lanes) {
   pdl_trigger();
   int t = blockIdx.x, slot = blockIdx.y, d = threadIdx.x;
@@ -161,6 +184,10 @@ __global__ void attn_prep_kernel(const float* qg, int ldq, const float* k, const
   }
   if (is_q) {
     q_out[(int64_t(t) * kHeads + head) * kHeadDim + d] = x;
+  } else if constexpr (kKvMix<KV>) {
+    const int64_t row = kv_row(page_table, pos, head);
+    const_cast<uint8_t*>(kv_plane_ptr<KV>(kc, row))[d] = to_kv<uint8_t>(x);
+    store_fp4(const_cast<uint8_t*>(kv_plane_ptr<KV>(vc, row)), v[int64_t(t) * ldkv + head * kHeadDim + d], d);
   } else if constexpr (kKvFp4<KV>) {
     const int64_t row = kv_row(page_table, pos, head);
     store_fp4(const_cast<uint8_t*>(kv_row_ptr(kc, row)), x, d);
@@ -303,7 +330,7 @@ constexpr int kDecPrefetchKeys = 4;  // per warp, prefetched to L2 before the PD
 
 template <class KV>
 __global__ void __launch_bounds__(kDecWarps * 32) attention_decode_kernel(const float* q, const int32_t* pos_dev, int T,
-                                                                          const KV* kc, const KV* vc,
+                                                                          const KPlane<KV>* kc, const VPlane<KV>* vc,
                                                                           const int32_t* page_table, int splits,
                                                                           int min_keys, int prefetch_keys,
                                                                           DecPartial part, const SpecTree* tree) {
@@ -337,11 +364,12 @@ __global__ void __launch_bounds__(kDecWarps * 32) attention_decode_kernel(const 
     // previous kernels finish (the new keys pos0 + t come from attn_prep, after the wait).
     int t, sp, k_begin, k_end;
     range(first, t, sp, k_begin, k_end);
-    if (lane < (kKvRowBytes<KV> + 127) / 128) {
+    if (lane < (kKvRowBytes<KPlane<KV>> + 127) / 128) {
       for (int i = 0, j = k_begin + warp; i < prefetch_keys && j < min(k_end, pos0); i++, j += kDecWarps) {
         const int64_t row = kv_row(page_table, j, g);
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(kv_row_ptr(kc, row) + lane * 128));
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(kv_row_ptr(vc, row) + lane * 128));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(kv_plane_ptr<KV>(kc, row) + lane * 128));
+        if (lane < (kKvRowBytes<VPlane<KV>> + 127) / 128)
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(kv_plane_ptr<KV>(vc, row) + lane * 128));
       }
     }
   }
@@ -372,7 +400,11 @@ __global__ void __launch_bounds__(kDecWarps * 32) attention_decode_kernel(const 
       for (int u = 0; u < kDecUnroll; u++) {
         int j = j0 + u * kDecWarps;
         if (j < k_end) {
-          if constexpr (kKvFp4<KV>) {
+          if constexpr (kKvMix<KV>) {
+            const int64_t row = kv_row(page_table, slot(j), g);
+            load8(kv_plane_ptr<KV>(kc, row) + d0, kx[u]);
+            load8_fp4(kv_plane_ptr<KV>(vc, row), d0, vx[u]);
+          } else if constexpr (kKvFp4<KV>) {
             const int64_t row = kv_row(page_table, slot(j), g);
             load8_fp4(kv_row_ptr(kc, row), d0, kx[u]);
             load8_fp4(kv_row_ptr(vc, row), d0, vx[u]);
@@ -922,14 +954,15 @@ constexpr int kFaSmemFp4 = 2 * 2 * kFaK * kKvRowBytes<Fp4Kv> + kFaStageBytes;  /
 constexpr int kFaSmemFp4F8 = 2 * 2 * kFaK * kKvRowBytes<Fp4Kv> + 2 * kFaK * kHeadDim + kHeadDim * kFaK;  // (V^T: kFaVtBytes)
 
 __device__ __forceinline__ uint32_t sw8(int row, int unit);
-template <int kRows, int kThreads>
-__device__ __forceinline__ void fp4_chunk_to_e4m3(uint32_t src, uint32_t dst, int tid) {
+// kN consecutive NVFP4 rows (144 bytes) at src -> kN E4M3 rows (sw8) at dst.
+template <int kN, int kThreads>
+__device__ __forceinline__ void fp4_rows_to_e4m3(uint32_t src, uint32_t dst, int tid) {
   constexpr int kRow = kKvRowBytes<Fp4Kv>;
-  static_assert(2 * kRows * 8 % kThreads == 0, "whole passes");
+  static_assert(kN * 8 % kThreads == 0, "whole passes");
 #pragma unroll
-  for (int j = 0; j < 2 * kRows * 8 / kThreads; j++) {
-    const int u = tid + j * kThreads, kv = u / (kRows * 8), r = u / 8 % kRows, col = u % 8;
-    const uint32_t row = src + (kv * kRows + r) * kRow;
+  for (int j = 0; j < kN * 8 / kThreads; j++) {
+    const int u = tid + j * kThreads, r = u / 8, col = u % 8;
+    const uint32_t row = src + r * kRow;
     uint32_t w[4], sc;
     asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3])
@@ -944,12 +977,17 @@ __device__ __forceinline__ void fp4_chunk_to_e4m3(uint32_t src, uint32_t dst, in
       asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(hi) : "r"(h[2 * i + 1]));
       e[i] = uint32_t(lo) | uint32_t(hi) << 16;
     }
-    const uint32_t d = dst + kv * kRows * kHeadDim;
 #pragma unroll
     for (int x = 0; x < 2; x++)
-      asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(d + sw8(r, 2 * col + x)), "r"(e[4 * x]),
+      asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(dst + sw8(r, 2 * col + x)), "r"(e[4 * x]),
                    "r"(e[4 * x + 1]), "r"(e[4 * x + 2]), "r"(e[4 * x + 3]));
   }
+}
+// kRows of K then kRows of V (kRows % 8 == 0, so the sw8 rows of V are those of a chunk at dst + kRows rows).
+template <int kRows, int kThreads>
+__device__ __forceinline__ void fp4_chunk_to_e4m3(uint32_t src, uint32_t dst, int tid) {
+  static_assert(kRows % 8 == 0);
+  fp4_rows_to_e4m3<2 * kRows, kThreads>(src, dst, tid);
 }
 // NVFP4 KV: mode 0 converts the chunk to f16 (exact; f16 MMAs), mode 2 rounds it to E4M3 (sw8 rows) and
 // runs the FP8 MMAs below (about 1.6x faster; the extra rounding is small next to FP4's own).
@@ -979,18 +1017,22 @@ __host__ __device__ constexpr int fa_splits(int bend) { return bend > kFaSplitMi
 
 template <class KV, int kF8 = 0>
 __global__ void __launch_bounds__(kFaWarps * 32, 1) attention_fa_kernel(const float* q, const float* qg, int T, int pos0,
-                                                                        const KV* kc, const KV* vc,
+                                                                        const KPlane<KV>* kc, const VPlane<KV>* vc,
                                                                         const int32_t* page_table, float* out,
                                                                         float* part, const uint8_t* v8 = nullptr,
                                                                         const int32_t* vpt = nullptr) {
-  constexpr bool kFp8 = kKvFp8<KV>, kFp4 = kKvFp4<KV>;
+  // K FP8 + V NVFP4 KV (mode 2 only): the FP8 KV kernel with K from the cache and V in E4M3 from the stage
+  // (v8 behind vpt: the rows as attention_fa_kernel<Fp4Kv, 2> rounds them).
+  constexpr bool kMix = kKvMix<KV>;
+  static_assert(!kMix || kF8 == 2, "K FP8 + V NVFP4 KV: mode 2");
+  constexpr bool kFp8 = kKvFp8<KV> || kMix, kFp4 = kKvFp4<KV>;
   constexpr bool kHalf = kFp4 && kF8 == 0;  // NVFP4 KV: f16 operands (its values are exact in f16)
   static_assert((kF8 <= 2 && (kF8 == 0 || kFp8 || (kFp4 && kF8 == 2))) || (kF8 == 3 && kFp4),
                 "FP8 MMAs need FP8 KV (or NVFP4 rounded to E4M3, mode 2); mode 3 needs NVFP4 KV");
   // Mode 3 (P7-8, NVFP4 KV): Q K^T on the native FP4 MMA (K's rows as they are in the cache, Q in NVFP4),
   // V read in E4M3 from the stage (v8 behind vpt) and P V as mode 2. A stage: K raw (linear), V E4M3 (sw8).
   constexpr bool kQk4 = kF8 == 3;
-  constexpr int kRowBytes = kKvRowBytes<KV>;
+  constexpr int kRowBytes = kKvRowBytes<KPlane<KV>>;
   constexpr int kStageBytes = kQk4 ? kFaK * (kRowBytes + kHeadDim) : 2 * kFaK * kRowBytes;
   constexpr int kUnits = kFaK * (kRowBytes / 16);  // 16-byte units of K (or V) per chunk
   extern __shared__ __align__(128) uint8_t fa_smem[];
@@ -1037,7 +1079,12 @@ __global__ void __launch_bounds__(kFaWarps * 32, 1) attention_fa_kernel(const fl
       const bool ok = key < kend;
       const int64_t row = ok ? kv_row(page_table, key, g) : 0;
       const uint32_t off = kF8 && kFp8 ? sw8(r, col) : kFp8 || kFp4 ? r * kRowBytes + col * 16 : tc_swz(r, col);
-      const uint8_t *ksrc = kv_row_ptr(kc, row) + col * 16, *vsrc = kv_row_ptr(vc, row) + col * 16;
+      const uint8_t* ksrc = kv_plane_ptr<KV>(kc, row) + col * 16;
+      const uint8_t* vsrc;
+      if constexpr (kMix)
+        vsrc = v8 + (ok ? kv_row(vpt, key, g) : 0) * kHeadDim + col * 16;
+      else
+        vsrc = kv_row_ptr(vc, row) + col * 16;
 #ifndef Q27_X_NOLOAD
       cp_async16z(st + off, ksrc, ok);
       cp_async16z(st + kFaK * kRowBytes + off, vsrc, ok);
@@ -1465,6 +1512,8 @@ __host__ __device__ constexpr int64_t fa_stage_pt_bytes(int64_t cap) {  // cap: 
   return (cap / kPageTokens * 4 + 255) / 256 * 256;
 }
 // first = 1: V only (mode 3 reads K as it is), right after the page table.
+// KV = MixKv (K FP8 + V NVFP4): first = 1, V only (kc unused).
+template <class KV>
 __global__ void kv_fp4_to_e4m3_kernel(const Fp4Kv* kc, const Fp4Kv* vc, const int32_t* page_table, int n,
                                       uint8_t* stage, int first) {
   const int64_t per = int64_t(n) * kKvHeads * 8;
@@ -1474,7 +1523,7 @@ __global__ void kv_fp4_to_e4m3_kernel(const Fp4Kv* kc, const Fp4Kv* vc, const in
   if (u - first * per < cap / kPageTokens) ident[u - first * per] = int32_t(u - first * per);
   if (u >= 2 * per) return;
   const int kv = int(u / per), key = int(u % per / (kKvHeads * 8)), head = int(u / 8 % kKvHeads), col = int(u % 8);
-  const uint8_t* row = kv_row_ptr(kv ? vc : kc, kv_row(page_table, key, head));
+  const uint8_t* row = kv_plane_ptr<KV>(kv ? vc : kc, kv_row(page_table, key, head));
   const uint4 w4 = __ldg(reinterpret_cast<const uint4*>(row + col * 16));
   const uint32_t w[4] = {w4.x, w4.y, w4.z, w4.w};
   const uint32_t sc = __ldg(reinterpret_cast<const uint16_t*>(row + kHeadDim / 2 + 2 * col));
@@ -1505,14 +1554,14 @@ constexpr int kT8Rows = 16;
 #define Q27_X_T8RAW 3
 #endif
 template <class KV>
-constexpr int kT8Ahead = kKvFp8<KV> ? Q27_X_T8RAW - 2 : Q27_X_T8RAW - 1;  // FP8: K is read from its raw slot
+constexpr int kT8Ahead = kKvFp8<KV> || kKvMix<KV> ? Q27_X_T8RAW - 2 : Q27_X_T8RAW - 1;  // FP8 K: read from its raw slot
 constexpr int kT8Raw = Q27_X_T8RAW;
 constexpr int kT8Grp = 4;  // compute warps of a single row tile (Q27_ATTN_TC8_GRP=0: 1)
-// Per converted slot: (NVFP4: K and V in E4M3 rows) then V^T.
+// Per converted slot: (NVFP4: K and V in E4M3 rows; K FP8 + V NVFP4: V in E4M3 rows) then V^T.
 template <class KV>
-constexpr int kT8Conv = (kKvFp4<KV> ? 2 * kTcChunk * kHeadDim : 0) + kFaVtBytes;
+constexpr int kT8Conv = (kKvFp4<KV> ? 2 * kTcChunk * kHeadDim : kKvMix<KV> ? kTcChunk * kHeadDim : 0) + kFaVtBytes;
 template <class KV>
-constexpr int kT8Smem = kT8Raw * 2 * kTcChunk * kKvRowBytes<KV> + 2 * kT8Conv<KV>;
+constexpr int kT8Smem = kT8Raw * kTcChunk * (kKvRowBytes<KPlane<KV>> + kKvRowBytes<VPlane<KV>>) + 2 * kT8Conv<KV>;
 
 // kWide: up to 6 row tiles (T <= 16: DSpine's verify), launch bounds for 6 compute warps (other instances keep the
 // register budget of 4).
@@ -1525,10 +1574,10 @@ template <bool kWide>
 constexpr int kT8Prod = kWide ? Q27_X_T8WPROD * 32 : kTcProd;
 template <class KV, bool kBatch = false, bool kWide = false>
 __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod<kWide>, 1) attention_tc8_kernel(const float* q, const int32_t* pos_dev, int T,
-                                                                          const KV* kc, const KV* vc,
+                                                                          const KPlane<KV>* kc, const VPlane<KV>* vc,
                                                                           const int32_t* page_table, int splits,
                                                                           DecPartial part, SeqLanes lanes) {
-  static_assert(kKvFp8<KV> || kKvFp4<KV>, "FP8 or NVFP4 KV");
+  static_assert(kKvFp8<KV> || kKvFp4<KV> || kKvMix<KV>, "FP8, NVFP4 or K FP8 + V NVFP4 KV");
   pdl_trigger();
   if constexpr (kBatch) {
     const int z = blockIdx.z;
@@ -1538,10 +1587,12 @@ __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod
     part.acc += rows * splits * kHeadDim, part.ml += rows * splits * 2;
     T = lr.rows(z);
   }
-  constexpr bool kFp4 = kKvFp4<KV>;
-  constexpr int kRowBytes = kKvRowBytes<KV>;
+  constexpr bool kFp4 = kKvFp4<KV>, kMix = kKvMix<KV>;
+  constexpr int kRowBytes = kKvRowBytes<KPlane<KV>>;   // K rows (and V rows but for kMix)
+  constexpr int kVRowBytes = kKvRowBytes<VPlane<KV>>;
   constexpr int kUnits = kTcChunk * (kRowBytes / 16);
-  constexpr int kStageBytes = 2 * kTcChunk * kRowBytes;
+  constexpr int kVUnits = kTcChunk * (kVRowBytes / 16);
+  constexpr int kStageBytes = kTcChunk * (kRowBytes + kVRowBytes);  // K, then V
   constexpr int kR = kT8Raw, kAhead = kT8Ahead<KV>;
   constexpr int kProd = kT8Prod<kWide>;
   extern __shared__ __align__(128) uint8_t tc_smem[];
@@ -1573,8 +1624,21 @@ __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod
         const bool ok = key < kmax;
         const int64_t row = (int64_t(page) * kPageTokens + key % kPageTokens) * kKvHeads + g;
         const uint32_t off = kFp4 ? r * kRowBytes + col * 16 : sw8(r, col);
-        cp_async16z(st + off, kv_row_ptr(kc, row) + col * 16, ok);
-        cp_async16z(st + kTcChunk * kRowBytes + off, kv_row_ptr(vc, row) + col * 16, ok);
+        cp_async16z(st + off, kv_plane_ptr<KV>(kc, row) + col * 16, ok);
+        if constexpr (!kMix) cp_async16z(st + kTcChunk * kRowBytes + off, kv_row_ptr(vc, row) + col * 16, ok);
+      }
+      if constexpr (kMix) {  // V: the NVFP4 rows as they are (linear), after the K rows
+#pragma unroll
+        for (int j = 0; j < (kVUnits + kProd - 1) / kProd; j++) {
+          const int u = ptid + j * kProd, r = u / (kVRowBytes / 16), col = u % (kVRowBytes / 16);
+          if (kVUnits % kProd != 0 && u >= kVUnits) break;
+          const int key = c * kTcChunk + r;
+          if (phase == 0 && key >= pos0) continue;
+          if (phase == 1 && key < pos0) continue;
+          const int64_t row = (int64_t(page) * kPageTokens + key % kPageTokens) * kKvHeads + g;
+          cp_async16z(st + kTcChunk * kRowBytes + r * kVRowBytes + col * 16, kv_plane_ptr<KV>(vc, row) + col * 16,
+                      key < kmax);
+        }
       }
     };
     for (int i = 0; i < kAhead; i++) {
@@ -1601,6 +1665,10 @@ __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod
           fp4_chunk_to_e4m3<kTcChunk, kProd>(src, slot, ptid);
           asm volatile("bar.sync 1, %0;" ::"n"(kProd));
           vraw = slot + kTcChunk * kHeadDim;
+        } else if constexpr (kMix) {  // V only (K is read in place)
+          fp4_rows_to_e4m3<kTcChunk, kProd>(vraw, slot, ptid);
+          asm volatile("bar.sync 1, %0;" ::"n"(kProd));
+          vraw = slot;
         }
         const uint32_t vtbase = slot + kT8Conv<KV> - kFaVtBytes;
 #ifdef Q27_X_T8NOVT
@@ -1865,8 +1933,27 @@ __global__ void kv_commit_kernel(KvLayer* layers, const int32_t* page_table, con
   pdl_trigger();
   pdl_wait();
   const int layer = blockIdx.x, head = blockIdx.y / 2, d = threadIdx.x;
-  KV* base = static_cast<KV*>(blockIdx.y % 2 ? layers[layer].v : layers[layer].k);
   const int pos = *pos_dev, n = *ncommit;
+  if constexpr (kKvMix<KV>) {  // byte rows: K 256, V 144 bytes
+    const bool is_v = blockIdx.y % 2;
+    auto* base = static_cast<uint8_t*>(is_v ? layers[layer].v : layers[layer].k);
+    const bool on = d < (is_v ? kKvRowBytes<Fp4Kv> : kKvRowBytes<uint8_t>);
+    auto at = [&](int p) {
+      const int64_t row = kv_row(page_table, p, head);
+      return const_cast<uint8_t*>(is_v ? kv_plane_ptr<KV>(reinterpret_cast<const Fp4Kv*>(base), row)
+                                       : kv_plane_ptr<KV>(base, row)) + d;
+    };
+    uint8_t val[kSpecBlock];
+#pragma unroll
+    for (int i = 0; i < kSpecBlock; i++)
+      if (on && i < n && cpath[i] != i) val[i] = *at(pos + cpath[i]);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kSpecBlock; i++)
+      if (on && i < n && cpath[i] != i) *at(pos + i) = val[i];
+    return;
+  } else {
+  KV* base = static_cast<KV*>(blockIdx.y % 2 ? layers[layer].v : layers[layer].k);
   constexpr int kElems = kKvFp4<KV> ? kKvRowBytes<KV> : kHeadDim;  // elements of a row (NVFP4: bytes)
   const bool on = d < kElems;
   KV val[kSpecBlock];
@@ -1877,6 +1964,7 @@ __global__ void kv_commit_kernel(KvLayer* layers, const int32_t* page_table, con
 #pragma unroll
   for (int i = 0; i < kSpecBlock; i++)
     if (on && i < n && cpath[i] != i) base[kv_row(page_table, pos + i, head) * kElems + d] = val[i];
+  }
 }
 
 int g_attn_sms = 0;
@@ -1893,6 +1981,9 @@ void attn_prep(const float* qg, int ldq, const float* k, const float* v, int ldk
   else if (kv_type == KvType::NVFP4)
     launch_pdl(attn_prep_kernel<Fp4Kv>, dim3(grid), dim3(kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
                pos_dev, static_cast<Fp4Kv*>(kv.k), static_cast<Fp4Kv*>(kv.v), page_table, q_out, tree, rope, SeqLanes{});
+  else if (kv_type == KvType::FP8_NVFP4)
+    launch_pdl(attn_prep_kernel<MixKv>, dim3(grid), dim3(kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
+               pos_dev, static_cast<uint8_t*>(kv.k), static_cast<Fp4Kv*>(kv.v), page_table, q_out, tree, rope, SeqLanes{});
   else
     launch_pdl(attn_prep_kernel<uint8_t>, dim3(grid), dim3(kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
                pos_dev, static_cast<uint8_t*>(kv.k), static_cast<uint8_t*>(kv.v), page_table, q_out, tree, rope,
@@ -1912,7 +2003,7 @@ bool attention_prefill_stage_on() {
 int attention_prefill_mode(KvType kv_type, bool staged) {
   const char* e = getenv("Q27_ATTN_FP8");
   if (e && *e) return atoi(e);
-  return kv_type == KvType::NVFP4 && staged && attention_prefill_stage_on() ? 3 : 2;
+  return kv_type == KvType::NVFP4 && staged && attention_prefill_stage_on() ? 3 : 2;  // (FP8_NVFP4: 2 only)
 }
 
 void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvType kv_type,
@@ -1936,6 +2027,8 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
                                     kFaSmemFp4F8));
       Q27_CUDA(cudaFuncSetAttribute(attention_fa_kernel<Fp4Kv, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kFaSmemFp4Q4));
+      Q27_CUDA(cudaFuncSetAttribute(attention_fa_kernel<MixKv, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    kFaSmemF8[2]));
       return true;
     }();
     (void)init;
@@ -1963,7 +2056,7 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
         const int64_t cap = round_up(n, kPageTokens);
         const int64_t threads = std::max<int64_t>((2 - first) * int64_t(n) * kKvHeads * 8, cap / kPageTokens);
         auto* st = static_cast<uint8_t*>(stage);
-        kv_fp4_to_e4m3_kernel<<<unsigned(ceil_div(threads, 256)), 256, 0, s>>>(kc, vc, page_table, n, st, first);
+        kv_fp4_to_e4m3_kernel<Fp4Kv><<<unsigned(ceil_div(threads, 256)), 256, 0, s>>>(kc, vc, page_table, n, st, first);
         const uint8_t* k8 = st + fa_stage_pt_bytes(cap);
         const auto* ident = reinterpret_cast<const int32_t*>(st);
         const uint8_t* v8 = k8 + (first ? 0 : cap * kKvHeads * kHeadDim);
@@ -1976,8 +2069,22 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
         attention_fa_kernel<Fp4Kv, 2><<<grid, kFaWarps * 32, kFaSmemFp4F8, s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
       else
         attention_fa_kernel<Fp4Kv><<<grid, kFaWarps * 32, kFaSmemFp4, s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
-    }
-    else {
+    } else if (kv_type == KvType::FP8_NVFP4) {
+      // K FP8 + V NVFP4 (PK-7): V rounded to E4M3 into the stage once per call (as NVFP4 mode 3), then the FP8 KV
+      // kernel (mode 2) with K from the cache.
+      Q27_CHECK(attention_prefill_mode(kv_type, true) == 2, "attention: K FP8 + V NVFP4 KV runs Q27_ATTN_FP8=2 only");
+      const int n = pos0 + T;
+      Q27_CHECK(stage && attention_prefill_stage_on() && stage_bytes >= attention_prefill_stage_bytes(n, true),
+                "attention: K FP8 + V NVFP4 KV needs the V stage (Q27_ATTN_FP4_STAGE=1)");
+      const auto* kc = static_cast<const uint8_t*>(kv.k);
+      const auto* vc = static_cast<const Fp4Kv*>(kv.v);
+      const int64_t cap = round_up(n, kPageTokens);
+      const int64_t threads = std::max<int64_t>(int64_t(n) * kKvHeads * 8, cap / kPageTokens);
+      auto* st = static_cast<uint8_t*>(stage);
+      kv_fp4_to_e4m3_kernel<MixKv><<<unsigned(ceil_div(threads, 256)), 256, 0, s>>>(vc, vc, page_table, n, st, 1);
+      attention_fa_kernel<MixKv, 2><<<grid, kFaWarps * 32, kFaSmemF8[2], s>>>(
+          q, qg, T, pos0, kc, vc, page_table, out, part, st + fa_stage_pt_bytes(cap), reinterpret_cast<const int32_t*>(st));
+    } else {
       // FP8 MMAs (FP8 KV): Q27_ATTN_FP8 = 2 (Q K^T and P V, the default), 1 (P V) or 0 (BF16), read per call.
       const int f8 = attention_prefill_mode(kv_type, false);
       const auto* kc = static_cast<const uint8_t*>(kv.k);
@@ -1995,7 +2102,8 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
     Q27_CUDA(cudaGetLastError());
     return;
   }
-  Q27_CHECK(kv_type != KvType::NVFP4, "attention: the CUDA-core prefill kernel has no NVFP4 KV");
+  Q27_CHECK(kv_type != KvType::NVFP4 && kv_type != KvType::FP8_NVFP4,
+            "attention: the CUDA-core prefill kernel has no NVFP4 KV");
   dim3 grid(kHeads, unsigned(ceil_div(T, kBq)));
   if (kv_type == KvType::BF16) {
     static bool init = [] {
@@ -2044,10 +2152,19 @@ static bool tc_f8(KvType kv_type) {
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, kT8Smem<uint8_t>));
     Q27_CUDA(cudaFuncSetAttribute(attention_tc8_kernel<Fp4Kv, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   kT8Smem<Fp4Kv>));
+    Q27_CUDA(cudaFuncSetAttribute(attention_tc8_kernel<MixKv>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  kT8Smem<MixKv>));
+    Q27_CUDA(cudaFuncSetAttribute(attention_tc8_kernel<MixKv, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  kT8Smem<MixKv>));
+    Q27_CUDA(cudaFuncSetAttribute(attention_tc8_kernel<MixKv, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  kT8Smem<MixKv>));
+    Q27_CUDA(cudaFuncSetAttribute(attention_tc8_kernel<MixKv, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  kT8Smem<MixKv>));
     return true;
   }();
   (void)init;
   if (kv_type == KvType::BF16) return false;
+  if (kv_type == KvType::FP8_NVFP4) return true;  // (no attention_tc_kernel for it)
   const char* e = getenv("Q27_ATTN_TC_F8");
   if (!e || !*e) return true;
   return atoi(e) != 0;
@@ -2093,7 +2210,15 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
     (void)init;
     if (tc_f8(kv_type)) {
       const dim3 block8(tc8_warps(T) * 32 + (tc8_warps(T) > kT8Grp ? kT8Prod<true> : kTcProd));
-      if (kv_type == KvType::NVFP4 && tc8_warps(T) > kT8Grp)
+      if (kv_type == KvType::FP8_NVFP4 && tc8_warps(T) > kT8Grp)
+        launch_pdl(attention_tc8_kernel<MixKv, false, true>, grid, block8, kT8Smem<MixKv>, s, q, pos_dev, T,
+                   static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
+                   SeqLanes{});
+      else if (kv_type == KvType::FP8_NVFP4)
+        launch_pdl(attention_tc8_kernel<MixKv>, grid, block8, kT8Smem<MixKv>, s, q, pos_dev, T,
+                   static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
+                   SeqLanes{});
+      else if (kv_type == KvType::NVFP4 && tc8_warps(T) > kT8Grp)
         launch_pdl(attention_tc8_kernel<Fp4Kv, false, true>, grid, block8, kT8Smem<Fp4Kv>, s, q, pos_dev, T,
                    static_cast<const Fp4Kv*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
                    SeqLanes{});
@@ -2133,7 +2258,11 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
                  SeqLanes{}, t0);
     }
     }
-  } else if (kv_type == KvType::BF16)
+  } else if (kv_type == KvType::FP8_NVFP4)
+    launch_pdl(attention_decode_kernel<MixKv>, dim3(grid), dim3(kDecWarps * 32), 0, s, q, pos_dev, T,
+               static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, min_keys,
+               prefetch, part, tree);
+  else if (kv_type == KvType::BF16)
     launch_pdl(attention_decode_kernel<bf16>, dim3(grid), dim3(kDecWarps * 32), 0, s, q, pos_dev, T,
                static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), page_table, splits, min_keys, prefetch,
                part, tree);
@@ -2163,6 +2292,10 @@ void attn_prep_lanes(const float* qg, int ldq, const float* k, const float* v, i
   else if (kv_type == KvType::NVFP4)
     launch_pdl(attn_prep_kernel<Fp4Kv, true>, grid, dim3(kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
                lanes.pos, static_cast<Fp4Kv*>(kv.k), static_cast<Fp4Kv*>(kv.v), lanes.page_table[0], q_out,
+               static_cast<const SpecTree*>(nullptr), RopePos{}, lanes);
+  else if (kv_type == KvType::FP8_NVFP4)
+    launch_pdl(attn_prep_kernel<MixKv, true>, grid, dim3(kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
+               lanes.pos, static_cast<uint8_t*>(kv.k), static_cast<Fp4Kv*>(kv.v), lanes.page_table[0], q_out,
                static_cast<const SpecTree*>(nullptr), RopePos{}, lanes);
   else
     launch_pdl(attn_prep_kernel<uint8_t, true>, grid, dim3(kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
@@ -2209,7 +2342,15 @@ void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqL
   if (tc_f8(kv_type)) {
     const bool wide = tc8_warps(T) > kT8Grp;
     const dim3 block8(tc8_warps(T) * 32 + (wide ? kT8Prod<true> : kTcProd));
-    if (wide && kv_type == KvType::NVFP4)
+    if (wide && kv_type == KvType::FP8_NVFP4)
+      launch_pdl(attention_tc8_kernel<MixKv, true, true>, grid, block8, kT8Smem<MixKv>, s, q, lanes.pos, T,
+                 static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
+                 lanes);
+    else if (kv_type == KvType::FP8_NVFP4)
+      launch_pdl(attention_tc8_kernel<MixKv, true>, grid, block8, kT8Smem<MixKv>, s, q, lanes.pos, T,
+                 static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
+                 lanes);
+    else if (wide && kv_type == KvType::NVFP4)
       launch_pdl(attention_tc8_kernel<Fp4Kv, true, true>, grid, block8, kT8Smem<Fp4Kv>, s, q, lanes.pos, T,
                  static_cast<const Fp4Kv*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
                  lanes);
@@ -2256,6 +2397,8 @@ void kv_commit(KvLayer* layers_dev, int nlayers, KvType kv_type, const int32_t* 
     launch_pdl(kv_commit_kernel<bf16>, grid, dim3(kHeadDim), 0, s, layers_dev, page_table, pos_dev, ncommit, cpath);
   else if (kv_type == KvType::NVFP4)
     launch_pdl(kv_commit_kernel<Fp4Kv>, grid, dim3(kHeadDim), 0, s, layers_dev, page_table, pos_dev, ncommit, cpath);
+  else if (kv_type == KvType::FP8_NVFP4)
+    launch_pdl(kv_commit_kernel<MixKv>, grid, dim3(kHeadDim), 0, s, layers_dev, page_table, pos_dev, ncommit, cpath);
   else
     launch_pdl(kv_commit_kernel<uint8_t>, grid, dim3(kHeadDim), 0, s, layers_dev, page_table, pos_dev, ncommit, cpath);
   Q27_CUDA(cudaGetLastError());

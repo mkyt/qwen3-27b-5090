@@ -28,7 +28,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gen", type=int, default=96)
     ap.add_argument("--draft", choices=["dspine", "dflash2"], help="draft model (default $SPEC, else dspine as the server)")
-    ap.add_argument("--kv-dtype", default="fp8", choices=["bf16", "fp8", "nvfp4"])
+    ap.add_argument("--kv-dtype", default="fp8", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--part", default="switch,swaptime,kvfull")

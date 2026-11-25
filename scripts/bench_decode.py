@@ -28,7 +28,7 @@ def main():
     ap.add_argument("--ctx", default="128,4096,16384", help="context lengths (comma separated)")
     ap.add_argument("--tokens", type=int, default=128, help="decode steps per context")
     ap.add_argument("--prefill-reps", type=int, default=1, help="prefill runs per context (the fastest is reported)")
-    ap.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4"])
+    ap.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
     ap.add_argument("--weights", default="nvidia", help="weight profile (Phase Q): nvidia | quasar | a model directory")
     ap.add_argument("--temperature", type=float, default=0.0, help="0: greedy")
     ap.add_argument("--top-k", type=int, default=20)

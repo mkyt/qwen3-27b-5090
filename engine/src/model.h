@@ -225,7 +225,7 @@ class Model {
   void ensure_pages(int tokens);     // maps the logical pages of positions [0, tokens)
   // ... of a sequence with these pages and device page table (the running one's, or a batch lane's)
   void ensure_pages_of(std::vector<int32_t>& pages, int32_t* table, int tokens);
-  // Writes physical pages to a device page table (as the kernels read it: page * kKvSlices, P7-13).
+  // Writes physical pages to a device page table (as the kernels read it: page * kv_slices_, P7-13).
   void upload_pages(int32_t* table, const int32_t* pages, size_t n);
   void release_seq();                // returns the running sequence's pages
   void save_checkpoint(bool ring);   // at pos_ (nothing pending)
@@ -322,18 +322,18 @@ class Model {
   std::vector<int32_t> seq_ids_;     // tokens fed so far (== pos_ once nothing is pending)
   int32_t spec_last_ = -1;           // last token returned by spec_begin / spec_step (fed by the next step)
   bool ring_valid_ = false;          // the draft's context ring holds the last 2,048 positions
-  size_t kv_page_bytes_ = 0;         // one page of one layer's K (or V)
+  size_t kv_page_bytes_ = 0;         // one page of one slice (a layer's K or V; FP8_NVFP4: both)
   // The KV pool is block-major (P7-13): pages come in blocks of kv_block_; a block holds the K and V slices
-  // (kKvSlices: layer l's K is slice 2 l, its V 2 l + 1) of its pages, slice by slice, each slice the block's
+  // (kv_slices_: layer l's K is slice 2 l, its V 2 l + 1) of its pages, slice by slice, each slice the block's
   // pages in a row. The device page tables hold page_ref(p), so the kernels address a page of a layer's K as
   // before (base + page_ref * kv_page_bytes_, base = that slice of block 0). Whole blocks in a row are
   // contiguous memory (a parking area), and a slice of a block spans >= 2 MiB, so a long context's pages of
   // one layer do not each touch another GPU page (one page per block costs 1.5% at 131K).
-  static constexpr int kKvSlices = 2 * dims::kAttnLayers;
+  int kv_slices_ = 2 * dims::kAttnLayers;  // (FP8_NVFP4: one slice per layer, K rows then V rows of a page)
   char* kv_base_ = nullptr;
   int kv_block_ = 1;
   int park_pages_ = 0;               // KV pages of a parking area (whole blocks)
-  int32_t page_ref(int p) const { return (p / kv_block_) * kKvSlices * kv_block_ + p % kv_block_; }
+  int32_t page_ref(int p) const { return (p / kv_block_) * kv_slices_ * kv_block_ + p % kv_block_; }
   char* kv_page(int p, int slice) const {  // slice `slice` of page p
     return kv_base_ + (size_t(page_ref(p)) + size_t(slice) * kv_block_) * kv_page_bytes_;
   }

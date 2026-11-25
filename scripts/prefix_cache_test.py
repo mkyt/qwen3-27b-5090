@@ -26,7 +26,7 @@ def main():
     ap.add_argument("--gen", type=int, default=48)
     ap.add_argument("--kv-fp8", action="store_true")
     ap.add_argument("--draft", choices=["dspine", "dflash2"], help="draft model (default $SPEC, else dspine as the server)")
-    ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4"], help="overrides --kv-fp8")
+    ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"], help="overrides --kv-fp8")
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     args = ap.parse_args()
     os.environ.setdefault("STATE_HOST_CACHE", "1")

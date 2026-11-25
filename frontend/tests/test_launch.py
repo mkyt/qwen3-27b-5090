@@ -123,7 +123,7 @@ def test_plans_match_the_engine():
     assert (p["max_tokens"], p["kv_tokens"], p["fits"]) == (262144, 601856, True)
     assert abs(p["device"] / GiB - 28.3985) < 0.001 and abs(p["budget"] / GiB - 28.68) < 0.01
     kv = {v["value"]: v["plan"] for v in out["variants"]["kv_dtype"]}
-    assert kv["nvfp4"] == p and kv["fp8"]["kv_tokens"] < kv["nvfp4"]["kv_tokens"]
+    assert kv["nvfp4"] == p and kv["fp8"]["kv_tokens"] < kv["fp8k_nvfp4v"]["kv_tokens"] < kv["nvfp4"]["kv_tokens"]
     small = {v["value"]: v["plan"] for v in out["variants"]["vram_budget_gib"]}[20.0]
     assert small["max_tokens"] < 262144 and small["max_tokens"] % 1024 == 0 and small["fits"]
     seqs = [v["plan"]["kv_tokens"] for v in out["variants"]["max_seqs"]]

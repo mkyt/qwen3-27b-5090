@@ -135,7 +135,7 @@ Options engine_options(const char* model_dir, int max_tokens, int prefill_chunk,
   if (max_tokens > 0) o.max_tokens = max_tokens;
   if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
   o.logits_rows = std::min(o.logits_rows, o.prefill_chunk);
-  Q27_CHECK(kv_fp8 >= 0 && kv_fp8 <= 2, "kv type: 0 BF16, 1 FP8, 2 NVFP4");
+  Q27_CHECK(kv_fp8 >= 0 && kv_fp8 <= 3, "kv type: 0 BF16, 1 FP8, 2 NVFP4, 3 FP8 K + NVFP4 V");
   o.kv_type = KvType(kv_fp8);  // (kv_fp8: the KV type code; 1 / true stays FP8)
   // Prefix cache (docs/configuration.md): STATE_HOST_CACHE (GiB of pinned checkpoint slots; 0 / unset: off),
   // KV_POOL_TOKENS (0: what the VRAM budget leaves), CHECKPOINT_INTERVAL (tokens).
@@ -759,11 +759,11 @@ int q27t_attn_prep(const float* qg, const float* k, const float* v, const bf16* 
 int q27t_attention(const float* q, const float* qg, int T, int pos0, void* kc, void* vc, int kv_fp8,
                    const int32_t* page_table, float* out, void* ws, size_t ws_bytes) {
   return kernel([&] {
-    // NVFP4 KV: a stage of its own, kept and grown (P7-8; Q27_ATTN_FP4_STAGE=0 converts per CTA).
+    // NVFP4 / K FP8 + V NVFP4 KV: a stage of its own, kept and grown (P7-8; Q27_ATTN_FP4_STAGE=0 converts per CTA).
     static void* stage = nullptr;
     static size_t cap = 0;
     const size_t sb = attention_prefill_stage_bytes(pos0 + T, false);  // (K and V: any mode)
-    if (KvType(kv_fp8) == KvType::NVFP4 && sb > cap) {
+    if ((KvType(kv_fp8) == KvType::NVFP4 || KvType(kv_fp8) == KvType::FP8_NVFP4) && sb > cap) {
       Q27_CUDA(cudaStreamSynchronize(ts()));
       if (stage) Q27_CUDA(cudaFree(stage));
       Q27_CUDA(cudaMalloc(&stage, sb));

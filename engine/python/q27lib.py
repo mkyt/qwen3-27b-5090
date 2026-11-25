@@ -174,10 +174,10 @@ class KvFull(RuntimeError):
 class Engine:
     """The engine: one running sequence, others parked (MAX_SEQS, Phase 6). Token ids are plain Python ints."""
 
-    KV_TYPES = {"bf16": 0, "fp8": 1, "nvfp4": 2}
+    KV_TYPES = {"bf16": 0, "fp8": 1, "nvfp4": 2, "fp8k_nvfp4v": 3}
 
     def __init__(self, model_dir, max_tokens=32768, prefill_chunk=2048, kv_fp8=False, draft=None, kv_dtype=None):
-        """kv_dtype: "bf16" | "fp8" | "nvfp4" (default: kv_fp8 picks fp8 or bf16)."""
+        """kv_dtype: "bf16" | "fp8" | "nvfp4" | "fp8k_nvfp4v" (K FP8, V NVFP4) (default: kv_fp8 picks fp8 or bf16)."""
         self._create("q27_create", model_dir, max_tokens, prefill_chunk, kv_fp8, draft, kv_dtype)
 
     @classmethod

@@ -103,7 +103,7 @@ def main():
     ap.add_argument("--ab", nargs="+", metavar="CFG", help="A/B of Q27_* switches (greedy, ms per step)")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--kv-fp8", action="store_true", help="FP8 KV cache")
-    ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4"], default=None,
+    ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"], default=None,
                     help="KV cache dtype; overrides --kv-fp8 when supplied")
     ap.add_argument("--weights", default="nvidia", help="weight profile (Phase Q): nvidia | quasar | a model directory")
     ap.add_argument("--draft", default="dflash2", help="draft model: dflash2 | dspine | a directory")

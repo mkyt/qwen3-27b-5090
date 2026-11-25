@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--kv-dtype", default="nvfp4", choices=["bf16", "fp8", "nvfp4"])
+    ap.add_argument("--kv-dtype", default="nvfp4", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
     ap.add_argument("--weights", default="gdnfp4", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     args = ap.parse_args()
     os.environ["MAX_SEQS"] = "3"

@@ -39,8 +39,8 @@ Out of scope: other models and GPUs, more than one GPU, KV cache on disk, more t
 attention layers (every fourth layer). Hidden size 5120, MLP 17408, vocabulary 248,320.
 
 - Attention: 24 query heads, 4 KV heads, head dimension 256, an output gate, partial RoPE (64 of 256 dimensions),
-  q / k norms. KV cache per token: 64 KiB in BF16, 32 KiB in FP8, 18 KiB in NVFP4. One 262K-token request needs
-  16 / 8 / 4.5 GiB.
+  q / k norms. KV cache per token: 64 KiB in BF16, 32 KiB in FP8, 25 KiB in FP8 K + NVFP4 V, 18 KiB in NVFP4.
+  One 262K-token request needs 16 / 8 / 6.25 / 4.5 GiB.
 - GDN: 16 key heads and 48 value heads of 128, a short convolution (kernel 4), a gated RMSNorm. Its state is
   48 x 128 x 128 per layer and sequence, fixed in size: 144 MiB per sequence in FP32 for all 48 layers.
 - Because only 16 layers keep a KV cache, the full context fits in 32 GB with an 8-bit or 4-bit KV cache.
@@ -160,7 +160,8 @@ At startup the engine computes a plan, allocates each pool once and never calls 
 - **Parking areas live inside the KV pool.** Each request that is not running keeps its GDN, convolution and
   draft state (189.9 MiB) in a parking area; there are `MAX_SEQS - 1` of them. While an area is unused, its pages
   hold KV cache like any other page. The KV pool is laid out page-major in blocks (a block holds all 32 slices,
-  16 layers x K / V, of G consecutive pages, with G = 57 for NVFP4 so that a slice is at least 2 MiB), so a run of
+  16 layers x K / V, of G consecutive pages, with G = 57 for NVFP4 so that a slice is at least 2 MiB; with FP8 K +
+  NVFP4 V a slice is a layer's K and V, 16 slices), so a run of
   consecutive pages is also contiguous memory and a parking area is simply the top N pages of the pool
   (171 pages for NVFP4). Parking a request moves the KV pages that occupy the area elsewhere (one 2D copy per
   page, then the page references are rewritten); if there is no room, it evicts prefix-cache checkpoints, and
@@ -320,6 +321,7 @@ Prefill runs in chunks of 2,048 tokens through the same weights.
   - NVFP4 KV cache (mode 3, default): Q K^T on the native FP4 MMA with K as stored and Q quantized to NVFP4, and
     P V in FP8. V is converted from NVFP4 to E4M3 once per layer and call into a staging buffer (1 KiB per token
     of context), instead of once per CTA (P7-8).
+  - FP8 K + NVFP4 V (PK-7): mode 2 with K as stored and V from the same staging buffer.
   - Tiles follow absolute positions (64-token blocks, blocks ending past 1,024 split their keys in two), so a row's
     result does not depend on where a chunk starts.
 - **GDN**: a chunked delta rule with chunks of 64 (WY representation: (I + L)^-1 per chunk in FP32 by forward

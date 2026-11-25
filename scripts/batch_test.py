@@ -384,7 +384,7 @@ def main():
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--kv-dtype", default="fp8", choices=["bf16", "fp8", "nvfp4"])
+    ap.add_argument("--kv-dtype", default="fp8", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--draft", default="dflash2", choices=["dflash2", "dspine"],
