@@ -192,7 +192,8 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--device", default="cpu")
     p.add_argument("--max-len", type=int, default=0, help="skip longer prompts (CPU runs)")
-    p.add_argument("--kv-dtype", default="bf16", choices=["fp32", "bf16", "fp8", "nvfp4", "f16", "q8_0"])
+    p.add_argument("--kv-dtype", default="bf16",
+                   help="fp32 | bf16 | fp8 | nvfp4 | f16 | q8_0 | int8 | rk8v4 | K:V of fp8, nvfp4, i8g64, ri8g64, i4g32, ...")
     p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16", "gguf"],
                    help="checkpoint (quasar: allfp4 candidate, bf16: the original, gguf: unsloth UD-Q4_K_XL or --gguf)")
     p.add_argument("--gguf", help="a GGUF file for --model gguf (default: the pinned UD-Q4_K_XL)")
@@ -205,7 +206,7 @@ def main():
     p.add_argument("--prompts", default="bench/golden/prompts.jsonl")
     p.add_argument("--out", required=True)
     p.add_argument("--max-len", type=int, default=0, help="skip longer prompts")
-    p.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4"])
+    p.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
     p.add_argument("--model", default="nvidia",
                    help="nvidia | quasar | a model directory (allfp4 candidates, scripts/quantize_proj.py)")
     p.add_argument("--prefill-chunk", type=int, default=2048)

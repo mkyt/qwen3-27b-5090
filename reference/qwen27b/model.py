@@ -158,6 +158,23 @@ class SeqState:
     ssm: dict = field(default_factory=dict)  # gdn layer -> [Hv, dk, dv] fp32
 
 
+def hadamard(n, device):
+    """Normalized Sylvester Hadamard matrix (symmetric and orthogonal: its own inverse)."""
+    h = torch.ones(1, 1, device=device)
+    while h.shape[0] < n:
+        h = torch.cat((torch.cat((h, h), 1), torch.cat((h, -h), 1)), 0)
+    return h / n ** 0.5
+
+
+def quant_int_blocks(x, block, qmax):
+    """Fake-quantize [..., k] to symmetric integer blocks: d = f16(amax / qmax), q = rint(x / d) clamped."""
+    shape = x.shape
+    xb = x.to(torch.float32).reshape(*shape[:-1], -1, block)
+    d = (xb.abs().amax(-1, keepdim=True) / qmax).to(torch.float16).float()
+    inv = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
+    return ((xb * inv).round().clamp(-qmax, qmax) * d).reshape(shape)
+
+
 # ---------------------------------------------------------------- model
 
 
@@ -171,6 +188,7 @@ class Qwen38Reference:
         self.head_terms = head_terms
         self.act_terms = act_terms  # of every other NVFP4 linear's activations (2: the engine's Q27_ACT_A4X2=1)
         self.kv_dtype = kv_dtype  # "bf16" | "fp8" (e4m3, scale 1.0, as stored by the engines) | "fp32" | "f16" | "q8_0"
+        # | "int8" | "rk8v4" | "K:V" (see _store_k_v)
         self.state_dtype = state_dtype  # storage precision of the GDN state between calls
         self.gdn = gdn  # "chunked" | "recurrent"
         self.attn_block = 512  # queries per attention block (bounds the scores buffer)
@@ -226,19 +244,31 @@ class Qwen38Reference:
         o = gated_rms_norm(o, z, self._get(f"{p}.norm.weight"), cfg.eps).reshape(T, -1)
         return self._linear(f"{p}.out_proj")(o)
 
-    def _store_kv(self, t):
-        if self.kv_dtype == "fp8":
+    def _store_kv(self, t, fmt=None):
+        fmt = fmt or self.kv_dtype
+        if fmt == "fp8":
             return to_e4m3(t)
-        if self.kv_dtype == "nvfp4":  # 16-dim blocks of the head dim, e4m3 scales, global scale 1 (as the engine)
+        if fmt == "nvfp4":  # 16-dim blocks of the head dim, e4m3 scales, global scale 1 (as the engine)
             return quant_act_nvfp4(t, torch.ones((), device=t.device))
-        if self.kv_dtype == "bf16":
+        if fmt == "bf16":
             return t.to(torch.bfloat16).float()
-        if self.kv_dtype == "f16":
+        if fmt == "f16":
             return t.to(torch.float16).float()
-        if self.kv_dtype == "q8_0":  # llama.cpp's KV q8_0: 32-dim blocks, d = amax / 127 in f16
+        if fmt == "q8_0":  # llama.cpp's KV q8_0: 32-dim blocks, d = amax / 127 in f16
             from .quant import quant_act_q8_1
             return quant_act_q8_1(t)
+        if fmt in ("i8g64", "i4g32"):  # symmetric int8 / int4 blocks, d = amax / qmax in f16 (NInfer's int8 / rk8v4 V)
+            return quant_int_blocks(t, *{"i8g64": (64, 127), "i4g32": (32, 7)}[fmt])
+        if fmt == "ri8g64":  # Hadamard-rotated, then i8g64 (rk8v4's K); returned in the original basis, as Q.K
+            h = hadamard(t.shape[-1], t.device)  # is the same when both sides are rotated
+            return quant_int_blocks(t.float() @ h, 64, 127) @ h
         return t
+
+    def _store_k_v(self, k, v):
+        """K and V as the cache holds them: kv_dtype is one format for both, a Phase K pairing, or "K:V"."""
+        fk, fv = {"int8": ("ri8g64", "i8g64"), "rk8v4": ("ri8g64", "i4g32")}.get(
+            self.kv_dtype, self.kv_dtype.split(":") if ":" in self.kv_dtype else (self.kv_dtype,) * 2)
+        return self._store_kv(k, fk), self._store_kv(v.float(), fv)
 
     def attn_layer(self, i, x, st: SeqState, cos, sin):
         cfg, p = self.cfg, f"{LM}.layers.{i}.self_attn"
@@ -250,7 +280,7 @@ class Qwen38Reference:
         q = apply_rope(rms_norm(q, self._get(f"{p}.q_norm.weight"), cfg.eps), cos, sin)
         k = apply_rope(rms_norm(k, self._get(f"{p}.k_norm.weight"), cfg.eps), cos, sin)
 
-        k, v = self._store_kv(k), self._store_kv(v.float())
+        k, v = self._store_k_v(k, v)
         if i in st.kv:
             k = torch.cat((st.kv[i][0], k)); v = torch.cat((st.kv[i][1], v))
         st.kv[i] = (k, v)
