@@ -65,8 +65,19 @@ class ImageProcessor:
 
 def rgb(raw, size):
     """The resized image's [height][width][3] uint8 bytes, from the encoded image `raw` and the resized size."""
-    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    img = to_rgb(Image.open(io.BytesIO(raw)))
     return (resize(img, size) if img.size != tuple(size) else img).tobytes()
+
+
+def to_rgb(img):
+    """img in RGB, transparency on white (as vLLM, and transformers since 5.22; 5.18 drops it). convert("RGB") alone only
+    drops the alpha channel, which shows whatever colors an encoder left under the transparent pixels."""
+    if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:  # (info: the tRNS chunk of P, L and RGB PNGs)
+        img = img.convert("RGBA")
+        white = Image.new("RGB", img.size, (255, 255, 255))
+        white.paste(img, mask=img.getchannel("A"))
+        return white
+    return img.convert("RGB")
 
 
 def resize(img, size):
