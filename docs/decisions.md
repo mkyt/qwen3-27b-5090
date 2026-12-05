@@ -506,6 +506,12 @@ gate without an explicit decision, recorded below with its numbers.
     values made eight requests' speculative steps 10% and prefill 5 to 6% faster but raised KL from 0.0076 to
     0.0100; power-of-two scales kept the quality but were 2 to 5% slower. Both would also give up llama.cpp's exact
     activation quantization.
+  - Every block type of unsloth's files (2026-12-06): Q4_0, Q4_1, Q2_K and the i-quants IQ1_S to IQ3_S were added to
+    the seven of `UD-Q4_K_XL`, through the same kernels with per-type unpacking, so that every file of that
+    repository but one runs (llama.cpp's default `Q4_K_M` among them). On the same file the engine stays within
+    golden KL 0.001 of llama.cpp (`UD-Q4_K_M` 0.0007, `UD-IQ3_XXS` 0.0009). The one left out, `UD-Q8_K_XL`, keeps
+    attention projections and `lm_head` in BF16: a separate unquantized-activation path for it would gain no
+    measurable quality over Q8_0 blocks, and its 31.5 GB leaves little room for a KV cache on a 32 GB card.
 
 ## Serving and concurrency
 

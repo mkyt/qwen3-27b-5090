@@ -33,7 +33,9 @@ _SCALAR = {0: "<u1", 1: "<i1", 2: "<u2", 3: "<i2", 4: "<u4", 5: "<i4", 6: "<f4",
 GGML_TYPES = {
     0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144),
     13: ("Q5_K", 256, 176), 14: ("Q6_K", 256, 210), 20: ("IQ4_NL", 32, 18), 23: ("IQ4_XS", 256, 136),
-    30: ("BF16", 1, 2),
+    30: ("BF16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20), 10: ("Q2_K", 256, 84), 16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74), 22: ("IQ2_S", 256, 82), 18: ("IQ3_XXS", 256, 98), 21: ("IQ3_S", 256, 110),
+    19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56),
 }
 TYPE_IDS = {v[0]: k for k, v in GGML_TYPES.items()}
 
@@ -223,8 +225,181 @@ def _q3_k(b):
     return d[..., None] * torch.cat(out, -1)
 
 
+def _q4_0(b):
+    d = _f16(b[..., 0:2])
+    qs = b[..., 2:18].to(torch.int32)
+    return (torch.cat((qs & 0xF, qs >> 4), -1) - 8).float() * d[..., None]
+
+
+def _q4_1(b):
+    d, m = _f16(b[..., 0:2]), _f16(b[..., 2:4])
+    qs = b[..., 4:20].to(torch.int32)
+    return torch.cat((qs & 0xF, qs >> 4), -1).float() * d[..., None] + m[..., None]
+
+
+def _q2_k(b):
+    sc = b[..., 0:16].to(torch.int32)
+    qs = b[..., 16:80].to(torch.int32)
+    d, dmin = _f16(b[..., 80:82]), _f16(b[..., 82:84])
+    out = []
+    for n in range(2):
+        for j in range(4):
+            for half in range(2):
+                s = sc[..., len(out)]
+                q = (qs[..., 32 * n + 16 * half:32 * n + 16 * half + 16] >> (2 * j)) & 3
+                out.append((d * (s & 0xF))[..., None] * q.float() - (dmin * (s >> 4))[..., None])
+    return torch.cat(out, -1)
+
+
+_GRID_CACHE = {}
+
+
+def _grid(name, device):
+    """A codebook of ggml_grids as values [entries][8] (64-bit entries; iq1s: grid - 1 in -1..1) or [entries][4]."""
+    key = (name, str(device))
+    if key not in _GRID_CACHE:
+        from . import ggml_grids
+        v = getattr(ggml_grids, name.upper())
+        if name == "iq1s_grid_gpu":
+            a = np.array(v, dtype="<u4")
+            g = np.stack([(a >> (4 * k)) & 0xF for k in (0, 2, 4, 6, 1, 3, 5, 7)], -1).astype(np.int64) - 1
+        else:
+            a = np.array(v, dtype="<u8" if name.startswith("iq2") else "<u4")
+            g = a.view(np.uint8).reshape(len(v), -1).astype(np.int64)
+        _GRID_CACHE[key] = torch.from_numpy(g).float().to(device)
+    return _GRID_CACHE[key]
+
+
+def _signs(s, n=8):
+    """Sign bytes [...] -> +-1 [..., n] (bit j: value j negative)."""
+    j = torch.arange(n, device=s.device)
+    return 1.0 - 2.0 * ((s[..., None] >> j) & 1).float()
+
+
+def _ksigns(s7):
+    """ggml's ksigns_iq2xs: 7 sign bits and their parity as the eighth."""
+    par = torch.zeros_like(s7)
+    for k in range(7):
+        par ^= (s7 >> k) & 1
+    return s7 | (par << 7)
+
+
+def _u16(b):
+    return b.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+
+
+def _u32(b):
+    return b.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+
+
+def _iq2_xxs(b):
+    grid = _grid("iq2xxs_grid", b.device)
+    d = _f16(b[..., 0:2])
+    q = _u32(b[..., 2:66])  # [..., 16]
+    out = []
+    for ib in range(8):
+        a0, a1 = q[..., 2 * ib], q[..., 2 * ib + 1]
+        db = d * (0.5 + (a1 >> 28).float()) * 0.25
+        for l in range(4):
+            g = grid[(a0 >> (8 * l)) & 0xFF]  # [..., 8]
+            out.append(db[..., None] * g * _signs(_ksigns((a1 >> (7 * l)) & 127)))
+    return torch.cat(out, -1)
+
+
+def _iq2_xs(b):
+    grid = _grid("iq2xs_grid", b.device)
+    d = _f16(b[..., 0:2])
+    q = _u16(b[..., 2:66])  # [..., 32]
+    sc = b[..., 66:74].to(torch.int32)
+    out = []
+    for ib in range(8):
+        for l in range(4):
+            v = q[..., 4 * ib + l]
+            db = d * (0.5 + ((sc[..., ib] >> (4 * (l // 2))) & 0xF).float()) * 0.25
+            out.append(db[..., None] * grid[(v & 511).long()] * _signs(_ksigns(v >> 9)))
+    return torch.cat(out, -1)
+
+
+def _iq2_s(b):
+    grid = _grid("iq2s_grid", b.device)
+    d = _f16(b[..., 0:2])
+    qs, sg = b[..., 2:34].to(torch.int32), b[..., 34:66].to(torch.int32)
+    qh, sc = b[..., 66:74].to(torch.int32), b[..., 74:82].to(torch.int32)
+    out = []
+    for ib in range(8):
+        for l in range(4):
+            idx = qs[..., 4 * ib + l] | ((qh[..., ib] << (8 - 2 * l)) & 0x300)
+            db = d * (0.5 + ((sc[..., ib] >> (4 * (l // 2))) & 0xF).float()) * 0.25
+            out.append(db[..., None] * grid[idx.long()] * _signs(sg[..., 4 * ib + l]))
+    return torch.cat(out, -1)
+
+
+def _iq3_xxs(b):
+    grid = _grid("iq3xxs_grid", b.device)
+    d = _f16(b[..., 0:2])
+    qs = b[..., 2:66].long()
+    aux = _u32(b[..., 66:98])  # [..., 8]
+    out = []
+    for ib in range(8):
+        a = aux[..., ib]
+        db = d * (0.5 + (a >> 28).float()) * 0.5
+        for l in range(4):
+            g = torch.cat((grid[qs[..., 8 * ib + 2 * l]], grid[qs[..., 8 * ib + 2 * l + 1]]), -1)
+            out.append(db[..., None] * g * _signs(_ksigns((a >> (7 * l)) & 127)))
+    return torch.cat(out, -1)
+
+
+def _iq3_s(b):
+    grid = _grid("iq3s_grid", b.device)
+    d = _f16(b[..., 0:2])
+    qs, qh = b[..., 2:66].to(torch.int32), b[..., 66:74].to(torch.int32)
+    sg, sc = b[..., 74:106].to(torch.int32), b[..., 106:110].to(torch.int32)
+    out = []
+    for ib in range(8):
+        db = d * (1 + 2 * ((sc[..., ib // 2] >> (4 * (ib % 2))) & 0xF)).float()
+        for l in range(4):
+            i1 = qs[..., 8 * ib + 2 * l] | ((qh[..., ib] << (8 - 2 * l)) & 256)
+            i2 = qs[..., 8 * ib + 2 * l + 1] | ((qh[..., ib] << (7 - 2 * l)) & 256)
+            g = torch.cat((grid[i1.long()], grid[i2.long()]), -1)
+            out.append(db[..., None] * g * _signs(sg[..., 4 * ib + l]))
+    return torch.cat(out, -1)
+
+
+def _iq1_s(b):
+    grid = _grid("iq1s_grid_gpu", b.device)
+    d = _f16(b[..., 0:2])
+    qs, qh = b[..., 2:34].to(torch.int32), _u16(b[..., 34:50])
+    out = []
+    for ib in range(8):
+        h = qh[..., ib]
+        dl = d * (2 * ((h >> 12) & 7) + 1).float()
+        delta = torch.where(h & 0x8000 != 0, -0.125, 0.125)
+        for l in range(4):
+            idx = qs[..., 4 * ib + l] | (((h >> (3 * l)) & 7) << 8)
+            out.append(dl[..., None] * (grid[idx.long()] + delta[..., None]))
+    return torch.cat(out, -1)
+
+
+def _iq1_m(b):
+    grid = _grid("iq1s_grid_gpu", b.device)
+    qs, qh, sc = b[..., 0:32].to(torch.int32), b[..., 32:48].to(torch.int32), _u16(b[..., 48:56])
+    bits = (sc[..., 0] >> 12) | ((sc[..., 1] >> 8) & 0xF0) | ((sc[..., 2] >> 4) & 0xF00) | (sc[..., 3] & 0xF000)
+    d = bits.to(torch.int16).view(torch.float16).float()
+    out = []
+    for ib in range(8):
+        s = sc[..., ib // 2]
+        dl = [d * (2 * ((s >> (6 * (ib % 2) + 3 * h)) & 7) + 1).float() for h in range(2)]
+        for l in range(4):
+            hb = qh[..., 2 * ib + l // 2]
+            idx = qs[..., 4 * ib + l] | ((hb << (8 if l % 2 == 0 else 4)) & 0x700)
+            delta = torch.where(hb & (0x08 if l % 2 == 0 else 0x80) != 0, -0.125, 0.125)
+            out.append(dl[l // 2][..., None] * (grid[idx.long()] + delta[..., None]))
+    return torch.cat(out, -1)
+
+
 _DECODERS = {"Q8_0": _q8_0, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q4_K": _q4_k, "Q5_K": _q5_k, "Q6_K": _q6_k,
-             "Q3_K": _q3_k}
+             "Q3_K": _q3_k, "Q4_0": _q4_0, "Q4_1": _q4_1, "Q2_K": _q2_k, "IQ2_XXS": _iq2_xxs, "IQ2_XS": _iq2_xs,
+             "IQ2_S": _iq2_s, "IQ3_XXS": _iq3_xxs, "IQ3_S": _iq3_s, "IQ1_S": _iq1_s, "IQ1_M": _iq1_m}
 
 
 def dequantize(raw: torch.Tensor, type_name: str) -> torch.Tensor:

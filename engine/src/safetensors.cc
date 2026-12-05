@@ -96,6 +96,16 @@ std::pair<int, int> ggml_block(int type) {
     case 13: return {256, 176}; // Q5_K
     case 14: return {256, 210}; // Q6_K
     case 23: return {256, 136}; // IQ4_XS
+    case 2: return {32, 18};    // Q4_0
+    case 3: return {32, 20};    // Q4_1
+    case 10: return {256, 84};  // Q2_K
+    case 16: return {256, 66};  // IQ2_XXS
+    case 17: return {256, 74};  // IQ2_XS
+    case 22: return {256, 82};  // IQ2_S
+    case 18: return {256, 98};  // IQ3_XXS
+    case 21: return {256, 110}; // IQ3_S
+    case 19: return {256, 50};  // IQ1_S
+    case 29: return {256, 56};  // IQ1_M
   }
   return {0, 0};
 }

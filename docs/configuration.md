@@ -441,10 +441,10 @@ GGUF does not hold in the form the server reads (`config.json`, `tokenizer.json`
 downloads, it reads the file's header (a few MB) and refuses a GGUF the server would not run:
 
 - another model than Qwen3.8-27B's text model (architecture, width, layers);
-- block types the engine does not run. It runs Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL and IQ4_XS (and F32 / F16 / BF16
-  for the small tensors). Of unsloth's files, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K`, `UD-Q6_K_XL`, `Q8_0` and
-  `UD-Q8_K_XL` qualify; `UD-Q4_K_M`, `UD-IQ4_XS` and the smaller ones mix in IQ3_S, IQ2 or Q2_K blocks (so
-  `ORG/NAME` alone, llama.cpp's `Q4_K_M`, is refused on that repository);
+- block types the engine does not run. It runs Q4_0, Q4_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS,
+  IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS (and F32 for the norms and the GDN's small tensors), but no F16 or
+  BF16 matrices. Of unsloth's files every one qualifies except `UD-Q8_K_XL` (BF16 attention projections and
+  `lm_head`);
 - another vocabulary than the model's (`tokenizer.ggml.tokens` and `merges` against gdnfp4's `tokenizer.json`): the
   server encodes and decodes with that tokenizer;
 - a file split in parts (`-00001-of-0000N`; `llama-gguf-split --merge` makes one file).
@@ -455,6 +455,10 @@ log says so). unsloth's differs from the original's: it merges several system an
 `reasoning_effort: high` as `xhigh`, and refuses tool-call arguments given as a JSON string (the server always
 passes them parsed). The engine runs the text model only (`blk.64`, llama.cpp's MTP layer, is not read), and the
 vision tower is the original model's, so a fine-tune keeps it unchanged.
+
+Smaller files cost quality: golden KL to the BF16 original (13 prompts, 35,328 positions, KV bf16) is 0.0076 for
+`UD-Q4_K_XL`, 0.0103 for `UD-Q4_K_M` and 0.090 for `UD-IQ3_XXS` (top-1 agreement 96.0 / 95.2 / 85.6%), within 0.001 of
+llama.cpp's on the same files.
 
 The weights take about the VRAM of their file (17.7 GB for `UD-Q4_K_XL`, 21.0 GB for `UD-Q5_K_XL`, 29.0 GB for
 `Q8_0`), so the larger ones leave less for the KV pool (the engine lowers `MAX_TOKENS` to what fits, `MAX_TOKENS_FIT`), and
@@ -577,7 +581,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | Variable | Meaning |
 | --- | --- |
 | `Q27_PROFILE=1` | GPU time per operation, also inside CUDA graphs (`Engine.profile_dump()`) |
-| `Q27_GGUF=/path/model.gguf` | Experimental (static): take the text model's weights from a GGUF file of Qwen3.8-27B (llama.cpp's `qwen35` export, e.g. unsloth's `UD-Q4_K_XL`; block types Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS) instead of the model directory, whose `config.json`, `generation_config.json` and vision tower are still used. The GEMMs run on the blocks as they are, with q8_1 activations as llama.cpp's. With a draft model, an NVFP4 copy of the GGUF's `lm_head` is made at load for it (with the draft vocabulary, in load-time scratch only) |
+| `Q27_GGUF=/path/model.gguf` | Experimental (static): take the text model's weights from a GGUF file of Qwen3.8-27B (llama.cpp's `qwen35` export, e.g. unsloth's `UD-Q4_K_XL`; block types Q4_0, Q4_1, Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS) instead of the model directory, whose `config.json`, `generation_config.json` and vision tower are still used. The GEMMs run on the blocks as they are, with q8_1 activations as llama.cpp's. With a draft model, an NVFP4 copy of the GGUF's `lm_head` is made at load for it (with the draft vocabulary, in load-time scratch only) |
 | `Q27_NO_GRAPH=1` / `Q27_NO_PDL=1` / `Q27_NO_SKINNY=1` | Disable CUDA graphs / programmatic dependent launch / the skinny GEMMs |
 | `Q27_SKINNY_CHECK=1` | Compare the skinny GEMMs with the prefill GEMMs and log the difference |
 | `Q27_GG_VEC_MAX` | GGUF weights: rows (tokens) up to which the skinny GEMM takes the dp4a kernel (one lane per weight row; default 2, 0 = always the mma kernel). Both give the same outputs bit for bit; the dp4a kernel is faster for 1 to 2 rows (decode without a draft: 76 -> 82 tok/s) |

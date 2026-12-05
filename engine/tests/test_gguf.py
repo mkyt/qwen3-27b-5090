@@ -10,8 +10,11 @@ from qwen27b.gguf import GGML_TYPES, TYPE_IDS, dequantize
 from qwen27b.quant import quant_act_q8_1
 
 dev = "cuda"
-TYPES = ["Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ4_XS", "IQ4_NL", "Q8_0"]
-F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,)}
+TYPES = ["Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ4_XS", "IQ4_NL", "Q8_0", "Q4_0", "Q4_1", "Q2_K", "IQ2_XXS", "IQ2_XS",
+         "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"]
+F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,),
+          "Q4_0": (0,), "Q4_1": (0, 2), "Q2_K": (80, 82), "IQ2_XXS": (0,), "IQ2_XS": (0,), "IQ2_S": (0,),
+          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": ()}
 WS = 64 << 20
 
 
@@ -23,6 +26,12 @@ def random_rows(name, N, K, seed=0):
     for o in F16_AT[name]:
         h = rng.uniform(-0.02, 0.02, len(blocks)).astype("<f2")
         blocks[:, o:o + 2] = np.frombuffer(h.tobytes(), np.uint8).reshape(-1, 2)
+    if name == "IQ1_M":  # (its f16 scale is the top nibbles of the 4 scale words)
+        h = np.frombuffer(rng.uniform(-0.02, 0.02, len(blocks)).astype("<f2").tobytes(), "<u2")
+        sc = blocks[:, 48:56].copy().view("<u2")
+        for k in range(4):
+            sc[:, k] = (sc[:, k] & 0x0FFF) | (((h >> (4 * k)) & 0xF) << 12)
+        blocks[:, 48:56] = sc.view(np.uint8)
     return torch.from_numpy(blocks.reshape(N, -1))
 
 

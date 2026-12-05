@@ -310,18 +310,62 @@ void skinny_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha,
 // ---------------------------------------------------------------- GGUF block weights (gguf.cu, Phase G)
 
 // The ggml types of the supported blocks (their ggml type ids).
-enum class GgType : int { kQ8_0 = 8, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ4NL = 20, kIQ4XS = 23 };
+enum class GgType : int {
+  kQ4_0 = 2, kQ4_1 = 3, kQ8_0 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ2XXS = 16, kIQ2XS = 17,
+  kIQ3XXS = 18, kIQ1S = 19, kIQ4NL = 20, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23, kIQ1M = 29
+};
+// Every supported type, for switches: X(type) per type.
+#define Q27_GG_TYPES(X)                                                                                              \
+  X(GgType::kQ4_0) X(GgType::kQ4_1) X(GgType::kQ8_0) X(GgType::kQ2K) X(GgType::kQ3K) X(GgType::kQ4K) X(GgType::kQ5K) \
+  X(GgType::kQ6K) X(GgType::kIQ2XXS) X(GgType::kIQ2XS) X(GgType::kIQ3XXS) X(GgType::kIQ1S) X(GgType::kIQ4NL)       \
+  X(GgType::kIQ3S) X(GgType::kIQ2S) X(GgType::kIQ4XS) X(GgType::kIQ1M)
 bool gg_supported(int ggml_type);
-// Bytes of a row's 256 values in the tiled layout (gguf.cu): Q6_K / Q3_K padded to words, Q8_0 / IQ4_NL with the
-// 8 blocks' scales first.
+// Bytes of a row's 256 values in the tiled layout (gguf.cu): padded to words, the blocks of 32 (Q8_0, IQ4_NL, Q4_0,
+// Q4_1) with the 8 blocks' scales first, the i-quants with their f16 scale moved after the codes.
 __host__ __device__ constexpr int gg_unit_bytes(GgType t) {
-  return t == GgType::kQ3K ? 112 : t == GgType::kQ4K ? 144 : t == GgType::kQ5K ? 176 : t == GgType::kQ6K ? 212
-       : t == GgType::kQ8_0 ? 272 : t == GgType::kIQ4NL ? 144 : 136;
+  switch (t) {
+    case GgType::kQ4_0: return 144;
+    case GgType::kQ4_1: return 160;
+    case GgType::kQ8_0: return 272;
+    case GgType::kQ2K: return 84;
+    case GgType::kQ3K: return 112;
+    case GgType::kQ4K: return 144;
+    case GgType::kQ5K: return 176;
+    case GgType::kQ6K: return 212;
+    case GgType::kIQ2XXS: return 68;
+    case GgType::kIQ2XS: return 76;
+    case GgType::kIQ3XXS: return 100;
+    case GgType::kIQ1S: return 52;
+    case GgType::kIQ4NL: return 144;
+    case GgType::kIQ3S: return 112;
+    case GgType::kIQ2S: return 84;
+    case GgType::kIQ4XS: return 136;
+    case GgType::kIQ1M: return 56;
+  }
+  return 0;
 }
 // Bytes of 256 values in the GGUF file.
 __host__ __device__ constexpr int gg_source_bytes(GgType t) {
-  return t == GgType::kQ3K ? 110 : t == GgType::kQ4K ? 144 : t == GgType::kQ5K ? 176 : t == GgType::kQ6K ? 210
-       : t == GgType::kQ8_0 ? 8 * 34 : t == GgType::kIQ4NL ? 8 * 18 : 136;
+  switch (t) {
+    case GgType::kQ4_0: return 8 * 18;
+    case GgType::kQ4_1: return 8 * 20;
+    case GgType::kQ8_0: return 8 * 34;
+    case GgType::kQ2K: return 84;
+    case GgType::kQ3K: return 110;
+    case GgType::kQ4K: return 144;
+    case GgType::kQ5K: return 176;
+    case GgType::kQ6K: return 210;
+    case GgType::kIQ2XXS: return 66;
+    case GgType::kIQ2XS: return 74;
+    case GgType::kIQ3XXS: return 98;
+    case GgType::kIQ1S: return 50;
+    case GgType::kIQ4NL: return 8 * 18;
+    case GgType::kIQ3S: return 110;
+    case GgType::kIQ2S: return 82;
+    case GgType::kIQ4XS: return 136;
+    case GgType::kIQ1M: return 56;
+  }
+  return 0;
 }
 int64_t gg_tiled_bytes(GgType t, int64_t N, int64_t K);
 // GGUF rows [rows][K] (src_row_bytes apart, on the device) into the tiled layout at dst (rows a multiple of 16:
