@@ -72,7 +72,7 @@ COPY engine/src/third_party/libwebm/LICENSE.TXT licenses/libwebm-LICENSE.txt
 COPY engine/src/third_party/libwebm/PATENTS.TXT licenses/libwebm-PATENTS.txt
 COPY engine/src/third_party/nvcodec/LICENSE.txt licenses/nv-codec-headers-LICENSE.txt
 COPY bench/draft-vocab bench/draft-vocab
-COPY reference/qwen27b/__init__.py reference/qwen27b/paths.py reference/qwen27b/image_tokens.py reference/qwen27b/
+COPY reference/qwen27b/__init__.py reference/qwen27b/paths.py reference/qwen27b/ggufmeta.py reference/qwen27b/image_tokens.py reference/qwen27b/
 COPY engine/python engine/python
 COPY frontend frontend
 EXPOSE 8000

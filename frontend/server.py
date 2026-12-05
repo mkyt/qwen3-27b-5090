@@ -43,7 +43,8 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 import structured  # noqa: E402
 import worker  # noqa: E402
-from launch import ENGINE_ENV_DEFAULTS, Launch, default_spec, env_settings, model_dir, set_engine_env  # noqa: E402,F401
+from launch import (ENGINE_ENV_DEFAULTS, Launch, default_spec, env_settings, gguf_check, model_dir, set_engine_env,  # noqa: E402,F401
+                    template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, STOP_REASON, THINK_END, AnthropicError, OutputParser, _partial_suffix, mark_strings,  # noqa: E402,F401
                   anthropic_messages, anthropic_template_kwargs, forced_call, new_id, normalize_messages,
@@ -781,7 +782,7 @@ class Server:
         has the server's ids, Launch.weights_choices). The tokenizer itself stays the server's."""
         from tokenizer import Tokenizer
 
-        path = model_dir(weights)
+        path = template_of(weights)
         if path == self.tok.template_path:
             return
         tok = Tokenizer(self.tok.path, template=path)
@@ -1769,7 +1770,8 @@ def main():
     ap.add_argument("--spec", default=default_spec(), choices=["dspine", "dflash2", "none"])
     ap.add_argument("--weights", default=env("WEIGHTS", "gdnfp4"),
                     help="gdnfp4: GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "
-                         "FP8 GDN / attention projections; quasar: every linear in NVFP4; or a model directory")
+                         "FP8 GDN / attention projections; quasar: every linear in NVFP4; ORG/NAME[@REVISION] of a checkpoint; "
+                         "a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT or a .gguf file); or a model directory")
     ap.add_argument("--max-seqs", type=int, default=int(env("MAX_SEQS", 8)),
                     help="requests the engine can run at once (1..8); fewer run while the KV pool is short")
     ap.add_argument("--min-seq-tps", type=float, default=float(env("MIN_SEQ_TPS", 0)),
@@ -1792,7 +1794,11 @@ def main():
     from tokenizer import Tokenizer, fingerprint
 
     path = model_dir(args.weights)  # (the tokenizer: other weights must have the same, Launch.weights_choices)
-    tok = Tokenizer(path)
+    if why := gguf_check(args.weights):
+        sys.exit(f"WEIGHTS={args.weights}: {why}")
+    tok = Tokenizer(path, template=template_of(args.weights))
+    if tok.template_note:
+        log(tok.template_note)
     set_engine_env(ROOT)
     base = {"prefill_chunk": args.prefill_chunk, "min_seq_tps": args.min_seq_tps, "admit_kv": bool(args.admit_kv),
             "kv_reserve": args.kv_reserve, "decode_share": args.decode_share, "quantum_ms": args.quantum_ms,

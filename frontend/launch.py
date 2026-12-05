@@ -13,7 +13,8 @@ import multiprocessing as mp
 import os
 import threading
 
-from qwen27b.paths import DFLASH2, DRAFTS, DSPINE, PROFILES, TARGET, downloaded_repos, engine_target, snapshot, unreadable_repos
+from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, PROFILES, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
+                           snapshot, unreadable_repos)
 from tokenizer import fingerprint
 
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "none"), "vision": ("host", "fp8", "bf16", "off"),
@@ -28,7 +29,7 @@ MIN_BUDGET_GIB = 4.0
 VARIANTS = {"max_seqs": tuple(range(1, MAX_SEQS + 1)), "max_tokens": (32768, 65536, 131072, 196608, 262144),
             "vram_budget_gib": (None, 20.0, 22.0, 24.0, 26.0, 28.0)}  # (gdnfp4 needs about 19 GiB without a KV pool)
 LM_HEAD_ENV = os.environ.get("Q27_LM_HEAD_CKPT", "")  # (engine_target("quasar") sets it in this process)
-GGUF_ENV = os.environ.get("Q27_GGUF", "")  # (engine_target("gguf") sets it in this process)
+GGUF_ENV = os.environ.get("Q27_GGUF", "")  # (engine_target of a GGUF sets it in this process)
 GiB = 1 << 30
 # Engine settings whose library default (q27lib.Engine, for the tests and scripts) is not the server's, set when
 # unset: the server starts the same with or without compose.yaml, which lists them too (tests/test_parsing.py).
@@ -123,11 +124,25 @@ def auto_budget(free, total):
 
 
 def model_dir(weights):
-    """The model directory of a weight profile (or a directory); FileNotFoundError when it is not downloaded."""
+    """The model directory of a weight profile (or a directory; gdnfp4's for a GGUF); FileNotFoundError when it is not
+    downloaded."""
     path = engine_target(weights)
     if not (path / "config.json").is_file():
         raise FileNotFoundError(f"{weights}: no config.json in {path}")
     return path
+
+
+def template_of(weights):
+    """Where the chat template of weights comes from: the GGUF file of a GGUF (its tokenizer.chat_template), else the
+    model directory."""
+    return gguf_path(weights) or model_dir(weights)
+
+
+def gguf_check(weights):
+    """None, or why the server cannot run the GGUF that weights name (not the model, block types the engine does not
+    run, another vocabulary); None for weights that are not a GGUF."""
+    gg = gguf_path(weights)
+    return gguf_problem(gg, model_dir(weights)) if gg else None
 
 
 class Launch:
@@ -159,7 +174,9 @@ class Launch:
         for w in self.weights_list():
             try:
                 path = model_dir(w)
-                out[w] = None
+                out[w] = gguf_check(w)
+                if out[w]:
+                    continue
                 if self.tokenizer and fingerprint(path) != self.tokenizer:
                     out[w] = f"{w}: another tokenizer (vocabulary) than the server's (start the server with WEIGHTS={w})"
             except (FileNotFoundError, KeyError, ValueError) as e:
@@ -206,14 +223,21 @@ class Launch:
         path = model_dir(s["weights"])
         draft = snapshot(*DRAFTS[s["spec"]]) if s["spec"] in DRAFTS else None
         eos = json.loads((path / "generation_config.json").read_text(encoding="utf-8"))["eos_token_id"]
+        eos = eos if isinstance(eos, list) else [eos]
+        gg = gguf_path(s["weights"])
+        if gg:  # (the GGUF's end of turn too, e.g. a fine-tune's)
+            from qwen27b import ggufmeta
+
+            e = ggufmeta.header(gg)[0].get("tokenizer.ggml.eos_token_id")
+            eos += [e] if isinstance(e, int) and e not in eos else []
         env = {"VISION": s["vision"], "MAX_SEQS": str(s["max_seqs"]),
                "VRAM_BUDGET_GIB": None if s["vram_budget_gib"] is None else f"{s['vram_budget_gib']:g}",
                "Q27_LM_HEAD_CKPT": str(snapshot(*TARGET)) if s["weights"] == "quasar" else LM_HEAD_ENV,
-               "Q27_GGUF": os.environ["Q27_GGUF"] if s["weights"] == "gguf" else GGUF_ENV or None,
+               "Q27_GGUF": str(gg) if gg else GGUF_ENV or None,
                "Q27_ACT_A4X2": s["act_a4x2"]}
         return dict(self.base, model=str(path), weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=s["kv_dtype"], max_seqs=s["max_seqs"],
-                    eos=eos if isinstance(eos, list) else [eos], env=env, settings=dict(s))
+                    eos=eos, env=env, settings=dict(s))
 
     # ------------------------------------------------------------ plans
 

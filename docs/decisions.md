@@ -491,7 +491,7 @@ gate without an explicit decision, recorded below with its numbers.
   - Rejected, an FP8 lm_head: perplexity 3.10% above the original's and KL a little lower, but 4.8% less KV pool
     and steps 1.9 to 3.4% longer. Rejected, BF16 activations on the NVFP4 weights (W4A16, unpacked in the kernel):
     the same quality as two terms, slower at every row count (eight requests +2.6%).
-- **GGUF weights (`WEIGHTS=gguf`): an option, for quality.** NVFP4 weights keep an error that two-term activations
+- **GGUF weights (`WEIGHTS=ORG/NAME:QUANT`, as llama.cpp names them): an option, for quality.** NVFP4 weights keep an error that two-term activations
   cannot remove (BF16 activations on `gdnfp4` still leave KL 0.035), and keeping some parts in FP8 (unsloth's NVFP4
   checkpoint: projections, lm_head and the last MLPs in FP8) reached only KL 0.026 at 23.4 GB. llama.cpp's
   `UD-Q4_K_XL` spends a similar budget thinly over most weights (Q5_K and Q6_K) and reaches 0.0078 at 17.7 GB, so its

@@ -301,7 +301,7 @@ to change it. The most useful ones:
 | `MAX_TOKENS` | 262144 | Context limit of one request |
 | `MAX_SEQS` | 8 | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
 | `KV_DTYPE` | `nvfp4` | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` |
-| `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, `gguf` (experimental: unsloth's UD-Q4_K_XL GGUF, closer to the BF16 original, prefill about 0.35 times and decode about 0.85 times as fast; [benchmarks](docs/benchmarks.md#gguf-weights-experimental)), another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
+| `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF named as llama.cpp names it (experimental: `ORG/NAME:QUANT` or a `.gguf` file, [GGUF files](docs/configuration.md#gguf-files); unsloth's `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` is closer to the BF16 original, prefill about 0.35 times and decode about 0.85 times as fast, [benchmarks](docs/benchmarks.md#gguf-weights-experimental)), another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
 | `SPEC` | `dspine` | `dspine`, `dflash2` or `none` |
 | `VISION` | `host` | `host`, `fp8`, `bf16` (vision tower placement) or `off` |
 
@@ -321,7 +321,7 @@ WEIGHTS=ukisai/Swift-1.5-Qwen3.8-27b-NVFP4 docker compose up -d serve
 ```
 
 Before downloading, the script runs the engine's own checks on the checkpoint's safetensors headers (a few hundred
-KB), so a checkpoint it cannot serve (weight-only NVFP4A16, mixed precisions, GGUF, other engines' formats) is
+KB), so a checkpoint it cannot serve (weight-only NVFP4A16, mixed precisions, other engines' formats) is
 refused with the tensor at fault rather than after 20 GB. The checks need the engine library: they run in the
 Windows package and in the `dev` container (`docker compose --profile dev run --rm dev-cpu python
 scripts/download_weights.py ...`, which writes to `./hf`), and are skipped with a note from a plain host Python. A
@@ -339,6 +339,15 @@ with its own chat template. On the golden prompts its KL to the BF16 model is
 0.0259 (top-1 agreement 90.86%), against 0.0343 for NVIDIA's checkpoint and 0.0426 for gdnfp4, at 21.65 GB of
 weights (KV pool 393,920 tokens) and 289–291 / 1,299–1,310 tok/s (one / eight requests; gdnfp4 322 / 1,383–1,396 on
 the same build).
+
+A GGUF goes the same way, named as llama.cpp's `-hf` names it ([GGUF files](docs/configuration.md#gguf-files)): the
+script downloads the one file, with gdnfp4 for the tokenizer and the vision tower, after checking its header (the
+model, block types the engine runs, the vocabulary); the server renders prompts with the GGUF's chat template.
+
+```bash
+python3 scripts/download_weights.py --weights unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL
+WEIGHTS=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL docker compose up -d serve
+```
 
 ## Correctness and quality
 

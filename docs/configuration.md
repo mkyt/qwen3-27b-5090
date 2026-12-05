@@ -114,7 +114,7 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 | `BATCH_DECODE` | 1 | 1: requests in decode advance together in one batched speculative step (P6-10; about 2.3x aggregate at 4 requests; each request's tokens are the same as alone). 0: requests take turns |
 | `PREFILL_CHUNK` | 2048 | Prefill chunk in tokens (8,192 is only 2.5% faster at 32K and needs 4x the activations, P5-4) |
 | `KV_DTYPE` | `nvfp4` | `nvfp4`, `fp8k_nvfp4v`, `fp8` or `bf16`. `fp8k_nvfp4v` stores K in FP8 and V in NVFP4 (25 KiB per token): with the GGUF weights about half NVFP4's error (perplexity +0.44% against +0.63% for NVFP4 and +0.36% for FP8, KL 0.0074 to the BF16 original like FP8's) and 376,256 tokens at 262K (434,048 with `gdnfp4`; PK-7). NVFP4 holds about 1.7x the tokens of FP8 (589,888 against 339,968 at 262K with gdnfp4), prefills as fast or faster (+1 / +6 / +9% at 19K / 73K / 194K, P7-8), and costs a little KL against the BF16 original (0.0470 against 0.0445 with FP8 KV, both measured with the one-term `lm_head`); GSM8K, the Japanese set and needle retrieval are the same. BFCL `parallel` is about 3 points lower than FP8 on short prompts and the same after 32K / 96K of agent context (P4-11, P7-8, P7-9) |
-| `WEIGHTS` | `gdnfp4` | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). `gguf` (experimental): the text model from unsloth's `Qwen3.8-27B-UD-Q4_K_XL.gguf` ([unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), pinned revision, 17.7 GB; llama.cpp's blocks as they are, through `Q27_GGUF`), with the gdnfp4 directory for `config.json`, the tokenizer and the vision tower (`scripts/download_weights.py --weights gguf` fetches both); closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](#other-checkpoints)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
+| `WEIGHTS` | `gdnfp4` | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). A GGUF (experimental), named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; the text model from it, llama.cpp's blocks as they are (through `Q27_GGUF`), with the gdnfp4 directory for `config.json`, the tokenizer and the vision tower, and the GGUF's own chat template (see [GGUF files](#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](#other-checkpoints)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
 | `SPEC` | `dspine` | `dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, adaptive width), `dflash2` (the DFlash2 draft, blocks of 8) or `none`. Unset with only DFlash2 downloaded (a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; `scripts/download-weights.sh` gets DSpine |
 | `Q27_DRAFT_BLOCK` | `16` | DSpine: rows of a single sequence's draft block (the last token and the drafted ones), 2..16 (DSpine was trained on 16; fewer rows verify faster). Batched steps (several sequences decoding) always draft 8 per sequence |
 | `Q27_DRAFT_WINDOW` | `2048` | DSpine: the draft's context window (its attention and context ring), 256..8192. DSpine was trained with 8,192, but at a 32K context that accepted no more tokens than 2,048 and made each step 0.2-0.3 ms longer; its ring takes 160 MiB per sequence at 8,192, 40 MiB at 2,048 (as DFlash2's) |
@@ -410,8 +410,8 @@ activations quantized per token at run time as the checkpoint specifies (`gemm_f
 an FP8 `lm_head` gives the logits itself, and the DFlash2 draft reads an NVFP4 copy of it made at load (with the
 draft vocabulary, only to build its own head: the copy then lives in the KV pool during the load and takes no VRAM
 afterwards). Weight-only checkpoints
-(NVFP4A16), GGUF files, other engines' formats and checkpoints that mix in other types are refused with the tensor at
-fault. `scripts/download_weights.py` runs the engine's checks on the safetensors headers before it downloads anything
+(NVFP4A16), other engines' formats and checkpoints that mix in other types are refused with the tensor at
+fault (GGUF files: [below](#gguf-files)). `scripts/download_weights.py` runs the engine's checks on the safetensors headers before it downloads anything
 (it needs the engine library, `Q27_LIB`).
 
 The stats page lists the downloaded checkpoints of the model under the start settings. The server keeps the tokenizer
@@ -423,6 +423,44 @@ of the weights the engine runs (e.g. unsloth's, which merges several system mess
 a user message), switched with the engine. The DFlash2 draft was trained on the original
 model: it stays correct on a fine-tune (the target model checks every token), but accepts fewer tokens the further
 the fine-tune drifts.
+
+## GGUF files
+
+`WEIGHTS` takes a GGUF of Qwen3.8-27B (llama.cpp's `qwen35` export, a fine-tune's too) the way llama.cpp's `-hf`
+names it (experimental):
+
+| `WEIGHTS` | File |
+| --- | --- |
+| `ORG/NAME:QUANT` | the file of that quantization in the repository's main branch: its name ends with the tag (case-insensitive), e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` -> `Qwen3.8-27B-UD-Q4_K_XL.gguf` |
+| `ORG/NAME@REVISION:QUANT` | the same at a commit, branch or tag |
+| `ORG/NAME` | for a repository of GGUF files: `Q4_K_M`, as llama.cpp, or the repository's only model file |
+| a path ending in `.gguf` | that file |
+
+`scripts/download_weights.py --weights ORG/NAME:QUANT` downloads the one file, with the gdnfp4 checkpoint for what a
+GGUF does not hold in the form the server reads (`config.json`, `tokenizer.json`, the vision tower). Before it
+downloads, it reads the file's header (a few MB) and refuses a GGUF the server would not run:
+
+- another model than Qwen3.8-27B's text model (architecture, width, layers);
+- block types the engine does not run. It runs Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL and IQ4_XS (and F32 / F16 / BF16
+  for the small tensors). Of unsloth's files, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K`, `UD-Q6_K_XL`, `Q8_0` and
+  `UD-Q8_K_XL` qualify; `UD-Q4_K_M`, `UD-IQ4_XS` and the smaller ones mix in IQ3_S, IQ2 or Q2_K blocks (so
+  `ORG/NAME` alone, llama.cpp's `Q4_K_M`, is refused on that repository);
+- another vocabulary than the model's (`tokenizer.ggml.tokens` and `merges` against gdnfp4's `tokenizer.json`): the
+  server encodes and decodes with that tokenizer;
+- a file split in parts (`-00001-of-0000N`; `llama-gguf-split --merge` makes one file).
+
+The server checks the same when it starts. Prompts are rendered with the GGUF's chat template
+(`tokenizer.chat_template`) and its special tokens, as llama.cpp does; one without a template takes gdnfp4's (the
+log says so). unsloth's differs from the original's: it merges several system and developer messages, takes
+`reasoning_effort: high` as `xhigh`, and refuses tool-call arguments given as a JSON string (the server always
+passes them parsed). The engine runs the text model only (`blk.64`, llama.cpp's MTP layer, is not read), and the
+vision tower is the original model's, so a fine-tune keeps it unchanged.
+
+The weights take about the VRAM of their file (17.7 GB for `UD-Q4_K_XL`, 21.0 GB for `UD-Q5_K_XL`, 29.0 GB for
+`Q8_0`), so the larger ones leave less for the KV pool (the engine lowers `MAX_TOKENS` to what fits, `MAX_TOKENS_FIT`), and
+the largest may not fit with a draft model and the vision tower on a 32 GB card. Only `UD-Q4_K_XL` at the pinned
+revision has been measured (quality and speed: [benchmarks.md](benchmarks.md)); the other block types run the same
+kernels.
 
 ## Windows package
 

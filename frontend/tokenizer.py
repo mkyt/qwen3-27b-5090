@@ -85,10 +85,27 @@ def fingerprint(path):
     return _fingerprints[key]
 
 
+def template_source(path):
+    """(chat template, {special token name: text}) of a model directory (chat_template.jinja or tokenizer_config.json)
+    or of a GGUF file (tokenizer.chat_template and the special token ids; None for the template when it has none)."""
+    path = pathlib.Path(path)
+    if path.suffix.lower() == ".gguf":
+        from qwen27b import ggufmeta
+
+        kv, _ = ggufmeta.header(path)
+        source = kv.get("tokenizer.chat_template")
+        return (source if isinstance(source, str) and source.strip() else None), ggufmeta.special_tokens(kv)
+    config = json.loads((path / "tokenizer_config.json").read_text(encoding="utf-8"))
+    template = path / "chat_template.jinja"
+    source = template.read_text(encoding="utf-8") if template.is_file() else config["chat_template"]
+    return source, {k: v for k, v in config.items() if k.endswith("_token") and isinstance(v, str)}
+
+
 class Tokenizer:
     """Encode / decode / render of a model directory (tokenizer.json, tokenizer_config.json, chat_template.jinja).
     template: another model directory to take the chat template and its special tokens from (weights with the same
-    fingerprint that the engine runs)."""
+    fingerprint that the engine runs), or a GGUF file of the same vocabulary (its own template; the directory's
+    when it has none: self.template_note says so)."""
 
     def __init__(self, path, template=None):
         path = pathlib.Path(path)
@@ -97,18 +114,17 @@ class Tokenizer:
         # (an export can leave these in the file, and they would cut a long prompt without an error)
         self.tok.no_truncation()
         self.tok.no_padding()
-        path = self.template_path
-        config = json.loads((path / "tokenizer_config.json").read_text(encoding="utf-8"))
-        template = path / "chat_template.jinja"
-        source = template.read_text(encoding="utf-8") if template.is_file() else config["chat_template"]
+        source, self.special = template_source(self.template_path)  # (transformers passes the special tokens map)
+        self.template_note = None
+        if source is None:
+            source, self.special = template_source(path)
+            self.template_note = f"{self.template_path.name} has no chat template: using the one of {path}"
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
                                             extensions=[GenerationTag, jinja2.ext.loopcontrols])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         env.globals["strftime_now"] = strftime_now
-        self.template = env.from_string(source)
-        # (transformers passes its special tokens map to the template; kwargs override them)
-        self.special = {k: v for k, v in config.items() if k.endswith("_token") and isinstance(v, str)}
+        self.template = env.from_string(source)  # (kwargs override self.special)
         added = self.tok.get_added_tokens_decoder()
         self.added = set(added)
         self._pieces = {}

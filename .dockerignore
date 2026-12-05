@@ -7,6 +7,7 @@
 !frontend/
 !reference/qwen27b/__init__.py
 !reference/qwen27b/paths.py
+!reference/qwen27b/ggufmeta.py
 !reference/qwen27b/image_tokens.py
 **/__pycache__
 **/.pytest_cache

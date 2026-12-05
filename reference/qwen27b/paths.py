@@ -6,6 +6,8 @@ import os
 import pathlib
 import re
 
+from . import ggufmeta
+
 HF_HUB = pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache/huggingface")) / "hub"
 
 TARGET = ("nvidia/Qwen3.8-27B-NVFP4", "dbb8f445b3145f8a4c18ddc769f032d57d32867c")
@@ -19,8 +21,10 @@ BF16 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")  # the o
 # The gdnfp4 weight profile as published: scripts/build-gdnfp4.sh + scripts/export_gdnfp4.py (the GDN projections in
 # NVFP4, the rest as TARGET). The serve default; scripts/download-weights.sh fetches it.
 GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41e25")
-# A GGUF (Phase G): llama.cpp blocks, read by reference/qwen27b/gguf.py (repo, revision, file).
+# A GGUF (Phase G): llama.cpp blocks, read by reference/qwen27b/gguf.py (repo, revision, file). The one measured
+# (docs/benchmarks.md); WEIGHTS takes any GGUF of the model the way llama.cpp names it (ggufmeta), this one as GGUF_TESTED.
 GGUF_Q4KXL = ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-UD-Q4_K_XL.gguf")
+GGUF_TESTED = f"{GGUF_Q4KXL[0]}@{GGUF_Q4KXL[1]}:UD-Q4_K_XL"
 
 
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
@@ -55,7 +59,7 @@ def draft_snapshot(spec: str | None = None) -> pathlib.Path:
     return snapshot(*DRAFTS[spec or os.environ.get("SPEC") or "dspine"])
 
 
-PROFILES = ("gdnfp4", "nvidia", "quasar", "gguf")
+PROFILES = ("gdnfp4", "nvidia", "quasar")
 # Another checkpoint of the model on the Hugging Face Hub, e.g. a fine-tune quantized like NVIDIA's (modelopt) or
 # QUASAR (compressed-tensors): "org/name" (its main branch) or "org/name@revision" (a commit, branch or tag).
 HF_REPO = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
@@ -69,16 +73,86 @@ def hf_repo(weights: str):
     return repo, rev or None
 
 
-def repo_snapshot(repo: str, rev: str | None = None) -> pathlib.Path:
-    """The downloaded snapshot of a repository at a commit, or at a branch or tag (default main) through the cache's
-    refs/, as huggingface_hub and scripts/download_weights.py record them."""
+def commit_of(repo: str, rev: str | None = None) -> str:
+    """The commit of a downloaded repository's commit, branch or tag (default main), through the cache's refs/, as
+    huggingface_hub and scripts/download_weights.py record them."""
     rev = rev or "main"
     if not re.fullmatch(r"[0-9a-f]{40}", rev):
         ref = HF_HUB / f"models--{repo.replace('/', '--')}" / "refs" / rev
         if not ref.is_file():
             raise FileNotFoundError(f"{repo}@{rev} is not in {HF_HUB} (scripts/download_weights.py --weights {repo})")
         rev = ref.read_text(encoding="utf-8").strip()
-    return snapshot(repo, rev)
+    return rev
+
+
+def repo_snapshot(repo: str, rev: str | None = None) -> pathlib.Path:
+    """The downloaded snapshot of a repository at a commit, or at a branch or tag (default main)."""
+    return snapshot(repo, commit_of(repo, rev))
+
+
+def gguf_files(snap: pathlib.Path):
+    """The .gguf files of a snapshot directory, relative ("dir/name.gguf")."""
+    return sorted(str(f.relative_to(snap)).replace(os.sep, "/") for f in snap.rglob("*.gguf") if f.is_file())
+
+
+def gguf_path(weights: str):
+    """The GGUF file a WEIGHTS value names (ggufmeta: ORG/NAME[@REVISION]:QUANT, a .gguf path, or ORG/NAME of a
+    downloaded repository of GGUF files), else None. FileNotFoundError when it is not downloaded, ValueError when the
+    quantization names no single file."""
+    spec = ggufmeta.parse(weights)
+    if spec is None:
+        repo = hf_repo(weights)
+        if not repo:
+            return None
+        try:
+            snap = repo_snapshot(*repo)
+        except FileNotFoundError:
+            return None
+        files = gguf_files(snap)
+        if (snap / "config.json").is_file() or not ggufmeta.model_files(files):
+            return None
+        return snap / ggufmeta.pick(files, None)
+    if spec[0] == "file":
+        if not spec[1].is_file():
+            raise FileNotFoundError(f"{weights}: no such file")
+        return spec[1]
+    _, repo, rev, quant = spec
+    missing = FileNotFoundError(f"{weights} is not downloaded (scripts/download_weights.py --weights {weights})")
+    try:
+        commit = commit_of(repo, rev)
+    except FileNotFoundError:
+        raise missing from None
+    for snap in (LOCAL_COPIES / repo.replace("/", "--") / commit,
+                 HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit):
+        files = gguf_files(snap) if snap.is_dir() else []
+        if ggufmeta.model_files(files):
+            try:
+                return snap / ggufmeta.pick(files, quant)
+            except ggufmeta.NotThere:  # (several files match, or a split file: ValueError)
+                pass
+    raise missing
+
+
+def gguf_problem(path, config_dir) -> str | None:
+    """None if the server runs a GGUF with the model directory `config_dir` (its tokenizer and vision tower): the
+    Qwen3.8-27B text model in block types the engine runs, with the vocabulary of config_dir's tokenizer.json."""
+    try:
+        kv, tensors = ggufmeta.header(path)
+    except (OSError, ValueError, KeyError) as e:
+        return f"{path}: {e}"
+    why = ggufmeta.check(kv, tensors)
+    if why:
+        return why
+    key = (str(path), str(config_dir))
+    if key not in _vocab_checked:
+        tok = json.loads((pathlib.Path(config_dir) / "tokenizer.json").read_text(encoding="utf-8"))
+        _vocab_checked[key] = ggufmeta.same_vocabulary(kv, tok)
+    if not _vocab_checked[key]:
+        return "another vocabulary than Qwen3.8-27B's (tokenizer.ggml.tokens / merges)"
+    return None
+
+
+_vocab_checked = {}
 
 
 def downloaded_repos():
@@ -93,8 +167,16 @@ def downloaded_repos():
         refs = {(base / "refs" / r).read_text(encoding="utf-8").strip(): r
                 for r in ("main",) if (base / "refs" / r).is_file()}
         for snap in sorted(base.glob("snapshots/*")):
+            name = repo if refs.get(snap.name) == "main" else f"{repo}@{snap.name}"
             if is_model(snap):
-                out[repo if refs.get(snap.name) == "main" else f"{repo}@{snap.name}"] = snap
+                out[name] = snap
+            elif not (snap / "config.json").exists():
+                for f in ggufmeta.model_files(gguf_files(snap)):  # (GGUF files of the model: name:QUANT)
+                    try:
+                        if ggufmeta.check(*ggufmeta.header(snap / f)) is None:
+                            out[f"{name}:{ggufmeta.file_tag(f)}"] = snap / f
+                    except (OSError, ValueError, KeyError):
+                        pass
     return out
 
 
@@ -122,10 +204,11 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
     """The model directory the engine opens for a weight profile (nvidia | gdnfp4 | quasar), a Hugging Face repository
     (hf_repo: "org/name[@revision]", downloaded) or a directory, e.g. one from scripts/quantize_proj.py. QUASAR keeps
     the BF16 original lm_head, so the engine reads TARGET's NVFP4 one (Q27_LM_HEAD_CKPT, set here); other BF16
-    lm_heads are quantized at load. gguf: unsloth's UD-Q4_K_XL GGUF (GGUF_Q4KXL) for the text model, read by the engine
-    through Q27_GGUF (set here), with gdnfp4's directory for config.json, the tokenizer and the vision tower."""
-    if weights == "gguf":  # Phase G: the text model from GGUF_Q4KXL (Q27_GGUF, set here); the rest from gdnfp4
-        os.environ["Q27_GGUF"] = str(gguf_file(*GGUF_Q4KXL))
+    lm_heads are quantized at load. A GGUF (gguf_path: ORG/NAME[@REVISION]:QUANT or a .gguf file) for the text model,
+    read by the engine through Q27_GGUF (set here), with gdnfp4's directory for config.json, the tokenizer and the
+    vision tower."""
+    if gguf := gguf_path(weights):  # Phase G: the text model from the GGUF (Q27_GGUF, set here); the rest from gdnfp4
+        os.environ["Q27_GGUF"] = str(gguf)
         return engine_target("gdnfp4")
     if weights == "gdnfp4":  # Phase Q: GDN projections in NVFP4 (GPTQ), attention FP8
         try:

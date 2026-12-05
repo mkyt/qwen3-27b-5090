@@ -126,7 +126,7 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   KV cache.
 - **The draft model** (DFlash2, BF16 on disk) is quantized to NVFP4 while loading, with per-row scales and
   per-token dynamic activation scales ([§7](#7-speculative-decoding)).
-- **GGUF weights (`WEIGHTS=gguf`, experimental).** The text model can come from a llama.cpp GGUF of Qwen3.8-27B
+- **GGUF weights (`WEIGHTS=ORG/NAME:QUANT` or a `.gguf` file, experimental).** The text model can come from a llama.cpp GGUF of Qwen3.8-27B
   (unsloth's `UD-Q4_K_XL`: Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL and IQ4_XS mixed per layer, 5.1 bits per weight on
   average) without requantizing: the loader (`Q27_GGUF`) copies the blocks bit for bit into tiles of 16 rows x 256
   values (`gg_tile`), undoes llama.cpp's reordering of the value heads by permuting rows (for `ssm_out`, whose input

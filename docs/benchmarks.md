@@ -121,14 +121,14 @@ plus 4,096 output tokens, so eight long requests wait in line instead of evictin
 
 ### GGUF weights (experimental)
 
-`WEIGHTS=gguf` runs unsloth's `UD-Q4_K_XL` GGUF ([architecture.md](architecture.md#4-weights)): much closer to the
+`WEIGHTS=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` runs unsloth's `UD-Q4_K_XL` GGUF ([architecture.md](architecture.md#4-weights)): much closer to the
 BF16 original (see [Quality](#quality)), slower. Measured on 2026-11-24 on `a0e36a3` (after v0.8.1), DSpine, NVFP4 KV
 cache, the same scripts and settings as above
 ([results/20261124-231359-gguf-dspine-decode.json](results/20261124-231359-gguf-dspine-decode.json),
 [results/20261124-231633-gguf-dspine-concurrent.json](results/20261124-231633-gguf-dspine-concurrent.json),
 [results/20261124-pg8-gguf-prefill-decode.json](results/20261124-pg8-gguf-prefill-decode.json)).
 
-| | `gguf` | `gdnfp4` (default, above) |
+| | `UD-Q4_K_XL` | `gdnfp4` (default, above) |
 | --- | ---: | ---: |
 | Decode, one request, code / JSON / prose (tok/s, median) | 380 / 552 / 213 | 407 / 742 / 250 |
 | Concurrent, sum at C=1 / 4 / 8 (tok/s) | 251–252 / 713–738 / 982–997 | 318 / 872–899 / 1,339–1,399 |
@@ -150,10 +150,10 @@ uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurr
 uv run scripts/bench_agentic.py --label agent --scenarios agent,longctx
 uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx --longctx-tokens 32000,120000,250000
 SPEC=dflash2 docker compose up -d serve   # the DFlash2 columns: the first three commands again
-WEIGHTS=gguf docker compose up -d serve   # the GGUF table: the first two commands again
+WEIGHTS=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL docker compose up -d serve   # the GGUF table: the first two commands again
 docker compose stop serve
 docker compose --profile dev run --rm dev python scripts/bench_decode.py --weights gdnfp4 --kv-dtype nvfp4 \
-  --ctx 19000,73000,194000 --tokens 64 --prefill-reps 2   # (and --weights gguf)
+  --ctx 19000,73000,194000 --tokens 64 --prefill-reps 2   # (and --weights unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL)
 ```
 
 The results go to `bench/results/`. The runs above are [results/](results/) `20261123-*-dspine-v070-*.json`
@@ -289,8 +289,8 @@ term before, still `Q27_LM_HEAD_A4X2=0`): [results/20261123-pq21-lm-head.json](r
 | Engine, default (`gdnfp4`, KV nvfp4) vs the BF16 original | 87.9% | 0.0426 | 87.1% | 0.0467 |
 | Engine, `nvidia`, KV nvfp4 vs the BF16 original | 89.4% | 0.0343 | 88.2% | 0.0383 |
 | Engine, `quasar`, KV nvfp4 vs the BF16 original | 87.7% | 0.0462 | 86.8% | 0.0500 |
-| Engine, `gguf` (experimental), KV nvfp4 vs the BF16 original | 94.7% | 0.0099 | | |
-| Engine, `gguf`, KV bf16 vs the BF16 original | 96.0% | 0.0071 | | |
+| Engine, GGUF `UD-Q4_K_XL` (experimental), KV nvfp4 vs the BF16 original | 94.7% | 0.0099 | | |
+| Engine, GGUF `UD-Q4_K_XL`, KV bf16 vs the BF16 original | 96.0% | 0.0071 | | |
 
 The noise floor of W4A4 rounding, the reference model with a BF16 against an FP8 KV cache, is 89.1% / 0.0359 (one
 term). With the FP8 KV cache, measured on 2026-10-11 with one term
@@ -329,7 +329,7 @@ Notes:
   (-4 and +2 questions), which is how agents use the server. `KV_DTYPE=fp8` trades 42% of the KV capacity for it.
 - The image questions were measured with NVIDIA's weights and the one-term lm_head; the three misses are close
   counting questions that the reference model gets wrong the same way.
-- `WEIGHTS=gguf` (2026-11-24; its lm_head is Q6_K, so the two-term columns do not apply): golden as
+- `WEIGHTS=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (2026-11-24; its lm_head is Q6_K, so the two-term columns do not apply): golden as
   above, GSM8K 95.7%, BFCL 90.1% (parallel 78.5%), needles 16 / 16 at 190K and 61 / 64 at 256K, Japanese
   99.3 / 96.5 / 92.8 / 100 (none worse than `gdnfp4`, paired), image questions not run.
 - The evaluation data is downloaded on first use into `bench/quality-data/` (pinned revisions). XL-Sum is

@@ -9,7 +9,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGED = [*ROOT.glob("frontend/*.py"), *ROOT.glob("engine/python/**/*.py"), ROOT / "scripts/download_weights.py",
-            *(ROOT / "reference/qwen27b" / f for f in ("__init__.py", "paths.py", "image_tokens.py"))]  # package.ps1
+            *(ROOT / "reference/qwen27b" / f for f in ("__init__.py", "paths.py", "ggufmeta.py", "image_tokens.py"))]  # package.ps1
 
 
 def test_fingerprint_in_a_locale_that_is_not_utf8(tmp_path):
