@@ -24,7 +24,8 @@ class Qwen4Model {
   using M = Qwen4_35B_A3B;
   // gguf: the model GGUF (the first file of unsloth's two) or a directory holding it; the n-gram table is the second
   // file next to it (QWEN4_PLE_TABLE names another one). prefill_chunk: tokens per forward call at most.
-  Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk);
+  // mtp: the GGUF of the MTP block (or a directory holding one; empty: no MTP drafting).
+  Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& mtp = "");
   ~Qwen4Model();
   Qwen4Model(const Qwen4Model&) = delete;
   Qwen4Model& operator=(const Qwen4Model&) = delete;
@@ -42,6 +43,29 @@ class Qwen4Model {
   // Prompt chunks without logits while more than one chunk of ids is left, at least `budget` tokens; returns the
   // tokens run (the rest goes to forward_topk).
   int prefill(const int32_t* ids, int n, int budget);
+
+  // Speculative verify: runs the k (1..kSpecMax) tokens ids at pos() without committing them, the top-`topk`
+  // next-token log-probs of every one of them to out_ids / out_logp [k][topk]. commit(n) then keeps the first n
+  // (0..k) of them; any other call drops the block (as commit(0)). The recurrent states (GDN, conv, PLE) live in two
+  // copies: the verify reads the committed copy and writes the other; commit(k) only switches the copies, commit(n <
+  // k) replays the n tokens into the other copy first. The KV, the indexer's keys and the pooled groups past the
+  // committed position are rewritten by the next forward (a pooled group is recomputed whenever it becomes
+  // complete). One CUDA graph per (k, topk, copy) and per (n, copy).
+  static constexpr int kSpecMax = 16;
+  void verify(const int32_t* ids, int k, int topk, int32_t* out_ids, float* out_logp);
+  void commit(int n);
+  int pending() const { return pending_; }
+
+  // MTP drafting (the nextn block: one sparse attention + MoE layer over [embedding of the next token | the main
+  // model's hidden streams before the output mixer], its own mixer, the main lm_head). Its KV cell i holds (hidden
+  // state of position i, token i + 1) at RoPE position i, like Basalt / llama.cpp. The prompt's cells are filled one
+  // chunk behind the main forward (a chunk's last row waits for the next token); a verify keeps its rows' hidden
+  // states and commit(n) makes the first n of them the rows still to fill. mtp_draft(next, D): fills those rows (their
+  // tokens: the verified ones after them, then `next`, the token after the last committed one), then chains D - 1 steps
+  // on the MTP's own output streams; drafts[D] greedy (the D tokens after `next`). Plain decode steps (forward_topk of
+  // one token) leave their cells unfilled.
+  bool has_mtp() const { return mtp_; }
+  void mtp_draft(int32_t next, int D, int32_t* drafts);
 
  private:
   struct Layer {
@@ -63,13 +87,15 @@ class Qwen4Model {
     const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;
   };
   struct State {  // per layer
-    float* conv = nullptr;    // GDN [8192][3]
-    float* ssm = nullptr;     // GDN [32][128][128] (grouped value heads)
+    int gi = -1;              // GDN: index among the GDN layers (the conv / ssm states: conv(gi, copy), ssm(gi, copy))
     __half *kc = nullptr, *vc = nullptr;  // QSA [L][2][256]
     float *idx_raw = nullptr, *idx_pooled = nullptr;  // QSA [L][128], [L / 4 + 1][128]
   };
 
   void load(const std::string& model_path, const std::string& table_path);
+  void load_layer(const SafeTensors& f, int i, Layer& L);
+  void load_mtp(const std::string& path);
+  void tile_host(const uint8_t* src, int64_t rows, int64_t cols, int64_t rb, GgType type, LinearGg& l);
   void* dalloc(size_t bytes);
   template <class T>
   T* dalloc_t(size_t n) {
@@ -94,18 +120,62 @@ class Qwen4Model {
   void run(int T);                          // forward's device work (ids_d_ in place; advances pos_d_ only)
   void decode_body(int k);
   bool decode_graph(int32_t id, int k, int32_t* ti, float* tl);
+  void verify_body(int k, int topk);
+  // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
+  // the lm_head and the greedy draft of that row into top_i_[0], its output streams into mtp_hprev_.
+  void mtp_run(const float* hin, const int32_t* ids, int T, int row);
+  void mtp_flush(int32_t next);  // fills the kept rows (eager), `next` the token after the last one
+  void mtp_draft_body(int T, int D);
+  void commit_body(int n);
+  void drop_pending();  // an uncommitted verify block is dropped (pos_d_ back to pos_)
+  bool graphs_off() const;
+  float* conv_st(int gi, int c) { return conv_all_[c] + size_t(gi) * kConvSt; }
+  float* ssm_st(int gi, int c) { return ssm_all_[c] + size_t(gi) * kSsmSt; }
   // -> x_ (sub-layer input, also in xq_), lo_ (inject logits); normed: xn_ / xq_ hold the RMSNorm already.
   void hc_pre(const Layer& L, bool attn, int T, bool normed);
   void ple_fetch(int T);
   void ple(const Layer& L, int T);
   void gdn(int i, int T);
-  void qsa(int i, int T);
-  void moe(int i, int T);
+  void qsa(const Layer& L, State& S, const int* pos, int T);  // (pos: the first token's position, device)
+  void moe(const Layer& L, int T);
   void moe_out(const int32_t* slot, int T);  // the MoE's residual update (+ rms_quant with next_norm_)
   const float* next_norm_ = nullptr;
 
   int max_tokens_ = 0, chunk_ = 0, pos_ = 0;
   int stop_ = -1;  // forward_hidden: the last layer to run
+  // The recurrent states in two copies (speculative verify), par_ the committed one: GDN conv [gdn layer][8192][3]
+  // and delta-rule [gdn layer][32][128][128], PLE history [8192][9] and the last two ids.
+  static constexpr size_t kConvSt = size_t(M::kConvDim) * (M::kConvK - 1);
+  static constexpr size_t kSsmSt = size_t(M::kVHeads) * M::kKDim * M::kVDim;
+  float* conv_all_[2] = {};
+  float* ssm_all_[2] = {};
+  float* ple_hist_[2] = {};
+  int32_t* ple_prev_[2] = {};
+  int par_ = 0;
+  bool spec_ = false;  // run() is a verify: the recurrent states go to copy 1 - par_, the GDN inputs to v*_
+  int pending_ = 0;    // k of the uncommitted verify block (0: none)
+  // The verify block's GDN inputs per GDN layer (replayed by commit): raw conv inputs [gl][kSpecMax][8192],
+  // q / k [gl][kSpecMax][16][128], v [gl][kSpecMax][32][128], g / beta [gl][kSpecMax][32].
+  float *vraw_ = nullptr, *vq_ = nullptr, *vk_ = nullptr, *vv_ = nullptr, *vg_ = nullptr, *vb_ = nullptr;
+  std::map<int, cudaGraphExec_t> vgraphs_, cgraphs_;  // verify graphs by (k, topk, copy), commit graphs by (n, copy)
+  // MTP
+  bool mtp_ = false;
+  Layer mtp_l_;
+  State mtp_st_;
+  LinearGg mtp_we_, mtp_wh_;  // eh_proj's two column halves [2048][2048]: the embedding's, the hidden streams'
+  LinearGg mtp_head_down_, mtp_head_up_;
+  LinearGg mtp_lm_;              // the draft vocabulary's rows of the lm_head (QWEN4_MTP_VOCAB; out 0: the full lm_head)
+  int32_t* mtp_vocab_d_ = nullptr;  // [mtp_lm_.out]: the token id of each row
+  std::string model_file_;
+  const float *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr, *mtp_head_norm_ = nullptr;
+  float* mtp_hin_ = nullptr;     // [max(chunk_, kSpecMax)][8192]: the kept rows' main hidden streams
+  float* mtp_hprev_ = nullptr;   // [8192]: the last draft row's output streams (the next chain step's input)
+  int32_t* mtp_tok_d_ = nullptr;   // [max(chunk_, kSpecMax)]: the kept rows' tokens (the last one set by flush / draft)
+  int32_t* mtp_chain_d_ = nullptr; // [1]: the chain step's token
+  int32_t* mtp_out_d_ = nullptr;   // [kSpecMax]: drafts
+  int* mtp_pos_d_ = nullptr;
+  int mtp_cell_ = 0, mtp_rows_ = 0;  // the kept rows: first cell, count
+  std::map<int, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D)
   cudaStream_t s_ = nullptr, s2_ = nullptr;  // s2_: independent work beside s_ (fork / join)
   cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
   void fork();
@@ -121,12 +191,17 @@ class Qwen4Model {
   const uint8_t* table_ = nullptr;  // its device pointer
   int64_t table_row_bytes_ = 0;
   qw4::PleIds ple_ids_{};
-  float* ple_hist_ = nullptr;       // [8192][9]
-  int32_t* ple_prev_ = nullptr;     // [2]
   int* pos_d_ = nullptr;            // pos_ on the device (the kernels read the position from here)
   int32_t* zeros_ = nullptr;        // [kMoeVecMax] expert ids 0: the shared expert through gg_moe_*
-  int32_t* h_io_ = nullptr;         // pinned: the tokens of a decode step [chunk_], then top-k ids [64], logp [64]
-  std::map<int, cudaGraphExec_t> graphs_;  // decode graphs by k (null: not captured yet)
+  // pinned: the tokens of a step [max(chunk_, kSpecMax)], then top-k ids [kSpecMax * 64], logp [kSpecMax * 64], the
+  // MTP's first cell [1], the position commit sets [1] (its own: the commit graph reads it after commit() returned)
+  int32_t* h_io_ = nullptr;
+  int io_ids_ = 0;                  // h_io_ offset of the top-k ids
+  int32_t* io_ti() { return h_io_ + io_ids_; }
+  float* io_tl() { return reinterpret_cast<float*>(h_io_ + io_ids_ + kSpecMax * 64); }
+  int32_t* io_pos() { return h_io_ + io_ids_ + 2 * kSpecMax * 64; }
+  int32_t* io_cpos() { return h_io_ + io_ids_ + 2 * kSpecMax * 64 + 1; }
+  std::map<int, cudaGraphExec_t> graphs_;  // decode graphs by (k, copy) (null: not captured yet)
 
   // Activation buffers (chunk_ rows)
   int32_t* ids_d_ = nullptr;
@@ -147,7 +222,8 @@ class Qwen4Model {
   float* lin_ws_[2] = {};  // the fp32 GEMMs' K splits (linear_*w): main stream, side stream
   size_t lin_ws_bytes_ = 0;
   // MoE
-  static constexpr int kMoeVecMax = 8;  // tokens up to which the routed experts run as gg_moe_* (no host routing)
+  static constexpr int kMoeVecMax = 16;  // tokens up to which the routed experts run as gg_moe_* (= kSpecMax: a verify
+                                        // block computes every token as a decode step would)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,
         *eg_ = nullptr, *eu_ = nullptr, *ey_ = nullptr;
   int32_t *eids_ = nullptr, *emap_ = nullptr, *eslot_ = nullptr;

@@ -85,6 +85,8 @@ def library_path(model_dir=None):
 LIB_PATH = None  # the library loaded (lib())
 # Draft vocabulary of the DFlash2 candidates (tools/draft_vocab.py); Q27_DRAFT_VOCAB=none: the full vocabulary.
 DRAFT_VOCAB = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/vocab-128k.txt")
+# Draft vocabulary of the Qwen4 MTP drafts (QWEN4_MTP_VOCAB).
+MTP_VOCAB = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/vocab-64k.txt")
 
 P, I, I64, F, SZ = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_float, ctypes.c_size_t
 SIGNATURES = {
@@ -148,6 +150,9 @@ SIGNATURES = {
     "q27_pos": ([P], I),
     "q27_forward_topk": ([P, P, I, I, P, P], I),
     "q27_forward_last_topk": ([P, P, I, I, P, P], I),
+    "q27_verify": ([P, P, I, I, P, P], I),
+    "q27_commit": ([P, I], I),
+    "q27_mtp_draft": ([P, I, I, P], I),
     "q27_forward_sample": ([P, P, I, F, I, F, F, F, F, F, I, P, I, I], I),
     "q27_bias_set": ([P, P, P, I, I], I),
     "q27_logprobs": ([P, I, P, P, P, P], I),
@@ -278,6 +283,8 @@ class Engine:
             os.environ["Q27_DRAFT_VOCAB"] = os.path.abspath(DRAFT_VOCAB)
         if os.environ.get("Q27_DRAFT_VOCAB") == "none":
             os.environ["Q27_DRAFT_VOCAB"] = ""
+        if draft and "QWEN4_MTP_VOCAB" not in os.environ and os.path.exists(MTP_VOCAB):
+            os.environ["QWEN4_MTP_VOCAB"] = os.path.abspath(MTP_VOCAB)
         kv = self.KV_TYPES[kv_dtype] if kv_dtype else int(bool(kv_fp8))
         self.h = getattr(lib(model_dir), fn)(str(model_dir).encode(), max_tokens, prefill_chunk, kv,
                                     str(draft).encode() if draft else None, *extra)
@@ -319,6 +326,27 @@ class Engine:
         self._check(lib().q27_forward_last_topk(self.h, src.buffer_info()[0], len(ids), k, out_i.buffer_info()[0],
                                                 out_l.buffer_info()[0]), "q27_forward_last_topk")
         return list(zip(out_i, out_l))
+
+    def verify(self, ids, k=1):
+        """Speculative verify (libqwen4 only): runs ids at the position without committing them; returns per token
+        a list of (token, logprob) of the k most likely next tokens. commit(n) keeps the first n of them; any other
+        call drops them."""
+        n = len(ids)
+        src = array.array("i", ids)
+        out_i, out_l = array.array("i", bytes(4 * n * k)), array.array("f", bytes(4 * n * k))
+        self._check(lib().q27_verify(self.h, src.buffer_info()[0], n, k, out_i.buffer_info()[0],
+                                     out_l.buffer_info()[0]), "q27_verify")
+        return [list(zip(out_i[p * k:(p + 1) * k], out_l[p * k:(p + 1) * k])) for p in range(n)]
+
+    def commit(self, n):
+        """Keeps the first n tokens of the last verify (libqwen4 only)."""
+        self._check(lib().q27_commit(self.h, n), "q27_commit")
+
+    def mtp_draft(self, next_token, d):
+        """MTP drafts (libqwen4 with an MTP GGUF): the d greedy tokens after next_token."""
+        out = array.array("i", bytes(4 * d))
+        self._check(lib().q27_mtp_draft(self.h, next_token, d, out.buffer_info()[0]), "q27_mtp_draft")
+        return list(out)
 
     def configure(self, **env):
         """Sets / clears (None) Q27_* environment switches and makes the engine re-read them (drops the

@@ -12,13 +12,14 @@ using namespace q27::capi;
 
 extern "C" {
 
-// model_dir: the model GGUF (or its directory); kv_type: 0 (f16 KV, the only one so far); draft_dir: unused.
+// model_dir: the model GGUF (or its directory); kv_type: 0 (f16 KV, the only one so far); draft_dir: the MTP GGUF
+// (or its directory), null / empty: none.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   Qwen4Model* m = nullptr;
   guard([&] {
     Q27_CHECK(kv_type == 0, "qwen4: only the default KV type (f16) so far");
-    Q27_CHECK(!draft_dir || !*draft_dir, "qwen4: no draft model so far");
-    m = new Qwen4Model(model_dir, max_tokens > 0 ? max_tokens : 32768, prefill_chunk > 0 ? prefill_chunk : 1024);
+    m = new Qwen4Model(model_dir, max_tokens > 0 ? max_tokens : 32768, prefill_chunk > 0 ? prefill_chunk : 1024,
+                       draft_dir ? draft_dir : "");
   });
   return m;
 }
@@ -65,6 +66,23 @@ int q27_prefill(void* m, const int32_t* ids, int n, int budget, int spec, int* d
     *done = static_cast<Qwen4Model*>(m)->prefill(ids, n, budget);
   });
 }
+
+// Speculative verify (Qwen4 only, Qwen4Model::verify): the k tokens ids at the position, uncommitted, the top-k of
+// every one of them to out_ids / out_logp [k][topk]. q27_commit keeps the first n (0..k) of them.
+int q27_verify(void* m, const int32_t* ids, int k, int topk, int32_t* out_ids, float* out_logp) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->verify(ids, k, topk, out_ids, out_logp); });
+}
+
+int q27_commit(void* m, int n) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->commit(n); });
+}
+
+// MTP drafts (Qwen4Model::mtp_draft): the D greedy tokens after `next` (the token after the last committed one).
+int q27_mtp_draft(void* m, int next, int D, int32_t* drafts) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->mtp_draft(next, D, drafts); });
+}
+
+int q27_has_draft(void* m) { return static_cast<Qwen4Model*>(m)->has_mtp() ? 1 : 0; }
 
 // Tests: the residual streams after layer `layer` (kLayers: the lm_head's input) for n tokens (Qwen4Model::forward_hidden).
 int q27t_qwen4_hidden(void* m, const int32_t* ids, int n, int layer, float* out) {

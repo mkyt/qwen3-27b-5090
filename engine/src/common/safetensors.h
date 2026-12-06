@@ -43,6 +43,9 @@ class SafeTensors {
   void read(const std::string& name, void* dst) const;
   // Reads a byte range of the tensor.
   void read_range(const std::string& name, int64_t begin, int64_t len, void* dst) const;
+  // Advises the OS to drop a read range from the page cache (Linux; a no-op elsewhere): for data copied into memory
+  // the process keeps (e.g. a pinned table), so that it does not take the RAM twice.
+  void drop_cache(const std::string& name, int64_t begin, int64_t len) const;
 
  private:
   std::string dir_;

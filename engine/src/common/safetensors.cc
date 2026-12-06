@@ -47,6 +47,7 @@ int open_ro(const std::string& path) {
   return ::_wopen(fs_path(path).c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
 }
 void close_fd(int fd) { ::_close(fd); }
+void drop_cached(int, int64_t, int64_t) {}  // (Windows: no per-range cache advice)
 int64_t file_size(int fd) {
   struct _stat64 s{};
   Q27_CHECK(::_fstat64(fd, &s) == 0, "cannot stat checkpoint");
@@ -56,6 +57,7 @@ int64_t file_size(int fd) {
 int64_t pread_once(int fd, char* p, int64_t len, int64_t off) { return ::pread(fd, p, size_t(len), off); }
 int open_ro(const std::string& path) { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC); }
 void close_fd(int fd) { ::close(fd); }
+void drop_cached(int fd, int64_t off, int64_t len) { (void)::posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED); }
 int64_t file_size(int fd) {
   struct stat s{};
   Q27_CHECK(::fstat(fd, &s) == 0, "cannot stat checkpoint");
@@ -341,6 +343,11 @@ void SafeTensors::read_range(const std::string& name, int64_t begin, int64_t len
   Q27_CHECK(t.offset <= t.file_size && begin <= t.file_size - t.offset && len <= t.file_size - t.offset - begin,
             "truncated tensor data: " + name);
   pread_all(t.fd, dst, len, t.offset + begin);
+}
+
+void SafeTensors::drop_cache(const std::string& name, int64_t begin, int64_t len) const {
+  const auto& t = info(name);
+  drop_cached(t.fd, t.offset + begin, len);
 }
 
 }  // namespace q27

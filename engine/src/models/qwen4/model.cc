@@ -7,6 +7,7 @@
 #include <cstring>
 #include <mutex>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 
 #include "fs.h"
@@ -16,6 +17,10 @@
 
 namespace q27 {
 
+template <class Mt>
+void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
+                      cudaStream_t s);
 template <class Mt>
 size_t gdn_chunk_ws_bytes(int T);
 template <class Mt>
@@ -73,7 +78,7 @@ std::string table_file(const std::string& model) {
 
 }  // namespace
 
-Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk)
+Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& mtp)
     : max_tokens_(max_tokens), chunk_(prefill_chunk) {
   Q27_CHECK(max_tokens_ >= 16 && chunk_ >= 1 && chunk_ <= 8192, "max_tokens >= 16, prefill_chunk 1..8192");
   max_tokens_ = (max_tokens_ + 63) / 64 * 64;
@@ -82,7 +87,9 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   Q27_CUDA(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
   const std::string mf = model_file(gguf);
+  model_file_ = mf;
   load(mf, table_file(mf));
+  if (!mtp.empty()) load_mtp(mtp);
   alloc_buffers();
   reset();
 }
@@ -90,8 +97,9 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
 Qwen4Model::~Qwen4Model() {
   if (s_) cudaStreamSynchronize(s_);
   for (void* p : allocs_) cudaFree(p);
-  for (auto& g : graphs_)
-    if (g.second) cudaGraphExecDestroy(g.second);
+  for (auto* m : {&graphs_, &vgraphs_, &cgraphs_, &mgraphs_})
+    for (auto& g : *m)
+      if (g.second) cudaGraphExecDestroy(g.second);
   if (table_host_) cudaFreeHost(table_host_);
   if (h_io_) cudaFreeHost(h_io_);
   if (ev_fork_) cudaEventDestroy(ev_fork_);
@@ -228,9 +236,11 @@ void Qwen4Model::load_table(const SafeTensors& f) {
   for (int t = 0; t < nt; t++)
     th.emplace_back([&, t] {
       try {
-        for (size_t off = size_t(t) * part; off < bytes; off += size_t(nt) * part)
-          f.read_range(name, int64_t(off), int64_t(std::min(part, bytes - off)),
-                       static_cast<uint8_t*>(table_host_) + off);
+        for (size_t off = size_t(t) * part; off < bytes; off += size_t(nt) * part) {
+          const int64_t len = int64_t(std::min(part, bytes - off));
+          f.read_range(name, int64_t(off), len, static_cast<uint8_t*>(table_host_) + off);
+          f.drop_cache(name, int64_t(off), len);  // (the pinned copy is the one kept: not twice 11.5 GB of RAM)
+        }
       } catch (...) {
         std::lock_guard<std::mutex> g(mu);
         err = std::current_exception();
@@ -276,16 +286,129 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
 
   const auto t0 = std::chrono::steady_clock::now();
   layers_.resize(M::kLayers);
-  for (int i = 0; i < M::kLayers; i++) {
-    Layer& L = layers_[i];
+  for (int i = 0; i < M::kLayers; i++) load_layer(f, i, layers_[i]);
+  out_norm_ = load_f32(f, "output_hc_norm.weight", kHD);
+  load_linear(f, "output_hc_down.weight", out_down_);
+  load_linear(f, "output_hc_up.weight", out_up_);
+  load_linear(f, "output.weight", lm_head_);
+  Q27_CHECK(lm_head_.out == M::kVocab && out_down_.out == M::kHcRank, "output: unexpected shapes");
+  {
+    const TensorInfo& info = f.info("token_embd.weight");
+    Q27_CHECK(info.ggml == int(GgType::kIQ4NL) && info.shape.size() == 2 && info.shape[0] == M::kVocab &&
+                  info.shape[1] == kD,
+              "token_embd.weight: expected IQ4_NL [248320][2048]");
+    embed_row_bytes_ = info.row_bytes;
+    std::vector<uint8_t> v(size_t(info.nbytes));
+    f.read("token_embd.weight", v.data());
+    uint8_t* d = dalloc_t<uint8_t>(v.size());
+    Q27_CUDA(cudaMemcpy(d, v.data(), v.size(), cudaMemcpyHostToDevice));
+    embed_ = d;
+  }
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  log("qwen4: weights loaded in %.1f s", s);
+  load_table(ft);
+}
+
+// rows x cols of a GGUF block type from host memory (rb bytes a row) into a new tiled matrix l.
+void Qwen4Model::tile_host(const uint8_t* src, int64_t rows, int64_t cols, int64_t rb, GgType type, LinearGg& l) {
+  Q27_CHECK(rows % 16 == 0 && cols % 256 == 0, "tile_host: rows a multiple of 16, columns of 256");
+  l.type = type, l.out = int(rows), l.in = int(cols);
+  uint8_t* dst = static_cast<uint8_t*>(dalloc(size_t(gg_tiled_bytes(type, rows, cols))));
+  l.w = dst;
+  uint8_t* tmp = dalloc_t<uint8_t>(size_t(rows * rb));
+  Q27_CUDA(cudaMemcpy(tmp, src, size_t(rows * rb), cudaMemcpyHostToDevice));
+  gg_tile(tmp, type, int(rows), int(cols), rb, dst, s_);
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  Q27_CUDA(cudaFree(tmp));
+  allocs_.pop_back();
+}
+
+// The MTP GGUF (unsloth's mtp-*.gguf: the nextn block blk.<kLayers>; its token_embd / output are not used, the main
+// model's are).
+void Qwen4Model::load_mtp(const std::string& path) {
+  namespace fs = std::filesystem;
+  std::string file = path;
+  if (fs::is_directory(fs_path(path))) {
+    std::vector<std::string> found;
+    for (const auto& e : fs::directory_iterator(fs_path(path))) {
+      const std::string n = e.path().filename().string();
+      if (n.size() > 5 && n.substr(n.size() - 5) == ".gguf" && n.find("mtp") != std::string::npos)
+        found.push_back(e.path().string());
+    }
+    Q27_CHECK(found.size() == 1, path + ": expected one GGUF file named *mtp*.gguf");
+    file = found[0];
+  }
+  SafeTensors f(file);
+  const std::string b = "blk." + std::to_string(M::kLayers) + ".";
+  Q27_CHECK(f.has(b + "nextn.eh_proj.weight"), file + ": no MTP block " + b + "nextn.*");
+  load_layer(f, M::kLayers, mtp_l_);
+  mtp_enorm_ = load_f32(f, b + "nextn.enorm.weight", kD);
+  mtp_hnorm_ = load_f32(f, b + "nextn.hnorm.weight", kHD);
+  mtp_head_norm_ = load_f32(f, b + "nextn.hc_head_norm.weight", kHD);
+  load_linear(f, b + "nextn.hc_head_down.weight", mtp_head_down_);
+  load_linear(f, b + "nextn.hc_head_up.weight", mtp_head_up_);
+  Q27_CHECK(mtp_head_down_.out == M::kHcRank && mtp_head_up_.out == kHD, "MTP head: unexpected shapes");
+  {  // eh_proj [2048][4096] -> its column halves (the GGUF blocks of 32 do not straddle them)
+    const std::string n = b + "nextn.eh_proj.weight";
+    const TensorInfo& info = f.info(n);
+    Q27_CHECK(info.ggml >= 0 && gg_supported(info.ggml) && info.shape.size() == 2 && info.shape[0] == kD &&
+                  info.shape[1] == 2 * kD,
+              n + ": expected a GGUF block type [2048][4096]");
+    const int64_t rb = info.row_bytes, hb = rb / 2;
+    Q27_CHECK(hb * 2 == rb, n + ": rows not splittable");
+    std::vector<uint8_t> all(size_t(info.nbytes)), e(size_t(kD * hb)), h(size_t(kD * hb));
+    f.read(n, all.data());
+    for (int r = 0; r < kD; r++) {
+      memcpy(e.data() + r * hb, all.data() + r * rb, size_t(hb));
+      memcpy(h.data() + r * hb, all.data() + r * rb + hb, size_t(hb));
+    }
+    tile_host(e.data(), kD, kD, hb, GgType(info.ggml), mtp_we_);
+    tile_host(h.data(), kD, kD, hb, GgType(info.ggml), mtp_wh_);
+  }
+  // The draft vocabulary (QWEN4_MTP_VOCAB: a file of token ids, one per line, '#' comments; unset / "none": the
+  // full lm_head): its rows of the main lm_head, so that a draft step reads a fraction of the 248K rows.
+  const std::string vf = env_path("QWEN4_MTP_VOCAB");
+  if (!vf.empty() && vf != "none") {
+    std::ifstream in(fs_path(vf));
+    Q27_CHECK(in.good(), vf + ": cannot read the MTP draft vocabulary");
+    std::vector<int32_t> ids;
+    for (std::string line; std::getline(in, line);) {
+      const size_t at = line.find_first_not_of(" \t\r");
+      if (at == std::string::npos || line[at] == '#') continue;
+      const long v = std::stol(line.substr(at));
+      Q27_CHECK(v >= 0 && v < M::kVocab, vf + ": token id out of range");
+      ids.push_back(int32_t(v));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    Q27_CHECK(!ids.empty(), vf + ": no token ids");
+    while (ids.size() % 16) ids.push_back(ids.back());  // (a repeated row maps to the same id)
+    SafeTensors fm(model_file_);
+    const TensorInfo& info = fm.info("output.weight");
+    const int64_t rb = info.row_bytes, n = int64_t(ids.size());
+    std::vector<uint8_t> rows(size_t(n * rb));
+    for (int64_t i = 0; i < n; i++) fm.read_range("output.weight", ids[i] * rb, rb, rows.data() + i * rb);
+    tile_host(rows.data(), n, kD, rb, GgType(info.ggml), mtp_lm_);
+    mtp_vocab_d_ = dalloc_t<int32_t>(ids.size());
+    Q27_CUDA(cudaMemcpy(mtp_vocab_d_, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    log("qwen4: MTP draft vocabulary of %d tokens (%s)", int(n), vf.c_str());
+  }
+  mtp_ = true;
+  log("qwen4: MTP block loaded from %s", file.c_str());
+}
+
+// Layer i's tensors blk.<i>.* (i = kLayers: the MTP block, a sparse attention layer with the MoE).
+void Qwen4Model::load_layer(const SafeTensors& f, int i, Layer& L) {
+  {
     const std::string b = "blk." + std::to_string(i) + ".";
+    const bool attn = i == M::kLayers || M::is_attn(i);
     L.hc_attn_norm = load_f32(f, b + "hc_attn_norm.weight", kHD);
     L.hc_ffn_norm = load_f32(f, b + "hc_ffn_norm.weight", kHD);
     load_linear(f, b + "hc_attn_down_inject.weight", L.hc_attn_down, M::kHcDownPad);
     load_linear(f, b + "hc_attn_up.weight", L.hc_attn_up);
     load_linear(f, b + "hc_ffn_down_inject.weight", L.hc_ffn_down, M::kHcDownPad);
     load_linear(f, b + "hc_ffn_up.weight", L.hc_ffn_up);
-    if (M::is_attn(i)) {
+    if (attn) {
       load_linear_cat(f, {b + "attn_q.weight", b + "attn_k.weight", b + "attn_v.weight"}, L.qkv);
       load_linear(f, b + "attn_output.weight", L.o);
       L.q_norm = load_f32(f, b + "attn_q_norm.weight", M::kHeadDim);
@@ -326,31 +449,12 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
       L.ple_conv = load_f32(f, b + "ple_conv1d.weight", int64_t(kHD) * M::kPleConvK);
     }
   }
-  out_norm_ = load_f32(f, "output_hc_norm.weight", kHD);
-  load_linear(f, "output_hc_down.weight", out_down_);
-  load_linear(f, "output_hc_up.weight", out_up_);
-  load_linear(f, "output.weight", lm_head_);
-  Q27_CHECK(lm_head_.out == M::kVocab && out_down_.out == M::kHcRank, "output: unexpected shapes");
-  {
-    const TensorInfo& info = f.info("token_embd.weight");
-    Q27_CHECK(info.ggml == int(GgType::kIQ4NL) && info.shape.size() == 2 && info.shape[0] == M::kVocab &&
-                  info.shape[1] == kD,
-              "token_embd.weight: expected IQ4_NL [248320][2048]");
-    embed_row_bytes_ = info.row_bytes;
-    std::vector<uint8_t> v(size_t(info.nbytes));
-    f.read("token_embd.weight", v.data());
-    uint8_t* d = dalloc_t<uint8_t>(v.size());
-    Q27_CUDA(cudaMemcpy(d, v.data(), v.size(), cudaMemcpyHostToDevice));
-    embed_ = d;
-  }
-  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("qwen4: weights loaded in %.1f s", s);
-  load_table(ft);
 }
 
 void Qwen4Model::alloc_buffers() {
   const int C = chunk_, L = max_tokens_;
   st_.resize(M::kLayers);
+  int gl = 0;
   for (int i = 0; i < M::kLayers; i++) {
     State& S = st_[i];
     if (M::is_attn(i)) {
@@ -359,16 +463,40 @@ void Qwen4Model::alloc_buffers() {
       S.idx_raw = dalloc_t<float>(size_t(L) * M::kIdxDim);
       S.idx_pooled = dalloc_t<float>(size_t(L / M::kGroup + 1) * M::kIdxDim);
     } else {
-      S.conv = dalloc_t<float>(size_t(M::kConvDim) * (M::kConvK - 1));
-      S.ssm = dalloc_t<float>(size_t(M::kVHeads) * M::kKDim * M::kVDim);
+      S.gi = gl++;
     }
   }
-  ple_hist_ = dalloc_t<float>(size_t(kHD) * M::kPleHist);
-  ple_prev_ = dalloc_t<int32_t>(2);
+  if (mtp_) {
+    mtp_st_.kc = dalloc_t<__half>(size_t(L) * M::kKvHeads * M::kHeadDim);
+    mtp_st_.vc = dalloc_t<__half>(size_t(L) * M::kKvHeads * M::kHeadDim);
+    mtp_st_.idx_raw = dalloc_t<float>(size_t(L) * M::kIdxDim);
+    mtp_st_.idx_pooled = dalloc_t<float>(size_t(L / M::kGroup + 1) * M::kIdxDim);
+    const int R = std::max(C, int(kSpecMax));
+    mtp_hin_ = dalloc_t<float>(size_t(R) * kHD);
+    mtp_hprev_ = dalloc_t<float>(kHD);
+    mtp_tok_d_ = dalloc_t<int32_t>(R);
+    mtp_chain_d_ = dalloc_t<int32_t>(1);
+    mtp_out_d_ = dalloc_t<int32_t>(kSpecMax);
+    mtp_pos_d_ = dalloc_t<int>(1);
+  }
+  constexpr int GL = M::kGdnLayers, V = kSpecMax;
+  for (int c = 0; c < 2; c++) {
+    conv_all_[c] = dalloc_t<float>(GL * kConvSt);
+    ssm_all_[c] = dalloc_t<float>(GL * kSsmSt);
+    ple_hist_[c] = dalloc_t<float>(size_t(kHD) * M::kPleHist);
+    ple_prev_[c] = dalloc_t<int32_t>(2);
+  }
+  vraw_ = dalloc_t<float>(size_t(GL) * V * M::kConvDim);
+  vq_ = dalloc_t<float>(size_t(GL) * V * M::kKHeads * M::kKDim);
+  vk_ = dalloc_t<float>(size_t(GL) * V * M::kKHeads * M::kKDim);
+  vv_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads * M::kVDim);
+  vg_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
+  vb_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
   pos_d_ = dalloc_t<int>(1);
   zeros_ = dalloc_t<int32_t>(kMoeVecMax);
   Q27_CUDA(cudaMemset(zeros_, 0, kMoeVecMax * 4));
-  Q27_CUDA(cudaHostAlloc(&h_io_, size_t(C) * 4 + size_t(2) * 64 * 4, cudaHostAllocDefault));
+  io_ids_ = std::max(C, int(kSpecMax));
+  Q27_CUDA(cudaHostAlloc(&h_io_, (size_t(io_ids_) + 2 * kSpecMax * 64 + 2) * 4, cudaHostAllocDefault));
 
   ids_d_ = dalloc_t<int32_t>(C);
   x_ = dalloc_t<float>(size_t(C) * kD);
@@ -447,15 +575,13 @@ void Qwen4Model::alloc_buffers() {
 }
 
 void Qwen4Model::reset() {
-  pos_ = 0;
-  for (int i = 0; i < M::kLayers; i++) {
-    State& S = st_[i];
-    if (S.conv) Q27_CUDA(cudaMemsetAsync(S.conv, 0, size_t(M::kConvDim) * (M::kConvK - 1) * 4, s_));
-    if (S.ssm) Q27_CUDA(cudaMemsetAsync(S.ssm, 0, size_t(M::kVHeads) * M::kKDim * M::kVDim * 4, s_));
-  }
-  Q27_CUDA(cudaMemsetAsync(ple_hist_, 0, size_t(kHD) * M::kPleHist * 4, s_));
+  pos_ = 0, pending_ = 0, mtp_rows_ = 0;
+  const int c = par_;
+  Q27_CUDA(cudaMemsetAsync(conv_all_[c], 0, M::kGdnLayers * kConvSt * 4, s_));
+  Q27_CUDA(cudaMemsetAsync(ssm_all_[c], 0, M::kGdnLayers * kSsmSt * 4, s_));
+  Q27_CUDA(cudaMemsetAsync(ple_hist_[c], 0, size_t(kHD) * M::kPleHist * 4, s_));
   const int32_t eos[2] = {M::kPleEos, M::kPleEos};
-  Q27_CUDA(cudaMemcpyAsync(ple_prev_, eos, 8, cudaMemcpyHostToDevice, s_));
+  Q27_CUDA(cudaMemcpyAsync(ple_prev_[c], eos, 8, cudaMemcpyHostToDevice, s_));
   Q27_CUDA(cudaMemsetAsync(pos_d_, 0, sizeof(int), s_));
   Q27_CUDA(cudaStreamSynchronize(s_));
 }
@@ -499,7 +625,7 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
 // The PLE rows (from the n-gram table in host memory, over PCIe) on the side stream from the start of the forward.
 void Qwen4Model::ple_fetch(int T) {
   fork();
-  qw4::ple_rows(ids_d_, T, ple_prev_, ple_ids_, prow_, s2_);
+  qw4::ple_rows(ids_d_, T, ple_prev_[par_], ple_prev_[spec_ ? 1 - par_ : par_], ple_ids_, prow_, s2_);
   qw4::iq4nl_rows(table_, table_row_bytes_, prow_, T * M::kPleHeads, M::kPleHeadDim, pemb_, s2_);
 }
 
@@ -514,50 +640,56 @@ void Qwen4Model::ple(const Layer& L, int T) {
   qw4::ple_score(keyn, query, T, pscore_, s_);
   float* gated = gate8_;
   qw4::ple_gate(pval_, pscore_, T, gated, s_);
-  float* normed = pkey_;
+  float* normed = pkey_;  // (a verify's commit reads it)
   qw4::rms_rows(gated, kD, T * M::kHc, kD, L.ple_nc, M::kHc, M::kEps, normed, s_);
-  qw4::ple_out(h_, gated, normed, ple_hist_, L.ple_conv, T, s_);
+  qw4::ple_out(h_, gated, normed, ple_hist_[par_], ple_hist_[spec_ ? 1 - par_ : par_], L.ple_conv, T, s_);
 }
 
 void Qwen4Model::gdn(int i, int T) {
   const Layer& L = layers_[i];
   State& S = st_[i];
   mm(L.qkvzba, T, qkvz_);
-  if (T <= 4) {
-    qw4::gdn_prep(qkvz_, kGdnIn, S.conv, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_, gv_, gg_, gbeta_,
-                  s_);
-    gdn_recurrent<M>(gq_, gk_, gv_, gg_, gbeta_, T, S.ssm, go_, s_);
+  const int gi = S.gi, c = par_;
+  if (spec_) {  // the inputs kept per layer for the commit's replay, the states into the other copy
+    constexpr int V = kSpecMax;
+    float *q = vq_ + size_t(gi) * V * M::kKHeads * M::kKDim, *k = vk_ + size_t(gi) * V * M::kKHeads * M::kKDim,
+          *v = vv_ + size_t(gi) * V * M::kVHeads * M::kVDim, *g = vg_ + size_t(gi) * V * M::kVHeads,
+          *b = vb_ + size_t(gi) * V * M::kVHeads;
+    qw4::gdn_prep(qkvz_, kGdnIn, conv_st(gi, c), conv_st(gi, 1 - c), vraw_ + size_t(gi) * V * M::kConvDim, L.conv_w,
+                  qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, q, k, v, g, b, s_);
+    gdn_recurrent_to<M>(q, k, v, g, b, T, 0, ssm_st(gi, c), ssm_st(gi, 1 - c), 0, 1, go_, s_);
+  } else if (T <= 4) {
+    qw4::gdn_prep(qkvz_, kGdnIn, conv_st(gi, c), conv_st(gi, c), nullptr, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
+                  L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
+    gdn_recurrent<M>(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, s_);
   } else {
-    qw4::gdn_conv(qkvz_, kGdnIn, S.conv, L.conv_w, T, conv_, s_);
+    qw4::gdn_conv(qkvz_, kGdnIn, conv_st(gi, c), L.conv_w, T, conv_, s_);
     qw4::gdn_split(conv_, qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
-    gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, S.ssm, go_, chunk_ws_, s_);
+    gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, s_);
   }
   qw4::gdn_out_norm(go_, qkvz_ + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, xq_, xds_, s_);
   mm(L.ssm_out, T, y_);
 }
 
-void Qwen4Model::qsa(int i, int T) {
-  const Layer& L = layers_[i];
-  State& S = st_[i];
+void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
   constexpr int HD = M::kHeadDim, IQ = M::kIdxHeads * M::kIdxDim;
   // The indexer and the selection on the side stream, beside the q / k / v GEMM.
   fork();
   qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_);
   qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_);
-  qw4::idx_store(idxk_, T, pos_d_, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, s2_);
-  qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, T, pos_d_, M::kEps, idxqn_, s2_);
-  qw4::qsa_select(idxqn_, S.idx_pooled, T, pos_d_, max_tokens_, sel_, nsel_, sel_ws_, s2_);
+  qw4::idx_store(idxk_, T, pos, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, s2_);
+  qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, T, pos, M::kEps, idxqn_, s2_);
+  qw4::qsa_select(idxqn_, S.idx_pooled, T, pos, max_tokens_, sel_, nsel_, sel_ws_, s2_);
   mm(L.qkv, T, qg_);  // q | gate, k, v
-  qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, T, pos_d_, M::kEps, qn_, s_);
-  qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, T, pos_d_, M::kEps, kn_, s_);
-  qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, T, pos_d_, S.kc, S.vc, s_);
+  qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, T, pos, M::kEps, qn_, s_);
+  qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, T, pos, M::kEps, kn_, s_);
+  qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, T, pos, S.kc, S.vc, s_);
   join();
-  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, sel_, nsel_, T, pos_d_, xq_, xds_, attn_ws_, s_);
+  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, sel_, nsel_, T, pos, xq_, xds_, attn_ws_, s_);
   mm(L.o, T, y_);
 }
 
-void Qwen4Model::moe(int i, int T) {
-  const Layer& L = layers_[i];
+void Qwen4Model::moe(const Layer& L, int T) {
   constexpr int E = M::kExpertsUsed, I = M::kExpertInter;
   const bool vec = T <= kMoeVecMax && L.gate_e.type == L.up_e.type;
   if (vec) {  // the shared expert on the side stream, as one expert of gg_moe_* (id 0 for every token)
@@ -602,10 +734,17 @@ void Qwen4Model::moe_out(const int32_t* slot, int T) {
 
 void Qwen4Model::forward(const int32_t* ids, int T) {
   Q27_CHECK(T >= 1 && T <= chunk_, "forward: 1..prefill_chunk tokens");
+  drop_pending();
   if (pos_ + T > max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
   for (int t = 0; t < T; t++) Q27_CHECK(ids[t] >= 0 && ids[t] < M::kVocab, "forward: token id out of range");
+  if (mtp_) mtp_flush(ids[0]);
   Q27_CUDA(cudaMemcpyAsync(ids_d_, ids, size_t(T) * 4, cudaMemcpyHostToDevice, s_));
   run(T);
+  if (mtp_ && stop_ < 0) {  // the chunk's rows wait for the MTP (their last token: the next call's first)
+    Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_, size_t(T) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
+    if (T > 1) Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + 1, size_t(T - 1) * 4, cudaMemcpyDeviceToDevice, s_));
+    mtp_cell_ = pos_, mtp_rows_ = T;
+  }
   pos_ += T;
 }
 
@@ -620,13 +759,13 @@ void Qwen4Model::run(int T) {
     if (i == M::kPleLayer) ple(L, T);
     hc_pre(L, true, T, normed);
     if (M::is_attn(i))
-      qsa(i, T);
+      qsa(L, st_[i], pos_d_, T);
     else
       gdn(i, T);
     qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
     hc_pre(L, false, T, true);
     next_norm_ = i + 1 == M::kPleLayer ? nullptr : i + 1 < M::kLayers ? layers_[i + 1].hc_attn_norm : out_norm_;
-    moe(i, T);  // (combined into h_, and rms_quant with next_norm_)
+    moe(L, T);  // (combined into h_, and rms_quant with next_norm_)
     normed = next_norm_ != nullptr;
     if (i == stop_) {
       if (i < M::kPleLayer) join();
@@ -654,15 +793,20 @@ void Qwen4Model::decode_body(int k) {
     logsoftmax_topk(logits_, 1, M::kVocab, k, top_i_, top_l_, s_);
 }
 
-bool Qwen4Model::decode_graph(int32_t id, int k, int32_t* ti, float* tl) {
+bool Qwen4Model::graphs_off() const {
   static const bool off = [] {
     const char* e = getenv("QWEN4_NO_GRAPH");
     return e && *e && *e != '0';
   }();
-  if (off) return false;
-  auto it = graphs_.find(k);
+  return off;
+}
+
+bool Qwen4Model::decode_graph(int32_t id, int k, int32_t* ti, float* tl) {
+  if (graphs_off()) return false;
+  const int key = k * 2 + par_;  // (the graph holds the state copy's pointers)
+  auto it = graphs_.find(key);
   if (it == graphs_.end()) {
-    graphs_[k] = nullptr;  // eager this time (lazy initialisations outside the capture), captured next time
+    graphs_[key] = nullptr;  // eager this time (lazy initialisations outside the capture), captured next time
     return false;
   }
   if (!it->second) {
@@ -675,8 +819,8 @@ bool Qwen4Model::decode_graph(int32_t id, int k, int32_t* ti, float* tl) {
   }
   h_io_[0] = id;
   Q27_CUDA(cudaGraphLaunch(it->second, s_));
-  int32_t* oi = h_io_ + chunk_;
-  float* ol = reinterpret_cast<float*>(oi + 64);
+  int32_t* oi = io_ti();
+  float* ol = io_tl();
   Q27_CUDA(cudaMemcpyAsync(oi, top_i_, size_t(k) * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(ol, top_l_, size_t(k) * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));
@@ -688,9 +832,11 @@ bool Qwen4Model::decode_graph(int32_t id, int k, int32_t* ti, float* tl) {
 void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
                               const std::function<void(int, const int32_t*, const float*)>& sink, bool last_only) {
   Q27_CHECK(k >= 1 && k <= 64, "forward_topk: k 1..64");
+  drop_pending();
   if (n == 1) {
     Q27_CHECK(ids[0] >= 0 && ids[0] < M::kVocab, "forward: token id out of range");
     if (pos_ + 1 > max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
+    if (mtp_) mtp_flush(ids[0]);  // (this step's cell stays unfilled)
     int32_t ti[64];
     float tl[64];
     if (decode_graph(ids[0], k, ti, tl)) {
@@ -717,6 +863,7 @@ void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
 }
 
 int Qwen4Model::prefill(const int32_t* ids, int n, int budget) {
+  drop_pending();
   int done = 0;
   while (n - done > chunk_ && done < budget) {
     forward(ids + done, chunk_);
@@ -724,6 +871,206 @@ int Qwen4Model::prefill(const int32_t* ids, int n, int budget) {
   }
   Q27_CUDA(cudaStreamSynchronize(s_));
   return done;
+}
+
+// ---------------------------------------------------------------- speculative verify
+
+void Qwen4Model::drop_pending() {
+  if (!pending_) return;
+  pending_ = 0;
+  Q27_CUDA(cudaMemcpyAsync(pos_d_, &pos_, sizeof(int), cudaMemcpyHostToDevice, s_));
+  Q27_CUDA(cudaStreamSynchronize(s_));  // (pos_ is pageable: copied before the call returns)
+}
+
+// The k tokens from h_io_ through the forward with spec_ (the states into copy 1 - par_), the lm_head over the k
+// rows and their top-k into top_i_ / top_l_.
+void Qwen4Model::verify_body(int k, int topk) {
+  Q27_CUDA(cudaMemcpyAsync(ids_d_, h_io_, size_t(k) * 4, cudaMemcpyHostToDevice, s_));
+  spec_ = true;
+  run(k);  // (leaves x_ in xq_ as q8_1)
+  spec_ = false;
+  if (mtp_) Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
+  mm(lm_head_, k, logits_);
+  if (k == 1 && topk == 1)
+    qw4::top1_logsoftmax(logits_, M::kVocab, top_i_, top_l_, attn_ws_, s_);
+  else
+    logsoftmax_topk(logits_, k, M::kVocab, topk, top_i_, top_l_, s_);
+}
+
+void Qwen4Model::verify(const int32_t* ids, int k, int topk, int32_t* out_ids, float* out_logp) {
+  Q27_CHECK(k >= 1 && k <= kSpecMax && k <= chunk_, "verify: 1..kSpecMax tokens (and at most prefill_chunk)");
+  Q27_CHECK(topk >= 1 && topk <= 64, "verify: topk 1..64");
+  drop_pending();
+  if (pos_ + k > max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
+  for (int t = 0; t < k; t++) Q27_CHECK(ids[t] >= 0 && ids[t] < M::kVocab, "verify: token id out of range");
+  if (mtp_) mtp_flush(ids[0]);
+  memcpy(h_io_, ids, size_t(k) * 4);
+  const int key = (k * 65 + topk) * 2 + par_;
+  auto it = vgraphs_.find(key);
+  if (graphs_off() || it == vgraphs_.end()) {
+    if (!graphs_off()) vgraphs_[key] = nullptr;  // eager the first time, captured the next
+    verify_body(k, topk);
+  } else {
+    if (!it->second) {
+      cudaGraph_t g = nullptr;
+      Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+      verify_body(k, topk);
+      Q27_CUDA(cudaStreamEndCapture(s_, &g));
+      Q27_CUDA(cudaGraphInstantiate(&it->second, g, 0));
+      Q27_CUDA(cudaGraphDestroy(g));
+    }
+    Q27_CUDA(cudaGraphLaunch(it->second, s_));
+  }
+  Q27_CUDA(cudaMemcpyAsync(io_ti(), top_i_, size_t(k) * topk * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemcpyAsync(io_tl(), top_l_, size_t(k) * topk * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  pending_ = k;  // (pos_d_ is pos_ + k now)
+  memcpy(out_ids, io_ti(), size_t(k) * topk * 4);
+  memcpy(out_logp, io_tl(), size_t(k) * topk * 4);
+}
+
+// Copy 1 - par_ <- copy par_ after the first n verified tokens (their kept GDN inputs, conv inputs, PLE ids and
+// normed rows); the position from io_cpos().
+void Qwen4Model::commit_body(int n) {
+  const int c = par_;
+  constexpr int GL = M::kGdnLayers, V = kSpecMax;
+  Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
+  qw4::gdn_conv_commit(vraw_, V, n, conv_all_[c], conv_all_[1 - c], GL, s_);
+  gdn_recurrent_to<M>(vq_, vk_, vv_, vg_, vb_, n, V, ssm_all_[c], ssm_all_[1 - c], int64_t(kSsmSt), GL, nullptr, s_);
+  qw4::ple_commit(ids_d_, n, ple_prev_[c], ple_prev_[1 - c], pkey_, ple_hist_[c], ple_hist_[1 - c], s_);
+}
+
+void Qwen4Model::commit(int n) {
+  Q27_CHECK(pending_ > 0 && n >= 0 && n <= pending_, "commit: n 0..k of the last verify");
+  const int k = pending_;
+  if (n == 0) {
+    drop_pending();
+    return;
+  }
+  pending_ = 0;
+  if (n < k) {
+    *io_cpos() = pos_ + n;
+    const int key = n * 2 + par_;
+    auto it = cgraphs_.find(key);
+    if (graphs_off() || it == cgraphs_.end()) {
+      if (!graphs_off()) cgraphs_[key] = nullptr;
+      commit_body(n);
+    } else {
+      if (!it->second) {
+        cudaGraph_t g = nullptr;
+        Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+        commit_body(n);
+        Q27_CUDA(cudaStreamEndCapture(s_, &g));
+        Q27_CUDA(cudaGraphInstantiate(&it->second, g, 0));
+        Q27_CUDA(cudaGraphDestroy(g));
+      }
+      Q27_CUDA(cudaGraphLaunch(it->second, s_));
+    }
+  }
+  // (n == k: copy 1 - par_ already holds the states after the k tokens, pos_d_ is pos_ + k)
+  if (mtp_) {  // the n rows wait for mtp_draft (tokens: the verified ones after them, then the next)
+    if (n > 1) Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + 1, size_t(n - 1) * 4, cudaMemcpyDeviceToDevice, s_));
+    mtp_cell_ = pos_, mtp_rows_ = n;
+  }
+  par_ ^= 1;
+  pos_ += n;
+}
+
+// ---------------------------------------------------------------- MTP
+
+void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row) {
+  // input: h[t][s] = We enorm(embed(ids[t])) + Wh hnorm(hin[t])_s (hnorm: one RMS over the 4 streams)
+  qw4::iq4nl_rows(embed_, embed_row_bytes_, ids, T, kD, x_, s_);
+  qw4::rms_rows(x_, kD, T, kD, mtp_enorm_, 1, M::kEps, pemb_, s_);
+  quant(pemb_, kD, T, kD);
+  mm(mtp_we_, T, y_);
+  qw4::rms_rows(hin, kHD, T, kHD, mtp_hnorm_, 1, M::kEps, xn_, s_);
+  quant(xn_, kD, T * M::kHc, kD);
+  mm(mtp_wh_, T * M::kHc, h_);
+  qw4::hc_add(h_, y_, T, s_);
+  hc_pre(mtp_l_, true, T, false);
+  qsa(mtp_l_, mtp_st_, mtp_pos_d_, T);
+  qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, mtp_l_.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
+  hc_pre(mtp_l_, false, T, true);
+  next_norm_ = row >= 0 ? mtp_head_norm_ : nullptr;
+  moe(mtp_l_, T);
+  if (row < 0) return;
+  Q27_CUDA(cudaMemcpyAsync(mtp_hprev_, h_ + size_t(row) * kHD, kHD * 4, cudaMemcpyDeviceToDevice, s_));
+  // the head mixer (rms_quant with the head norm: in moe's combine), the lm_head of the row, its top-1
+  mm(mtp_head_down_, T, lo_);
+  qw4::act_quant(lo_, M::kHcRank, T, xq_, xds_, s_);
+  mm(mtp_head_up_, T, gate8_);
+  qw4::mix_quant(h_, rinv_, mtp_head_norm_, gate8_, T, x_, xq_, xds_, s_);
+  const LinearGg& head = mtp_lm_.out ? mtp_lm_ : lm_head_;
+  mm(head, xq_ + size_t(row) * kD, xds_ + size_t(row) * kD / 32, 1, logits_);
+  qw4::top1_logsoftmax(logits_, head.out, top_i_, top_l_, attn_ws_, s_);
+  if (mtp_lm_.out) qw4::map_ids(top_i_, 1, mtp_vocab_d_, s_);
+}
+
+void Qwen4Model::mtp_flush(int32_t next) {
+  if (!mtp_rows_) return;
+  const int T = mtp_rows_;
+  mtp_rows_ = 0;
+  Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_ + T - 1, &next, 4, cudaMemcpyHostToDevice, s_));
+  Q27_CUDA(cudaMemcpyAsync(mtp_pos_d_, &mtp_cell_, 4, cudaMemcpyHostToDevice, s_));
+  mtp_run(mtp_hin_, mtp_tok_d_, T, -1);
+  Q27_CUDA(cudaStreamSynchronize(s_));  // (pageable sources)
+}
+
+// The kept rows (tokens from mtp_tok_d_, the last one and the first cell from h_io_), then D - 1 chain steps.
+void Qwen4Model::mtp_draft_body(int T, int D) {
+  Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_ + T - 1, h_io_, 4, cudaMemcpyHostToDevice, s_));
+  Q27_CUDA(cudaMemcpyAsync(mtp_pos_d_, io_pos(), 4, cudaMemcpyHostToDevice, s_));
+  mtp_run(mtp_hin_, mtp_tok_d_, T, T - 1);
+  for (int j = 0; j < D; j++) {
+    Q27_CUDA(cudaMemcpyAsync(mtp_out_d_ + j, top_i_, 4, cudaMemcpyDeviceToDevice, s_));
+    if (j + 1 == D) break;
+    Q27_CUDA(cudaMemcpyAsync(mtp_chain_d_, top_i_, 4, cudaMemcpyDeviceToDevice, s_));
+    qw4::add_pos(mtp_pos_d_, j == 0 ? T : 1, s_);
+    mtp_run(mtp_hprev_, mtp_chain_d_, 1, 0);
+  }
+}
+
+void Qwen4Model::mtp_draft(int32_t next, int D, int32_t* drafts) {
+  Q27_CHECK(mtp_, "mtp_draft: no MTP block loaded");
+  Q27_CHECK(D >= 1 && D <= kSpecMax, "mtp_draft: D 1..kSpecMax");
+  Q27_CHECK(next >= 0 && next < M::kVocab, "mtp_draft: token id out of range");
+  Q27_CHECK(mtp_rows_ > 0, "mtp_draft: no rows kept (a prompt or a committed verify block first)");
+  drop_pending();
+  if (mtp_rows_ > kSpecMax) {  // a prompt chunk: all but its last row now, the last one in the graph
+    const int T = mtp_rows_;
+    int32_t last_tok = 0;  // (the token of row T - 2 is the one after it: kept already)
+    Q27_CUDA(cudaMemcpy(&last_tok, mtp_tok_d_ + T - 2, 4, cudaMemcpyDeviceToHost));
+    mtp_rows_ = T - 1;
+    mtp_flush(last_tok);
+    Q27_CUDA(cudaMemcpyAsync(mtp_hin_, mtp_hin_ + size_t(T - 1) * kHD, kHD * 4, cudaMemcpyDeviceToDevice, s_));
+    mtp_cell_ += T - 1, mtp_rows_ = 1;
+  }
+  const int T = mtp_rows_;
+  D = std::min(D, max_tokens_ - (mtp_cell_ + T));
+  Q27_CHECK(D >= 1, "mtp_draft: no room for drafts within max_tokens");
+  h_io_[0] = next;
+  *io_pos() = mtp_cell_;
+  const int key = T * 64 + D;
+  auto it = mgraphs_.find(key);
+  if (graphs_off() || it == mgraphs_.end()) {
+    if (!graphs_off()) mgraphs_[key] = nullptr;
+    mtp_draft_body(T, D);
+  } else {
+    if (!it->second) {
+      cudaGraph_t g = nullptr;
+      Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+      mtp_draft_body(T, D);
+      Q27_CUDA(cudaStreamEndCapture(s_, &g));
+      Q27_CUDA(cudaGraphInstantiate(&it->second, g, 0));
+      Q27_CUDA(cudaGraphDestroy(g));
+    }
+    Q27_CUDA(cudaGraphLaunch(it->second, s_));
+  }
+  Q27_CUDA(cudaMemcpyAsync(io_ti(), mtp_out_d_, size_t(D) * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  memcpy(drafts, io_ti(), size_t(D) * 4);
+  mtp_rows_ = 0;
 }
 
 void Qwen4Model::forward_hidden(const int32_t* ids, int n, int layer, float* out) {

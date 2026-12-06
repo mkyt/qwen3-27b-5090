@@ -174,6 +174,7 @@ __global__ void linear_reduce_kernel(const float* part, int splits, int64_t n, f
 
 // Few tokens (T <= kGemvMax): a warp per output n, its lanes over K in pieces of 8 (bf16) / 4 (f32) weights.
 constexpr int kGemvMax = 8;
+constexpr int kGemvRows = 16;  // tokens up to which linear_* runs as gemv calls (the verify block's kSpecMax)
 template <class W>
 __device__ __forceinline__ void wload(const W* w, int64_t i, float (&v)[8]);
 template <>
@@ -223,13 +224,20 @@ template <class W>
 void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K, float* y, float* ws, size_t ws_bytes,
                    cudaStream_t s) {
   if (T == 0) return;
-  if (T <= kGemvMax && K % 1024 == 0 && ldx % 4 == 0) {
+  if (T <= kGemvRows && K % 1024 == 0 && ldx % 4 == 0) {
+    // (up to kGemvRows tokens as gemv calls of at most kGemvMax rows: every row the same arithmetic as one token's,
+    // so a speculative verify block gives a decode step's results)
     const dim3 g(N);
-    switch (T) {
+    for (int t0 = 0; t0 < T; t0 += kGemvMax) {
+      const float* xt = x + t0 * ldx;
+      float* yt = y + int64_t(t0) * N;
+      switch (std::min(kGemvMax, T - t0)) {
 #define Q4_GEMV(TT) \
-  case TT: launch_pdl(gemv_kernel<W, TT>, dim3(g), dim3(128), 0, s, x, ldx, w, N, K, y); break;
-      Q4_GEMV(1) Q4_GEMV(2) Q4_GEMV(3) Q4_GEMV(4) Q4_GEMV(5) Q4_GEMV(6) Q4_GEMV(7) Q4_GEMV(8)
+  case TT: launch_pdl(gemv_kernel<W, TT>, dim3(g), dim3(128), 0, s, xt, ldx, w, N, K, yt); break;
+        Q4_GEMV(1) Q4_GEMV(2) Q4_GEMV(3) Q4_GEMV(4) Q4_GEMV(5) Q4_GEMV(6) Q4_GEMV(7) Q4_GEMV(8)
 #undef Q4_GEMV
+      }
+      Q27_CUDA(cudaGetLastError());
     }
   } else {
     Q27_CHECK(K % kLinBK == 0 && ldx % 4 == 0, "linear: K a multiple of 16, ldx of 4");
@@ -450,6 +458,14 @@ __global__ void hc_mix_kernel(const float* xn, const float* gate, int T, float* 
   mixed[i] = s / M::kHc;
 }
 
+__global__ void hc_add_kernel(float* h, const float* y, int T) {
+  pdl_trigger();
+  pdl_wait();
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= int64_t(T) * kHD) return;
+  h[i] += y[(i / kHD) * kD + i % kD];
+}
+
 __global__ void hc_combine_kernel(float* h, const float* y, const float* lo, int ld, int T) {
   pdl_trigger();
   pdl_wait();
@@ -483,11 +499,16 @@ __global__ void ple_rows_kernel(const int32_t* ids, int T, const int32_t* prev, 
   }
 }
 
-__global__ void ple_prev_kernel(const int32_t* ids, int T, int32_t* prev) {
+__global__ void ple_prev_kernel(const int32_t* ids, int T, const int32_t* prev, int32_t* prev_out) {
   pdl_trigger();
   pdl_wait();
+  if (T == 0) {
+    const int32_t a = prev[0], b = prev[1];
+    prev_out[0] = a, prev_out[1] = b;
+    return;
+  }
   const int32_t a = T >= 2 ? ids[T - 2] : prev[1], b = ids[T - 1];
-  prev[0] = a, prev[1] = b;
+  prev_out[0] = a, prev_out[1] = b;
 }
 
 // Block per (t, stream).
@@ -530,16 +551,18 @@ __global__ void ple_out_kernel(float* h, const float* gated, const float* normed
   h[i] += gated[i] + siluf(acc);
 }
 
-// New history: the last kPleHist entries of [hist | normed]; thread per channel (in place, increasing index).
-__global__ void ple_hist_kernel(const float* normed, float* hist, int T) {
+// New history: the last kPleHist entries of [hist | normed] into hist_out; thread per channel (in place when
+// hist_out == hist: increasing index).
+__global__ void ple_hist_kernel(const float* normed, const float* hist, float* hist_out, int T) {
   pdl_trigger();
   pdl_wait();
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= kHD) return;
-  float* hc = hist + int64_t(c) * M::kPleHist;
+  const float* hc = hist + int64_t(c) * M::kPleHist;
+  float* ho = hist_out + int64_t(c) * M::kPleHist;
   for (int i = 0; i < M::kPleHist; i++) {
     const int j = T + i;
-    hc[i] = j < M::kPleHist ? hc[j] : normed[int64_t(j - M::kPleHist) * kHD + c];
+    ho[i] = j < M::kPleHist ? hc[j] : normed[int64_t(j - M::kPleHist) * kHD + c];
   }
 }
 
@@ -560,6 +583,24 @@ __global__ void gdn_conv_kernel(const float* qkv, int ld, const float* state, co
     acc += w[c * M::kConvK + k] * x;
   }
   conv[i] = siluf(acc);
+}
+
+// The conv states of `layers` layers after n of the raw inputs raw [layer][rs][kConvDim] (blockIdx.y: layer):
+// out = the last 3 of [in | raw[0 .. n)] (in / out: kConvDim * 3 per layer).
+__global__ void gdn_conv_commit_kernel(const float* raw, int rs, int n, const float* in, float* out) {
+  pdl_trigger();
+  pdl_wait();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= M::kConvDim) return;
+  constexpr int H = M::kConvK - 1;
+  const int64_t z = blockIdx.y;
+  const float* st = in + (z * M::kConvDim + c) * H;
+  float* so = out + (z * M::kConvDim + c) * H;
+  const float* r = raw + z * rs * M::kConvDim + c;
+  for (int i = 0; i < H; i++) {
+    const int j = n + i;
+    so[i] = j < H ? st[j] : r[int64_t(j - H) * M::kConvDim];
+  }
 }
 
 __global__ void gdn_state_kernel(const float* qkv, int ld, float* state, int T) {
@@ -617,9 +658,10 @@ __global__ void __launch_bounds__(256) gdn_split_kernel(const float* conv, const
 // y < 16 key head y (threads 0-127: its q channels, 128-255: its k channels), y >= 16 value head y - 16 (tiled;
 // threads 0-127). A thread runs its channel's conv over the T tokens (the 3 past inputs in registers) and writes
 // the new state.
-__global__ void __launch_bounds__(256) gdn_prep_kernel(const float* qkv, int ld, float* state, const float* w,
-                                                       const float* ba, int ldb, const float* a, const float* dt,
-                                                       int T, float* q, float* k, float* v, float* g, float* beta) {
+__global__ void __launch_bounds__(256) gdn_prep_kernel(const float* qkv, int ld, const float* state, float* state_out,
+                                                       float* raw, const float* w, const float* ba, int ldb,
+                                                       const float* a, const float* dt, int T, float* q, float* k,
+                                                       float* v, float* g, float* beta) {
   pdl_trigger();
   pdl_wait();
   constexpr int Q = M::kKHeads * M::kKDim, H = M::kConvK - 1;
@@ -640,6 +682,7 @@ __global__ void __launch_bounds__(256) gdn_prep_kernel(const float* qkv, int ld,
     float x = 0.f;
     if (live) {
       const float in = qkv[int64_t(t) * ld + c];
+      if (raw) raw[int64_t(t) * M::kConvDim + c] = in;
       float acc = 0.f;
 #pragma unroll
       for (int i = 0; i < H; i++) acc += wc[i] * hist[i];
@@ -676,7 +719,7 @@ __global__ void __launch_bounds__(256) gdn_prep_kernel(const float* qkv, int ld,
   }
   if (live)
 #pragma unroll
-    for (int i = 0; i < H; i++) state[c * H + i] = hist[i];
+    for (int i = 0; i < H; i++) state_out[c * H + i] = hist[i];
 }
 
 // Block per (t, tiled value head), 128 threads; the output as q8_1 (a warp: one block of 32).
@@ -1315,6 +1358,13 @@ __global__ void hc_combine_moe_kernel(float* h, const float* ey, const int32_t* 
 
 }  // namespace
 
+__global__ void map_ids_kernel(int32_t* ids, int n, const int32_t* table) {
+  pdl_trigger();
+  pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) ids[i] = table[ids[i]];
+}
+
 __global__ void add_pos_kernel(int* pos, int T) {
   pdl_trigger();
   pdl_wait(); *pos += T; }
@@ -1450,16 +1500,22 @@ void hc_mix(const float* xn, const float* gate, int T, float* mixed, cudaStream_
   Q27_CUDA(cudaGetLastError());
 }
 
+void hc_add(float* h, const float* y, int T, cudaStream_t s) {
+  launch_pdl(hc_add_kernel, dim3(blocks(int64_t(T) * kHD, 256)), dim3(256), 0, s, h, y, T);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void hc_combine(float* h, const float* y, const float* lo, int ld, int T, cudaStream_t s) {
   launch_pdl(hc_combine_kernel, dim3(blocks(int64_t(T) * kHD, 256)), dim3(256), 0, s, h, y, lo, ld, T);
   Q27_CUDA(cudaGetLastError());
 }
 
-void ple_rows(const int32_t* ids, int T, int32_t* prev, const PleIds& p, int32_t* rows, cudaStream_t s) {
+void ple_rows(const int32_t* ids, int T, const int32_t* prev, int32_t* prev_out, const PleIds& p, int32_t* rows,
+              cudaStream_t s) {
   if (T == 0) return;
   launch_pdl(ple_rows_kernel, dim3(blocks(T, 128)), dim3(128), 0, s, ids, T, prev, p, rows);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(ple_prev_kernel, dim3(1), dim3(1), 0, s, ids, T, prev);
+  launch_pdl(ple_prev_kernel, dim3(1), dim3(1), 0, s, ids, T, prev, prev_out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1473,10 +1529,24 @@ void ple_gate(const float* value, const float* score, int T, float* gated, cudaS
   Q27_CUDA(cudaGetLastError());
 }
 
-void ple_out(float* h, const float* gated, const float* normed, float* hist, const float* w, int T, cudaStream_t s) {
+void ple_out(float* h, const float* gated, const float* normed, const float* hist, float* hist_out, const float* w,
+             int T, cudaStream_t s) {
   launch_pdl(ple_out_kernel, dim3(blocks(int64_t(T) * kHD, 256)), dim3(256), 0, s, h, gated, normed, hist, w, T);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(ple_hist_kernel, dim3(blocks(kHD, 256)), dim3(256), 0, s, normed, hist, T);
+  launch_pdl(ple_hist_kernel, dim3(blocks(kHD, 256)), dim3(256), 0, s, normed, hist, hist_out, T);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_out, const float* normed,
+                const float* hist, float* hist_out, cudaStream_t s) {
+  launch_pdl(ple_prev_kernel, dim3(1), dim3(1), 0, s, ids, n, prev, prev_out);
+  Q27_CUDA(cudaGetLastError());
+  launch_pdl(ple_hist_kernel, dim3(blocks(kHD, 256)), dim3(256), 0, s, normed, hist, hist_out, n);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s) {
+  launch_pdl(gdn_conv_commit_kernel, dim3(blocks(M::kConvDim, 256), layers), dim3(256), 0, s, raw, rs, n, in, out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1487,10 +1557,12 @@ void gdn_conv(const float* qkv, int ld, float* state, const float* w, int T, flo
   Q27_CUDA(cudaGetLastError());
 }
 
-void gdn_prep(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
-              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
+void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
+              const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
+              float* beta, cudaStream_t s) {
   if (T == 0) return;
-  launch_pdl(gdn_prep_kernel, dim3(M::kKHeads + M::kVHeads), dim3(256), 0, s, qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta);
+  launch_pdl(gdn_prep_kernel, dim3(M::kKHeads + M::kVHeads), dim3(256), 0, s, qkv, ld, state, state_out, raw, w, ba,
+             ldb, a, dt, T, q, k, v, g, beta);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1605,6 +1677,11 @@ void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float*
                     int sgld, const float* lo, int ld, int T, cudaStream_t s) {
   if (T == 0) return;
   launch_pdl(hc_combine_moe_kernel, dim3(blocks(int64_t(T) * kD, 256)), dim3(256), 0, s, h, ey, slot, w, sh, sg, sgld, lo, ld, T);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void map_ids(int32_t* ids, int n, const int32_t* table, cudaStream_t s) {
+  launch_pdl(map_ids_kernel, dim3(blocks(n, 128)), dim3(128), 0, s, ids, n, table);
   Q27_CUDA(cudaGetLastError());
 }
 

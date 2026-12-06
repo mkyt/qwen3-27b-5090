@@ -26,6 +26,8 @@ void linear_f32w(const float* x, int64_t ldx, const float* w, int T, int N, int 
 
 // Greedy: the top-1 id of logits [V] and its log-prob (logsoftmax_topk's for k = 1). ws: 2048 floats.
 void top1_logsoftmax(const float* logits, int V, int32_t* id, float* logp, float* ws, cudaStream_t s);
+// ids[i] = table[ids[i]] for i < n (a draft vocabulary's row -> its token id).
+void map_ids(int32_t* ids, int n, const int32_t* table, cudaStream_t s);
 // *pos += T (the device copy of the position).
 void add_pos(int* pos, int T, cudaStream_t s);
 
@@ -50,6 +52,8 @@ void hc_repeat(const float* x, int T, float* h, cudaStream_t s);
 void hc_act(const float* lo, int ld, int T, float* a, cudaStream_t s);
 // mixed[t][n] = mean_s xn[t][s][n] * sigmoid(gate[t][s][n]).
 void hc_mix(const float* xn, const float* gate, int T, float* mixed, cudaStream_t s);
+// h[t][s][n] += y[t][n] (MTP: the embedding's part of eh_proj into every stream).
+void hc_add(float* h, const float* y, int T, cudaStream_t s);
 // h[t][s][n] += 2 sigmoid(lo[t][kHcRank + s] / kHc) * y[t][n].
 void hc_combine(float* h, const float* y, const float* lo, int ld, int T, cudaStream_t s);
 
@@ -60,15 +64,21 @@ struct PleIds {
   int32_t offset[16];
 };
 // rows[t][16] of the PLE table for ids[T] after the two predecessors prev[2] (device, oldest first; EOS when none),
-// then prev <- the last two tokens.
-void ple_rows(const int32_t* ids, int T, int32_t* prev, const PleIds& p, int32_t* rows, cudaStream_t s);
+// then prev_out <- the last two tokens (prev_out == prev: in place).
+void ple_rows(const int32_t* ids, int T, const int32_t* prev, int32_t* prev_out, const PleIds& p, int32_t* rows,
+              cudaStream_t s);
 // score[t][s] = sign(g) sqrt(max(|g|, 1e-6)), g = <key[t][s], query[t][s]> / sqrt(kHidden) (both normalized).
 void ple_score(const float* key, const float* query, int T, float* score, cudaStream_t s);
 // gated[t][s][n] = value[t][n] * sigmoid(score[t][s]).
 void ple_gate(const float* value, const float* score, int T, float* gated, cudaStream_t s);
 // h += gated + silu(conv(normed)), conv: depthwise over time, kernel 4, dilation 3, with the 9 past normed positions
-// hist [C][9] (oldest first, C = kHc * kHidden), which are then advanced. w [C][4].
-void ple_out(float* h, const float* gated, const float* normed, float* hist, const float* w, int T, cudaStream_t s);
+// hist [C][9] (oldest first, C = kHc * kHidden); hist_out (may be hist) <- the history after the T tokens. w [C][4].
+void ple_out(float* h, const float* gated, const float* normed, const float* hist, float* hist_out, const float* w,
+             int T, cudaStream_t s);
+// Speculative verify: the PLE state after the first n (0..T) of the verified tokens ids / normed rows: prev_out,
+// hist_out from prev, hist (ple_rows' and ple_out's updates for n tokens).
+void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_out, const float* normed,
+                const float* hist, float* hist_out, cudaStream_t s);
 
 // ---- GDN (key heads 16, value heads 32; the GGUF's value heads in tiled order: head j * 16 + g reads key head g)
 // conv[t][c] = silu(sum_i w[c][i] x[t + i - 3]) over [state (3) | qkv[t][c]] (qkv rows ld apart), then
@@ -79,9 +89,14 @@ void gdn_conv(const float* qkv, int ld, float* state, const float* w, int T, flo
 // ba rows ld apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
 void gdn_split(const float* conv, const float* ba, int ld, const float* a, const float* dt, int T, float* q, float* k,
                float* v, float* g, float* beta, cudaStream_t s);
-// gdn_conv then gdn_split in one kernel (few tokens: the conv runs over the tokens one after another).
-void gdn_prep(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
-              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
+// gdn_conv then gdn_split in one kernel (few tokens: the conv runs over the tokens one after another), the conv
+// state read from state and written to state_out (may be state); raw: null, or [T][kConvDim] the conv inputs.
+void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
+              const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
+              float* beta, cudaStream_t s);
+// Speculative verify: the conv states of `layers` layers after n of their raw inputs raw [layer][rs][kConvDim]
+// (gdn_prep's raw): out = the last 3 of [in | raw[0 .. n)], in / out [layer][kConvDim][3].
+void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s);
 // out[t][h * 128 + d] (tiled head h) = o_h / rms(o_h) * w[d] * sigmoid(z[t][h * 128 + d]), o in grouped order;
 // written as q8_1 (q [T][4096], ds [T][128]).
 void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, int8_t* q, float2* ds,
