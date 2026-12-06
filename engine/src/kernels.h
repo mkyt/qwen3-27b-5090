@@ -165,10 +165,11 @@ void quant_fp4(const float* x, int M, int K, float input_scale, uint8_t* q, uint
 void quant_fp4_weight(const bf16* w, int M, int K, float global, uint8_t* q, uint8_t* sf, cudaStream_t s);
 // The largest |x| of n BF16 values, max-ed into *out (float bits as an unsigned: zero it first).
 void amax_bf16(const bf16* x, int64_t n, unsigned* out, cudaStream_t s);
-// Zero-centered RMSNorm over the hidden size (5120) per token, writing the fp32 result to `out` (may be
+// Zero-centered RMSNorm over the hidden size (M::kHidden) per token, writing the fp32 result to `out` (may be
 // null) and the quantized activation (same numerics as rmsnorm + quant_fp4 / quant_fp8).
 // cap (optional): a BF16 copy of the input rows x (the residual stream), rows cap_ld elements apart.
 // rstd (optional): the per-token 1 / rms ([T]), for linear_bf16_pair's RMSNorm form.
+template <class M>
 void rmsnorm_quant(const float* x, const bf16* w, int T, float eps, float* out, QuantOut q, cudaStream_t s,
                    bf16* cap = nullptr, int cap_ld = 0, float* rstd = nullptr);
 // NVFP4 quantization of silu(gate) * up ([T][I], gate / up rows ld floats apart).
@@ -401,29 +402,36 @@ void quant_fp4x2(const float* x, const bf16* w, int M, int K, float eps, float i
 // q scaled by dk^-0.5, beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias).
 // qkv [T][10240] raw projection output (rows ld floats apart); conv_state [10240][3] fp32 (oldest first),
 // updated in place. Outputs: q, k [T][16][128], v [T][48][128], g, beta [T][48].
+template <class M>
 void gdn_prep(const float* qkv, int ld, float* conv_state, const bf16* conv_w, const float* a, const float* b,
               const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v, float* g, float* beta,
               cudaStream_t s);
 // Gated delta rule, token by token. state [48][128 (dk)][128 (dv)] fp32, updated in place; o [T][48][128].
+template <class M>
 void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                    float* state, float* o, cudaStream_t s);
 // The same in chunks of 64 positions with tensor cores (gdn.cu; bf16 operands, fp32 state). pos0: the
 // position of token 0 (chunks sit at multiples of 64, so prefills cut at multiples of 64 match uncut
 // ones bit for bit). v is overwritten. ws: gdn_chunk_ws_bytes(T) bytes.
 constexpr int kGdnChunk = 64;
+template <class M>
 size_t gdn_chunk_ws_bytes(int T);
+template <class M>
 void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
                  float* state, float* o, void* ws, cudaStream_t s);
 // Decode (one token), same results as linear_bf16_pair + gdn_prep + gdn_recurrent + gdn_gated_norm:
 // gdn_decode_prep: conv (+ state shift), q / k l2norm, a / b from the normed hidden state h [5120];
 // gdn_decode: g, beta, the delta rule on `state`, gated RMSNorm with z into out (+ FP8 copy q8).
+template <class M>
 void gdn_decode_prep(const float* qkv, float* conv_state, const bf16* conv_w, const float* h, const bf16* wa,
                      const bf16* wb, float* q, float* k, float* v, float* a, float* b, cudaStream_t s);
+template <class M>
 void gdn_decode(const float* q, const float* k, const float* v, const float* a, const float* b, const bf16* A_log,
                 const bf16* dt_bias, float* state, const float* z, const bf16* norm_w, float eps, float* out,
                 uint8_t* q8, float in_scale, cudaStream_t s);
 // out[t][h*128 + j] = o / rms(o) * w * silu(z) per value head (o, out: [T][48][128]; z rows ldz apart).
 // q8 (optional): also e4m3(out / in_scale) for the out_proj GEMM.
+template <class M>
 void gdn_gated_norm(const float* o, const float* z, int ldz, const bf16* w, int T, float eps, float* out,
                     cudaStream_t s, uint8_t* q8 = nullptr, float in_scale = 1.f);
 // Speculative verify of T <= 32 tree nodes (see gdn.cu): the decode kernels' arithmetic per token along
@@ -456,8 +464,10 @@ struct GdnSpec {
   LaneRows lr;
   const int32_t* prow0 = nullptr;
 };
+template <class M>
 void gdn_verify_prep(const float* qkv, int ld, int T, float* conv_state, const bf16* conv_w, const float* h,
                      const bf16* wa, const bf16* wb, float* q, const GdnSpec& sp, cudaStream_t s);
+template <class M>
 void gdn_verify(const float* q, int T, const bf16* A_log, const bf16* dt_bias, float* state, const float* z, int ldz,
                 const bf16* norm_w, float eps, float* out, uint8_t* q8, float in_scale, const GdnSpec& sp,
                 cudaStream_t s);
@@ -481,6 +491,7 @@ struct RopePos {
   const int32_t* delta = nullptr;
   const int32_t* mpos = nullptr;
 };
+template <class M>
 void attn_prep(const float* qg, int ldq, const float* k, const float* v, int ldkv, const bf16* q_norm,
                const bf16* k_norm, int T, const int32_t* pos_dev, KvLayer kv, KvType kv_type,
                const int32_t* page_table, float* q_out, cudaStream_t s, const SpecTree* tree = nullptr,
@@ -492,10 +503,13 @@ void attn_prep(const float* qg, int ldq, const float* k, const float* v, int ldk
 // mode 3 (the default with a stage) stages V and runs Q K^T on the FP4 MMA; mode 2 stages K and V for the
 // FP8 KV kernel (the rows of the per-CTA conversion, which it falls back to with a V-only stage).
 // Q27_ATTN_FP4_STAGE=0 (read per call) converts per CTA (mode 2).
+template <class M>
 void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvType kv_type,
                const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s,
                void* stage = nullptr, size_t stage_bytes = 0);
+template <class M>
 size_t attention_prefill_ws_bytes(int T);
+template <class M>
 size_t attention_prefill_stage_bytes(int keys, bool v_only);
 bool attention_prefill_stage_on();
 // Q27_ATTN_FP8 (read per call); unset or empty: 3 for NVFP4 KV with a stage (staged), else 2.
@@ -511,22 +525,27 @@ constexpr int kDecodeMaxSplits = 128;
 // tree (optional, speculative verify): row t is node t of the draft tree; it sees the committed keys
 // and its ancestors (stored at slots pos0 + node) as if its path were decoded alone.
 constexpr size_t kAttnDecodeWsBytes = size_t(kDecodeMaxT) * 24 * kDecodeMaxSplits * 258 * 4;
+template <class M>
 void attention_decode(const float* q, const float* qg, int ldq, int T, const int32_t* pos_dev, KvLayer kv,
                       KvType kv_type, const int32_t* page_table, float* out, void* ws, size_t ws_bytes,
                       cudaStream_t s, uint8_t* q8 = nullptr, float in_scale = 1.f, const SpecTree* tree = nullptr);
 // Batched chain verify (P6-10): lanes.n blocks (lane z: rows lanes.lr.first(z) .., its position, page table and
 // rotary delta), each computed exactly as attn_prep / attention_decode of that lane alone.
+template <class M>
 void attn_prep_lanes(const float* qg, int ldq, const float* k, const float* v, int ldkv, const bf16* q_norm,
                      const bf16* k_norm, const SeqLanes& lanes, KvLayer kv, KvType kv_type, float* q_out,
                      cudaStream_t s);
+template <class M>
 void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqLanes& lanes, KvLayer kv,
                             KvType kv_type, float* out, void* ws, size_t ws_bytes, cudaStream_t s,
                             uint8_t* q8 = nullptr, float in_scale = 1.f);
 // Whether the lanes of a batched verify may have different rows (the FP8-MMA verify of FP8 / NVFP4 KV; read per call,
 // Q27_ATTN_TC_F8). Otherwise every lane has 8.
+template <class M>
 bool attention_lanes_vary(KvType kv_type);
 // After a speculative step: the KV of the accepted path (rows cpath[0..*ncommit) of the tree, stored at
 // slots pos + row) moves to pos + i in all nlayers attention layers (layers_dev: device array).
+template <class M>
 void kv_commit(KvLayer* layers_dev, int nlayers, KvType kv_type, const int32_t* page_table, const int32_t* pos_dev,
                const int32_t* ncommit, const int32_t* cpath, cudaStream_t s);
 

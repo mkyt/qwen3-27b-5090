@@ -534,16 +534,16 @@ int q27t_linear_bf16(const float* x, const bf16* w, int T, int N, int K, float* 
 }
 int q27t_gdn_decode_prep(const float* qkv, float* conv_state, const bf16* conv_w, const float* h, const bf16* wa,
                          const bf16* wb, float* q, float* k, float* v, float* a, float* b) {
-  return kernel([&] { gdn_decode_prep(qkv, conv_state, conv_w, h, wa, wb, q, k, v, a, b, ts()); });
+  return kernel([&] { gdn_decode_prep<dims::M27>(qkv, conv_state, conv_w, h, wa, wb, q, k, v, a, b, ts()); });
 }
 int q27t_gdn_decode(const float* q, const float* k, const float* v, const float* a, const float* b, const bf16* A_log,
                     const bf16* dt_bias, float* state, const float* z, const bf16* norm_w, float eps, float* out,
                     uint8_t* q8, float in_scale) {
-  return kernel([&] { gdn_decode(q, k, v, a, b, A_log, dt_bias, state, z, norm_w, eps, out, q8, in_scale, ts()); });
+  return kernel([&] { gdn_decode<dims::M27>(q, k, v, a, b, A_log, dt_bias, state, z, norm_w, eps, out, q8, in_scale, ts()); });
 }
 int q27t_rmsnorm_quant(const float* x, const bf16* w, int T, float eps, float* out, int kind, float in_scale,
                        uint8_t* q, uint8_t* sf) {
-  return kernel([&] { rmsnorm_quant(x, w, T, eps, out, {QuantOut::Kind(kind), in_scale, q, sf}, ts()); });
+  return kernel([&] { rmsnorm_quant<dims::M27>(x, w, T, eps, out, {QuantOut::Kind(kind), in_scale, q, sf}, ts()); });
 }
 int q27t_silu_mul_quant_fp4(const float* g, const float* u, int64_t ld, int T, int I, float in_scale, uint8_t* q,
                             uint8_t* sf) {
@@ -573,7 +573,7 @@ int q27t_norm_linear_bf16_pair(const float* x, const bf16* norm_w, float eps, co
                                float* h, uint8_t* q, float* oa, float* ob) {
   return kernel([&] {
     const bool fused = linear_bf16_pair_norm_ok(T);
-    rmsnorm_quant(x, norm_w, T, eps, fused ? nullptr : h, {QuantOut::kFp8, 1.f, q, nullptr}, ts(), nullptr, 0,
+    rmsnorm_quant<dims::M27>(x, norm_w, T, eps, fused ? nullptr : h, {QuantOut::kFp8, 1.f, q, nullptr}, ts(), nullptr, 0,
                   fused ? h : nullptr);
     if (fused)
       linear_bf16_pair(x, wa, wb, T, 48, dims::kHidden, oa, ob, ts(), h, norm_w);
@@ -616,7 +616,7 @@ int q27t_silu_mul_quant_fp8_rows(const float* g, const float* u, int64_t ld, int
   return kernel([&] { silu_mul_quant_fp8_rows(g, u, ld, T, I, q, scale, ts()); });
 }
 int q27t_rmsnorm_quant_rows(const float* x, const bf16* w, int T, float eps, float* out, uint8_t* q, float* scale) {
-  return kernel([&] { rmsnorm_quant(x, w, T, eps, out, {QuantOut::kFp8Row, 1.f, q, nullptr, scale}, ts()); });
+  return kernel([&] { rmsnorm_quant<dims::M27>(x, w, T, eps, out, {QuantOut::kFp8Row, 1.f, q, nullptr, scale}, ts()); });
 }
 int q27t_quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds) {
   return kernel([&] { quant_q8_1(x, ld, T, K, q, ds, ts()); });
@@ -626,7 +626,7 @@ int q27t_silu_mul_quant_q8_1(const float* g, const float* u, int64_t ld, int T, 
 }
 int q27t_rmsnorm_quant_q8_1(const float* x, const bf16* w, int T, float eps, float* out, int8_t* q, float2* ds) {
   return kernel([&] {
-    rmsnorm_quant(x, w, T, eps, out, {QuantOut::kQ8_1, 1.f, reinterpret_cast<uint8_t*>(q), nullptr,
+    rmsnorm_quant<dims::M27>(x, w, T, eps, out, {QuantOut::kQ8_1, 1.f, reinterpret_cast<uint8_t*>(q), nullptr,
                                       reinterpret_cast<float*>(ds)}, ts());
   });
 }
@@ -733,26 +733,26 @@ int q27t_bench_gg(int type, int M, int N, int K, const int8_t* a, const float2* 
 }
 int q27t_gdn_prep(const float* qkv, float* conv_state, const bf16* conv_w, const float* a, const float* b,
                   const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v, float* g, float* beta) {
-  return kernel([&] { gdn_prep(qkv, dims::kConvDim, conv_state, conv_w, a, b, A_log, dt_bias, T, q, k, v, g, beta, ts()); });
+  return kernel([&] { gdn_prep<dims::M27>(qkv, dims::kConvDim, conv_state, conv_w, a, b, A_log, dt_bias, T, q, k, v, g, beta, ts()); });
 }
 int q27t_gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                        float* state, float* o) {
-  return kernel([&] { gdn_recurrent(q, k, v, g, beta, T, state, o, ts()); });
+  return kernel([&] { gdn_recurrent<dims::M27>(q, k, v, g, beta, T, state, o, ts()); });
 }
 int q27t_gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
                      float* state, float* o, void* ws) {
-  return kernel([&] { gdn_chunked(q, k, v, g, beta, T, pos0, state, o, ws, ts()); });
+  return kernel([&] { gdn_chunked<dims::M27>(q, k, v, g, beta, T, pos0, state, o, ws, ts()); });
 }
-size_t q27t_gdn_chunk_ws_bytes(int T) { return gdn_chunk_ws_bytes(T); }
+size_t q27t_gdn_chunk_ws_bytes(int T) { return gdn_chunk_ws_bytes<dims::M27>(T); }
 int q27t_gdn_gated_norm(const float* o, const float* z, const bf16* w, int T, float eps, float* out, uint8_t* q8,
                         float in_scale) {
-  return kernel([&] { gdn_gated_norm(o, z, dims::kVHeads * dims::kVDim, w, T, eps, out, ts(), q8, in_scale); });
+  return kernel([&] { gdn_gated_norm<dims::M27>(o, z, dims::kVHeads * dims::kVDim, w, T, eps, out, ts(), q8, in_scale); });
 }
 int q27t_attn_prep(const float* qg, const float* k, const float* v, const bf16* q_norm, const bf16* k_norm, int T,
                    int pos0, void* kc, void* vc, int kv_fp8, const int32_t* page_table, float* q_out) {
   return kernel([&] {
     DevInt pos(pos0);
-    attn_prep(qg, dims::kHeads * 2 * dims::kHeadDim, k, v, dims::kKvHeads * dims::kHeadDim, q_norm, k_norm, T, pos.p,
+    attn_prep<dims::M27>(qg, dims::kHeads * 2 * dims::kHeadDim, k, v, dims::kKvHeads * dims::kHeadDim, q_norm, k_norm, T, pos.p,
               {kc, vc}, KvType(kv_fp8), page_table, q_out, ts());
   });
 }
@@ -762,21 +762,21 @@ int q27t_attention(const float* q, const float* qg, int T, int pos0, void* kc, v
     // NVFP4 / K FP8 + V NVFP4 KV: a stage of its own, kept and grown (P7-8; Q27_ATTN_FP4_STAGE=0 converts per CTA).
     static void* stage = nullptr;
     static size_t cap = 0;
-    const size_t sb = attention_prefill_stage_bytes(pos0 + T, false);  // (K and V: any mode)
+    const size_t sb = attention_prefill_stage_bytes<dims::M27>(pos0 + T, false);  // (K and V: any mode)
     if ((KvType(kv_fp8) == KvType::NVFP4 || KvType(kv_fp8) == KvType::FP8_NVFP4) && sb > cap) {
       Q27_CUDA(cudaStreamSynchronize(ts()));
       if (stage) Q27_CUDA(cudaFree(stage));
       Q27_CUDA(cudaMalloc(&stage, sb));
       cap = sb;
     }
-    attention(q, qg, T, pos0, {kc, vc}, KvType(kv_fp8), page_table, out, ws, ws_bytes, ts(), stage, cap);
+    attention<dims::M27>(q, qg, T, pos0, {kc, vc}, KvType(kv_fp8), page_table, out, ws, ws_bytes, ts(), stage, cap);
   });
 }
 int q27t_attention_decode(const float* q, const float* qg, int T, int pos0, void* kc, void* vc, int kv_fp8,
                           const int32_t* page_table, float* out, void* ws, size_t ws_bytes) {
   return kernel([&] {
     DevInt pos(pos0);
-    attention_decode(q, qg, dims::kHeads * 2 * dims::kHeadDim, T, pos.p, {kc, vc}, KvType(kv_fp8),
+    attention_decode<dims::M27>(q, qg, dims::kHeads * 2 * dims::kHeadDim, T, pos.p, {kc, vc}, KvType(kv_fp8),
                      page_table, out, ws, ws_bytes, ts());
   });
 }
@@ -838,8 +838,8 @@ int q27t_gdn_verify(const float* qkv, int ld, int T, float* conv_state, const bf
     sp.ab[1] = ab1;
     sp.par = par, sp.ncommit = ncommit, sp.cpath = zeros, sp.conv_state = conv_state;
     sp.st[0] = sp.st[1] = state, sp.sbuf = par, sp.tree = tree, sp.paths = 1;
-    if (which & 1) gdn_verify_prep(qkv, ld, T, conv_state, conv_w, h, wa, wb, q, sp, ts());
-    if (which & 2) gdn_verify(q, T, A_log, dt_bias, state, z, ldz, norm_w, eps, out, q8, in_scale, sp, ts());
+    if (which & 1) gdn_verify_prep<dims::M27>(qkv, ld, T, conv_state, conv_w, h, wa, wb, q, sp, ts());
+    if (which & 2) gdn_verify<dims::M27>(q, T, A_log, dt_bias, state, z, ldz, norm_w, eps, out, q8, in_scale, sp, ts());
   });
 }
 int q27t_topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* ids) {

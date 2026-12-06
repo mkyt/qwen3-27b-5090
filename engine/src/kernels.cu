@@ -263,11 +263,11 @@ __global__ void quant_fp4_weight_kernel(const bf16* w, int M, int K, float globa
 // Block per token, one thread per 16 elements of the hidden state: zero-centered RMSNorm, then
 // optionally the fp32 result and the quantized activation for the next GEMM. kRows: QuantOut::kFp8Row (its own
 // instantiation: the block-wide maximum stays out of the other kinds' code).
-template <bool kRows, bool kX2 = false>
+template <class M, bool kRows, bool kX2 = false>
 __global__ void rmsnorm_quant_kernel(const float* x, const bf16* w, float eps, float* out, QuantOut qo, bf16* cap,
                                      int cap_ld, float* rstd) {
   pdl_trigger();
-  constexpr int D = dims::kHidden;
+  constexpr int D = M::kHidden;
   const int t = blockIdx.x, kb = threadIdx.x;
   uint4 wraw[2];  // the weights (16 bf16) are loaded before the PDL wait
   wraw[0] = __ldg(reinterpret_cast<const uint4*>(w + kb * 16));
@@ -858,18 +858,22 @@ void linear_bf16(const float* x, const bf16* w, int T, int N, int K, float* out,
   Q27_CUDA(cudaGetLastError());
 }
 
+template <class M>
 void rmsnorm_quant(const float* x, const bf16* w, int T, float eps, float* out, QuantOut q, cudaStream_t s, bf16* cap,
                    int cap_ld, float* rstd) {
   if (T == 0) return;
   if (q.kind == QuantOut::kFp8Row)
-    launch_pdl(rmsnorm_quant_kernel<true>, dim3(T), dim3(dims::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld, rstd);
+    launch_pdl(rmsnorm_quant_kernel<M, true>, dim3(T), dim3(M::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld, rstd);
   else if (q.kind == QuantOut::kFp4 && q.row2 > 0)
-    launch_pdl(rmsnorm_quant_kernel<false, true>, dim3(T), dim3(dims::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld,
+    launch_pdl(rmsnorm_quant_kernel<M, false, true>, dim3(T), dim3(M::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld,
                rstd);
   else
-    launch_pdl(rmsnorm_quant_kernel<false>, dim3(T), dim3(dims::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld, rstd);
+    launch_pdl(rmsnorm_quant_kernel<M, false>, dim3(T), dim3(M::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld, rstd);
   Q27_CUDA(cudaGetLastError());
 }
+template void rmsnorm_quant<Qwen38_27B>(const float*, const bf16*, int, float, float*, QuantOut, cudaStream_t, bf16*,
+                                        int,
+                                        float*);
 
 void silu_mul_quant_fp4(const float* gate, const float* up, int64_t ld, int T, int I, float input_scale, uint8_t* q,
                         uint8_t* sf, cudaStream_t s) {

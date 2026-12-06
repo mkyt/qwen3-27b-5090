@@ -171,7 +171,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   // K FP8 + V NVFP4 (PK-7): V only, always (its prefill reads K from the cache).
   if ((opt.kv_type == KvType::NVFP4 || opt.kv_type == KvType::FP8_NVFP4) && attention_prefill_stage_on()) {
     const bool v_only = opt.kv_type == KvType::FP8_NVFP4 || attention_prefill_mode(KvType::NVFP4, true) == 3;
-    fa_stage_bytes_ = attention_prefill_stage_bytes(max_pages_ * kPageTokens, v_only);
+    fa_stage_bytes_ = attention_prefill_stage_bytes<M27>(max_pages_ * kPageTokens, v_only);
     o_fst = act_.add("prefill attention E4M3 KV", fa_stage_bytes_);
   }
   // Vision workspace: x_ .. aq_ (adjacent, free between forward calls), or its own region when larger.
@@ -330,8 +330,8 @@ Model::Model(const Options& opt) : opt_(opt) {
   attn_ws_ = act_.at<void>(o_aws);
   if (fa_stage_bytes_) fa_stage_ = act_.at<void>(o_fst);
   // The chunked GDN prefill keeps its workspace in big2_ behind z ([Tc][48 x 128], see Model::gdn).
-  Q27_CHECK(gdn_chunk_ws_bytes(int(Tc)) <= size_t(Tc) * (kInter - kVHeads * kVDim) * 4, "GDN chunk workspace");
-  Q27_CHECK(attention_prefill_ws_bytes(int(Tc)) <= size_t(Tc) * kInter * 4, "attention workspace");
+  Q27_CHECK(gdn_chunk_ws_bytes<M27>(int(Tc)) <= size_t(Tc) * (kInter - kVHeads * kVDim) * 4, "GDN chunk workspace");
+  Q27_CHECK(attention_prefill_ws_bytes<M27>(int(Tc)) <= size_t(Tc) * kInter * 4, "attention workspace");
   Q27_CUDA(cudaMemset(skinny_ws_, 0, kSkinnyWsBytes));  // split-K counters start at zero
   if (spec) {
     rep_ = state_.at<float>(o_rep);
@@ -1036,7 +1036,7 @@ void Model::gdn(int i, int T) {
   // the rstd per token, in_proj_a / b normalizing x_ itself.
   const bool norm_ab = !verify_ && T > 1 && linear_bf16_pair_norm_ok(T);
   if (!skip("norm"))
-    rmsnorm_quant(x_, L.in_norm, T, kEps, norm_ab ? nullptr : h_, qin(G.qkv, T), s_, cap_for(i), ddims::kCtxFeatures * kHidden,
+    rmsnorm_quant<M27>(x_, L.in_norm, T, kEps, norm_ab ? nullptr : h_, qin(G.qkv, T), s_, cap_for(i), ddims::kCtxFeatures * kHidden,
                   norm_ab ? h_ : nullptr);
   float *qkv = big1_, *z = big2_;
   int ld = kConvDim, ldz = kVHeads * kVDim;
@@ -1053,10 +1053,10 @@ void Model::gdn(int i, int T) {
     const GdnSpec sp = batch_n_ ? gdn_spec_lanes(gi) : gdn_spec(gi);
     const int Tv = batch_n_ ? blr_.max_rows() : T;
     mark("gdn prep");
-    if (!skip("gdn")) gdn_verify_prep(qkv, ld, Tv, conv, G.conv, h_, G.a, G.b, q_, sp, s_);
+    if (!skip("gdn")) gdn_verify_prep<M27>(qkv, ld, Tv, conv, G.conv, h_, G.a, G.b, q_, sp, s_);
     mark("gdn recurrent+norm");
     if (!skip("gdn"))
-      gdn_verify(q_, Tv, G.A_log, G.dt_bias, ssm, z, ldz, G.norm, kEps, n_, G.out.static8() ? aq_ : nullptr,
+      gdn_verify<M27>(q_, Tv, G.A_log, G.dt_bias, ssm, z, ldz, G.norm, kEps, n_, G.out.static8() ? aq_ : nullptr,
                  G.out.in_scale(), sp, s_);
     quant_in(G.out, n_, T, kVHeads * kVDim);
     gemm_q("gdn out", G.out, T, x_, true);
@@ -1064,10 +1064,10 @@ void Model::gdn(int i, int T) {
   }
   if (T == 1) {
     mark("gdn prep");
-    if (!skip("gdn")) gdn_decode_prep(qkv, conv, G.conv, h_, G.a, G.b, q_, k_, v_, a_, b_, s_);
+    if (!skip("gdn")) gdn_decode_prep<M27>(qkv, conv, G.conv, h_, G.a, G.b, q_, k_, v_, a_, b_, s_);
     mark("gdn recurrent+norm");
     if (!skip("gdn"))
-      gdn_decode(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, ssm, z, G.norm, kEps, n_, G.out.static8() ? aq_ : nullptr,
+      gdn_decode<M27>(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, ssm, z, G.norm, kEps, n_, G.out.static8() ? aq_ : nullptr,
                  G.out.in_scale(), s_);
     quant_in(G.out, n_, T, kVHeads * kVDim);
     gemm_q("gdn out", G.out, T, x_, true);
@@ -1079,20 +1079,20 @@ void Model::gdn(int i, int T) {
   else
     linear_bf16_pair(h_, G.a, G.b, T, kVHeads, kHidden, a_, b_, s_);
   mark("gdn prep");
-  gdn_prep(qkv, ld, conv, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, s_);
+  gdn_prep<M27>(qkv, ld, conv, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, s_);
   mark("gdn recurrent");
   // Chunks of 64 positions on tensor cores (Q27_GDN_CHUNK=0: token by token); workspace behind z.
   static const bool chunked = !getenv("Q27_GDN_CHUNK") || atoi(getenv("Q27_GDN_CHUNK")) != 0;
   if (chunked)
-    gdn_chunked(q_, k_, v_, g_, beta_, T, pos_, ssm, o_, big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim, s_);
+    gdn_chunked<M27>(q_, k_, v_, g_, beta_, T, pos_, ssm, o_, big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim, s_);
   else
-    gdn_recurrent(q_, k_, v_, g_, beta_, T, ssm, o_, s_);
+    gdn_recurrent<M27>(q_, k_, v_, g_, beta_, T, ssm, o_, s_);
   mark("gdn gated norm");
   if (!G.out.static8()) {  // fp32 in place, then NVFP4 / FP8 per token
-    gdn_gated_norm(o_, z, ldz, G.norm, T, kEps, o_, s_);
+    gdn_gated_norm<M27>(o_, z, ldz, G.norm, T, kEps, o_, s_);
     quant_in(G.out, o_, T, kVHeads * kVDim);
   } else {
-    gdn_gated_norm(o_, z, ldz, G.norm, T, kEps, nullptr, s_, aq_, G.out.in_scale());  // (only the FP8 copy is used)
+    gdn_gated_norm<M27>(o_, z, ldz, G.norm, T, kEps, nullptr, s_, aq_, G.out.in_scale());  // (only the FP8 copy is used)
   }
   gemm_q("gdn out", G.out, T, x_, true);
 }
@@ -1103,7 +1103,7 @@ void Model::attn(int i, int T) {
   KvLayer kv = kv_layers_[i / kAttnEvery];
   mark("norm+quant");
   if (!skip("norm"))
-    rmsnorm_quant(x_, L.in_norm, T, kEps, nullptr, qin(A.q, T), s_, cap_for(i), ddims::kCtxFeatures * kHidden);
+    rmsnorm_quant<M27>(x_, L.in_norm, T, kEps, nullptr, qin(A.q, T), s_, cap_for(i), ddims::kCtxFeatures * kHidden);
   // qg [T][24][512]: query | gate per head; k, v [T][4][256].
   float *qg = big1_, *k = k_, *v = q_;  // (q_ is free in attention layers)
   int ldq = kHeads * 2 * kHeadDim, ldkv = kKvHeads * kHeadDim;
@@ -1119,10 +1119,10 @@ void Model::attn(int i, int T) {
   }
   if (batch_n_) {  // batched verify: each lane's rows on its own positions and pages
     mark("attn prep");
-    if (!skip("attn")) attn_prep_lanes(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, bsl_, kv, opt_.kv_type, v_, s_);
+    if (!skip("attn")) attn_prep_lanes<M27>(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, bsl_, kv, opt_.kv_type, v_, s_);
     mark("attn core");
     if (!skip("attn"))
-      attention_decode_lanes(v_, qg, ldq, bsl_, kv, opt_.kv_type, o_, attn_ws_, kAttnDecodeWsBytes, s_,
+      attention_decode_lanes<M27>(v_, qg, ldq, bsl_, kv, opt_.kv_type, o_, attn_ws_, kAttnDecodeWsBytes, s_,
                              A.o.static8() ? aq_ : nullptr, A.o.in_scale());
     quant_in(A.o, o_, T, kHeads * kHeadDim);
     gemm_q("attn o", A.o, T, x_, true);
@@ -1131,18 +1131,18 @@ void Model::attn(int i, int T) {
   mark("attn prep");
   const SpecTree* tree = verify_ && verify_paths_ > 1 ? tree_ : nullptr;  // (a chain: row t at depth t)
   if (!skip("attn"))
-    attn_prep(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, T, pos_dev_, kv, opt_.kv_type, page_table_, v_, s_, tree,
+    attn_prep<M27>(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, T, pos_dev_, kv, opt_.kv_type, page_table_, v_, s_, tree,
               {rope_delta_, mpos_on_ && !verify_ ? mpos_ : nullptr});
   mark("attn core");
   if (skip("attn")) {
   } else if (T <= kDecodeMaxT) {
-    attention_decode(v_, qg, ldq, T, pos_dev_, kv, opt_.kv_type, page_table_, o_, attn_ws_, kAttnDecodeWsBytes, s_,
+    attention_decode<M27>(v_, qg, ldq, T, pos_dev_, kv, opt_.kv_type, page_table_, o_, attn_ws_, kAttnDecodeWsBytes, s_,
                      A.o.static8() ? aq_ : nullptr, A.o.in_scale(), tree);
     quant_in(A.o, o_, T, kHeads * kHeadDim);
   } else {
     Q27_CHECK(ldq == kHeads * 2 * kHeadDim, "attention: unexpected q stride");
     // (big2_ is free in attention layers.)
-    attention(v_, qg, T, pos_, kv, opt_.kv_type, page_table_, o_, big2_, size_t(opt_.prefill_chunk) * kInter * 4, s_,
+    attention<M27>(v_, qg, T, pos_, kv, opt_.kv_type, page_table_, o_, big2_, size_t(opt_.prefill_chunk) * kInter * 4, s_,
               fa_stage_, fa_stage_bytes_);
     mark("quant fp8");
     if (!A.o.static8())
@@ -1164,7 +1164,7 @@ void Model::mlp(int i, int T) {
     return;
   }
   mark("norm+quant");
-  if (!skip("norm")) rmsnorm_quant(x_, L.post_norm, T, kEps, nullptr, q4(L.gate.in_scale, T), s_);
+  if (!skip("norm")) rmsnorm_quant<M27>(x_, L.post_norm, T, kEps, nullptr, q4(L.gate.in_scale, T), s_);
   // gate_up is the interleaved gate | up with alpha 1 (Weights::fp4_glu): the silu step reads it as such and
   // applies the gate's and the up's alphas.
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
@@ -1209,7 +1209,7 @@ void Model::mlp(int i, int T) {
 // quantized per token for the down GEMM.
 void Model::mlp_fp8(const LayerWeights& L, int T) {
   mark("norm+quant");
-  if (!skip("norm")) rmsnorm_quant(x_, L.post_norm, T, kEps, nullptr, q8row(), s_);
+  if (!skip("norm")) rmsnorm_quant<M27>(x_, L.post_norm, T, kEps, nullptr, q8row(), s_);
   const float *gate = big1_, *up = big2_;
   int64_t ld = kInter;
   if (T <= kSkinnyMaxM && skinny_) {
@@ -1229,7 +1229,7 @@ void Model::mlp_fp8(const LayerWeights& L, int T) {
 // A GGUF MLP: gate and up into big1_ / big2_ (fp32), silu(gate) * up as q8_1 for the down GEMM.
 void Model::mlp_gg(const LayerWeights& L, int T) {
   mark("norm+quant");
-  if (!skip("norm")) rmsnorm_quant(x_, L.post_norm, T, kEps, nullptr, qg(), s_);
+  if (!skip("norm")) rmsnorm_quant<M27>(x_, L.post_norm, T, kEps, nullptr, qg(), s_);
   gemm_q("mlp gate", L.gate_g, T, big1_, false);
   gemm_q("mlp up", L.up_g, T, big2_, false);
   mark("mlp silu+quant");
@@ -1369,12 +1369,12 @@ void Model::copy_hist(int32_t* dst, const int32_t* ids, int n) {
 void Model::logits(const float* x_rows, int rows) {
   mark("norm+quant");
   if (w_.gguf) {
-    rmsnorm_quant(x_rows, w_.final_norm, rows, kEps, nullptr, qg(), s_);
+    rmsnorm_quant<M27>(x_rows, w_.final_norm, rows, kEps, nullptr, qg(), s_);
     gemm_q("lm_head", w_.lm_head_g, rows, logits_, false);
     return;
   }
   if (w_.lm_head8.w) {  // (an FP8 lm_head: lm_head is the draft model's NVFP4 copy)
-    rmsnorm_quant(x_rows, w_.final_norm, rows, kEps, nullptr, q8row(), s_);
+    rmsnorm_quant<M27>(x_rows, w_.final_norm, rows, kEps, nullptr, q8row(), s_);
     gemm_q("lm_head", w_.lm_head8, rows, logits_, false);
     return;
   }
@@ -1393,7 +1393,7 @@ void Model::logits(const float* x_rows, int rows) {
     }
     return;
   }
-  rmsnorm_quant(x_rows, w_.final_norm, rows, kEps, nullptr, q4(w_.lm_head.in_scale), s_);
+  rmsnorm_quant<M27>(x_rows, w_.final_norm, rows, kEps, nullptr, q4(w_.lm_head.in_scale), s_);
   gemm_q("lm_head", w_.lm_head, rows, logits_, false);
 }
 
@@ -1662,8 +1662,8 @@ void Model::spec_flush() {
     const auto& G = w_.layers[i].gdn;
     const int gi = i - i / kAttnEvery;
     const GdnSpec sp = gdn_spec(gi);
-    gdn_verify_prep(big1_, kConvDim, 0, conv_ + size_t(gi) * kConvDim * (kConvK - 1), G.conv, h_, G.a, G.b, q_, sp, s_);
-    gdn_verify(q_, 0, G.A_log, G.dt_bias, ssm_ + size_t(gi) * kVHeads * kKDim * kVDim, big2_, kVHeads * kVDim, G.norm,
+    gdn_verify_prep<M27>(big1_, kConvDim, 0, conv_ + size_t(gi) * kConvDim * (kConvK - 1), G.conv, h_, G.a, G.b, q_, sp, s_);
+    gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, ssm_ + size_t(gi) * kVHeads * kKDim * kVDim, big2_, kVHeads * kVDim, G.norm,
                kEps, n_, nullptr, 1.f, sp, s_);
   }
   // The replayed state went to the other buffer.
@@ -1773,7 +1773,7 @@ void Model::spec_body(const SpecSampling& sampling, int part) {
     spec_logprobs(LaneRows::one(W), logits_, kVocab, raw ? lpv_ : tv_, raw ? lpi_ : ti_, raw ? kMaxTopLogprobs : ld, ln, tree_,
                   cpath_, ncommit_, ids_ver_, lp_dev_, par_, s_);
   }
-  if (smp.paths > 1) kv_commit(kv_layers_dev_, kAttnLayers, opt_.kv_type, page_table_, pos_dev_, ncommit_, cpath_, s_);
+  if (smp.paths > 1) kv_commit<M27>(kv_layers_dev_, kAttnLayers, opt_.kv_type, page_table_, pos_dev_, ncommit_, cpath_, s_);
   mark("draft context");
   if (!skip("dctx"))
     draft_->append_ctx(cap_buf_, spec_block_of(smp), pos_dev_, 0, ncommit_, skinny_ws_, kSkinnyWsBytes, nullptr, 0, s_, cpath_);
@@ -2381,7 +2381,7 @@ void Model::batch_exit() {
       if (is_attn(i)) continue;
       const auto& G = w_.layers[i].gdn;
       const GdnSpec sp = gdn_spec_lanes(i - i / kAttnEvery);
-      gdn_verify(q_, 0, G.A_log, G.dt_bias, sp.lst[0], big2_, kVHeads * kVDim, G.norm, kEps, n_, nullptr, 1.f, sp, s_);
+      gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, sp.lst[0], big2_, kVHeads * kVDim, G.norm, kEps, n_, nullptr, 1.f, sp, s_);
     }
     Q27_CUDA(cudaMemsetAsync(b_nc_, 0, kMaxLanes * 4, s_));
     batch_pending_ = false;
@@ -2645,7 +2645,7 @@ void Model::batch_prepare(const int32_t* lanes, int n) {
   Q27_CHECK(draft_ && max_lanes() > 1, "spec_step_lanes: batched steps need a draft model and MAX_SEQS > 1");
   batch_enter(lanes, n);
   // Lanes of different rows need DSpine (DFlash2's blocks are 8) and the FP8-MMA verify; else every lane has 8.
-  const bool vary = draft_->dspine() && attention_lanes_vary(opt_.kv_type);
+  const bool vary = draft_->dspine() && attention_lanes_vary<M27>(opt_.kv_type);
   bvary_ = vary;
   int w[kMaxLanes];
   if (!vary) {
