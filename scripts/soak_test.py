@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from api_test import Client  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-CONTAINER = "qwen3-27b-5090"
+CONTAINER = "qjet"
 WORDS = ("self value index result config request buffer token cache layer state return import class async await "
          "yield tensor batch schedule prefix block kernel worker engine server client stream parse render error "
          "retry path file module handler session context manager queue event loop thread offset length window").split()

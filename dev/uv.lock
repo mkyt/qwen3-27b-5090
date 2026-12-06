@@ -587,7 +587,7 @@ wheels = [
 ]
 
 [[package]]
-name = "qwen3-27b-5090-dev"
+name = "qjet-dev"
 version = "0.0.0"
 source = { virtual = "." }
 dependencies = [

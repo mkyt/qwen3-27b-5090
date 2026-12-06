@@ -7,7 +7,7 @@
 # Uses the GitHub CLI when it is installed (works for private forks too), curl otherwise.
 set -euo pipefail
 cd "$(dirname "$0")/../bench/golden"
-REPO=${GOLDEN_REPO:-mkyt/qwen3-27b-5090}
+REPO=${GOLDEN_REPO:-mkyt/qjet}
 TAG=${GOLDEN_TAG:-golden-v2}
 SUMS='f7b075d29eda6d64be59ef8bacce62743a033290caef790ae1b10cc9ba066d14  ref-gpu.jsonl.gz
 e0bd067a96338d2bdbc1a7ef4ad5b74f5cfc951cc5c6ee457c32a727b160c999  ref-gpu-kvfp8.jsonl.gz

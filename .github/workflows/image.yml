@@ -1,6 +1,8 @@
-# Builds the serving image (Dockerfile) and publishes it as ghcr.io/<owner>/qwen3-27b-5090: `latest` and
+# Builds the serving image (Dockerfile) and publishes it as ghcr.io/<owner>/qjet: `latest` and
 # `sha-<commit>` from main when the code in the image changes, `<version>`, `latest` and `sha-<commit>` from a v* tag
-# (a tagged commit's main push skips the build). No GPU is needed to compile the engine.
+# (a tagged commit's main push skips the build). No GPU is needed to compile the engine. In mkyt's repository the same
+# tags also go to ghcr.io/mkyt/qwen3-27b-5090, the name before v0.10.0 (GitHub forwards the renamed repository, not
+# its container package), so that older checkouts still update.
 name: image
 
 on:
@@ -58,7 +60,9 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: |
+            ghcr.io/${{ github.repository }}
+            name=ghcr.io/mkyt/qwen3-27b-5090,enable=${{ github.repository_owner == 'mkyt' }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
             type=sha
@@ -73,7 +77,7 @@ jobs:
           # (the largest CUDA files take a few GB of RAM each to compile; the runner has 16 GB)
           build-args: BUILD_JOBS=3
       # Build provenance (SLSA, signed through Sigstore) of the pushed image, stored with it in the registry:
-      # gh attestation verify oci://ghcr.io/mkyt/qwen3-27b-5090:<tag> --repo mkyt/qwen3-27b-5090
+      # gh attestation verify oci://ghcr.io/mkyt/qjet:<tag> --repo mkyt/qjet
       - uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ github.repository }}

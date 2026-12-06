@@ -7,8 +7,11 @@ A GGUF in WEIGHTS is one of
     llama.cpp's `-hf ORG/NAME:QUANT` picks it (e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL). ORG/NAME alone, for a
     repository of GGUF files, takes Q4_K_M as llama.cpp does, or the repository's only model file;
   - a path to a .gguf file.
-The rest the server reads (config.json, the tokenizer, the vision tower) comes from the gdnfp4 directory; the chat
-template and its special tokens come from the GGUF (tokenizer.chat_template), whose vocabulary must be the model's.
+The model is the one of the file's header (general.architecture): Qwen3.8-27B (qwen35) or Qwen4-35B-A3B (qwen4exp).
+For Qwen3.8-27B the rest the server reads (config.json, the tokenizer, the vision tower) comes from the gdnfp4
+directory; the chat template and its special tokens come from the GGUF (tokenizer.chat_template), whose vocabulary
+must be the model's. Qwen4-35B-A3B comes as two files (the second holds the n-gram table) and needs nothing else: the
+tokenizer is made from the GGUF's (tokenizer_json), the vision tower is the repository's mmproj GGUF.
 """
 
 import io
@@ -19,6 +22,9 @@ import struct
 GGUF_REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?:([\w.+-]+)")
 DEFAULT_QUANT = "Q4_K_M"  # (llama.cpp's tag when none is given)
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})$")
+# general.architecture -> the model_type it stands for (engine/python/q27lib.py GGUF_ARCHS picks the library by it)
+ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe"}
+MODEL_NAMES = {"qwen3_5": "Qwen3.8-27B", "qwen4_moe": "Qwen4-35B-A3B"}
 
 class NotThere(ValueError):
     """No file of the quantization among the files (pick): not downloaded, or not in the repository."""
@@ -63,7 +69,7 @@ def pick(names, quant):
     """The file of quantization `quant` among a repository's files, as llama.cpp matches a tag: a model file whose name
     ends with the tag (case-insensitive, after "-", "." or "_", before a split suffix), or the first part of the files
     in a folder named after it. quant None: Q4_K_M, else the only model file. ValueError lists the tags when none or
-    several match, and refuses split files (the engine reads one file)."""
+    several match. A split file is its first part (parts() names the others; check() says which models take one)."""
     files = model_files(names)
     if not files:
         raise NotThere("no GGUF model file in the repository")
@@ -86,10 +92,37 @@ def pick(names, quant):
         raise NotThere(f"no {quant} file in the repository: {', '.join(tags(files))}")
     if len(hits) > 1:
         raise ValueError(f"several files match {quant}: {', '.join(hits)}")
-    if SPLIT.search(pathlib.PurePosixPath(hits[0]).name[:-5]):
-        raise ValueError(f"{hits[0]} is split into several files, which the engine does not read "
-                         "(llama-gguf-split --merge makes one file)")
     return hits[0]
+
+
+def parts(name):
+    """All the files of a split GGUF from its first part's name ("dir/m-00001-of-00002.gguf"), else [name]."""
+    p = pathlib.PurePosixPath(name)
+    m = SPLIT.search(p.name[:-5])
+    if not m:
+        return [name]
+    stem = p.name[:m.start()]
+    n = int(m[2])
+    return [str(p.with_name(f"{stem}-{i:05d}-of-{n:05d}.gguf")) for i in range(1, n + 1)]
+
+
+def companions(names, model_file, mmproj=True, mtp=True):
+    """The files a model file of a repository comes with, by the repository's listing: the vision tower (the first
+    mmproj*.gguf of its folder or the repository's top, as the engine looks for it: mmproj-BF16 before -F16 / -F32)
+    and llama.cpp's MTP draft (mtp-*.gguf), for Qwen4-35B-A3B."""
+    folder = str(pathlib.PurePosixPath(model_file).parent)
+    out = []
+    if mmproj:
+        for where in dict.fromkeys((folder, ".")):
+            found = sorted(n for n in names if str(pathlib.PurePosixPath(n).parent) == where
+                           and pathlib.PurePosixPath(n).name.lower().startswith("mmproj") and n.lower().endswith(".gguf"))
+            if found:
+                out.append(found[0])
+                break
+    if mtp:
+        found = sorted(n for n in names if pathlib.PurePosixPath(n).name.lower().startswith("mtp-") and n.lower().endswith(".gguf"))
+        out += found[:1]
+    return out
 
 
 def file_tag(f):
@@ -182,19 +215,59 @@ def header(path):
     return _cache[key]
 
 
+# Qwen4-35B-A3B's small tensors the engine reads in F16 / BF16 (the indexer's projections and the n-gram embedding's
+# key, value and convolution), as unsloth's GGUF has them
+QWEN4_FLOATS = re.compile(r"\.(indexer\.[qk]_proj|ple_conv1d|ple_key|ple_value)\.weight$")
+
+
+def model_type(kv):
+    """The model_type a GGUF header stands for (ARCHS), or None."""
+    return ARCHS.get(kv.get("general.architecture"))
+
+
 def check(kv, tensors):
-    """None if a GGUF header is of Qwen3.8-27B's text model with block types the engine runs, else why not (the engine
-    checks the same, and every shape, when it loads the file)."""
+    """None if a GGUF header is of a model the server runs (Qwen3.8-27B's text model, or the first part of
+    Qwen4-35B-A3B) with block types the engine runs, else why not (the engine checks the same, and every shape, when
+    it loads the file)."""
     arch = kv.get("general.architecture")
     dims = (kv.get(f"{arch}.embedding_length"), kv.get(f"{arch}.block_count"))
-    if arch != "qwen35" or dims[0] != 5120 or dims[1] not in (64, 65):
-        return f"not the Qwen3.8-27B text model (architecture {arch}, {dims[0]} wide, {dims[1]} layers; " \
-               "expected qwen35, 5120, 64)"
+    split = kv.get("split.count") or 1
+    if arch == "qwen4exp":
+        if dims[0] != 2048 or kv.get("qwen4exp.expert_count") != 256 or kv.get("qwen4exp.ple.eos_token_id") is None:
+            return f"not Qwen4-35B-A3B (qwen4exp, {dims[0]} wide, {kv.get('qwen4exp.expert_count')} experts; " \
+                   "expected 2048, 256)"
+        if split != 2 or kv.get("split.no", 0) != 0:
+            return "expected the first of two files, the second holding the n-gram table (as unsloth's GGUF of " \
+                   f"Qwen4-35B-A3B; this file is {kv.get('split.no', 0) + 1} of {split})"
+        if tensors.get("token_embd.weight", (None,))[0] != 20:
+            return "the engine reads the token embedding in IQ4_NL (unsloth's UD-IQ1_S to UD-Q4_K_XL)"
+        skip = "blk.40."  # (the MTP layer, if any, is read from llama.cpp's MTP file)
+        floats = QWEN4_FLOATS
+    elif arch == "qwen35" and dims[0] == 5120 and dims[1] in (64, 65):
+        if split != 1:
+            return f"split into {split} files, which the engine does not read for Qwen3.8-27B " \
+                   "(llama-gguf-split --merge makes one file)"
+        skip, floats = "blk.64.", None  # (the MTP layer is not read)
+    else:
+        return f"not a model the server runs (architecture {arch}, {dims[0]} wide, {dims[1]} layers; expected " \
+               "Qwen3.8-27B's text model, qwen35 5120 wide with 64 layers, or Qwen4-35B-A3B, qwen4exp)"
     bad = sorted({GGML_NAMES.get(t, f"type {t}") for n, (t, _) in tensors.items()
-                  if t not in ENGINE_TYPES and not n.startswith("blk.64.")})  # (the MTP layer is not read)
+                  if t not in ENGINE_TYPES and not n.startswith(skip) and not (floats and t in (1, 30) and floats.search(n))})
     if bad:
         return f"block types the engine does not run: {', '.join(bad)} (it runs " \
                f"{', '.join(v for v in ENGINE_TYPES.values() if '_' in v or v.startswith('IQ'))})"
+    return None
+
+
+def check_table(tensors):
+    """None if the second file of a Qwen4-35B-A3B GGUF holds the n-gram table the engine reads (IQ4_NL), else why
+    not."""
+    t = tensors.get("per_layer_token_embd.weight")
+    if t is None:
+        return "the second file has no n-gram table (per_layer_token_embd.weight)"
+    if t[0] != 20:
+        return f"the n-gram table is {GGML_NAMES.get(t[0], t[0])}; the engine reads it in IQ4_NL (unsloth's UD-IQ1_S " \
+               "to UD-Q4_K_XL)"
     return None
 
 
@@ -223,3 +296,40 @@ def special_tokens(kv):
         if isinstance(i, int) and 0 <= i < len(tokens):
             out[{"unknown": "unk", "padding": "pad"}.get(name, name) + "_token"] = tokens[i]
     return out
+
+
+# The pre-tokenizer of Qwen's byte-level BPE (Qwen3.5 / Qwen3.8 and Qwen4: llama.cpp's "qwen35" / "qwen4"), as
+# tokenizer.json writes it.
+QWEN_PRETOKENIZE = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+PRETOKENIZERS = {"qwen35": QWEN_PRETOKENIZE, "qwen4": QWEN_PRETOKENIZE}
+# Added tokens that are text in Qwen's tokenizers ("special": false, so decoding keeps them): the reasoning, tool call
+# and code completion marks. A GGUF marks every added token as a control token.
+TEXT_TOKENS = re.compile(r"</?(think|tool_call|tool_response)>|<\|fim_\w+\|>|<\|repo_name\|>|<\|file_sep\|>")
+
+
+def tokenizer_json(kv):
+    """A tokenizer.json (dict) of a GGUF's vocabulary, as Qwen's own: the byte-level BPE of tokenizer.ggml.tokens and
+    merges, its control and user-defined tokens as added tokens (the unused padding entries are left out). ValueError
+    for a vocabulary that is not Qwen's kind (another tokenizer model or pre-tokenizer)."""
+    if kv.get("tokenizer.ggml.model") != "gpt2" or kv.get("tokenizer.ggml.pre") not in PRETOKENIZERS:
+        raise ValueError(f"not a Qwen vocabulary (tokenizer.ggml.model {kv.get('tokenizer.ggml.model')}, "
+                         f"pre {kv.get('tokenizer.ggml.pre')})")
+    tokens, types, merges = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"], kv["tokenizer.ggml.merges"]
+    vocab, added = {}, []
+    for i, (t, ty) in enumerate(zip(tokens, types)):
+        if ty == 1:  # (normal)
+            vocab[t] = i
+        elif ty in (3, 4):  # (control, user-defined)
+            added.append({"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+                          "normalized": False, "special": not TEXT_TOKENS.fullmatch(t)})
+    byte_level = {"add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+    return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": PRETOKENIZERS[kv["tokenizer.ggml.pre"]]}, "behavior": "Isolated",
+                 "invert": False},
+                dict(type="ByteLevel", **byte_level)]},
+            "post_processor": dict(type="ByteLevel", **byte_level), "decoder": dict(type="ByteLevel", **byte_level),
+            "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
+                      "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                      "vocab": vocab, "merges": [m.split(" ", 1) for m in merges]}}

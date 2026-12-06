@@ -7,19 +7,23 @@
 #   scripts/download-weights.sh --bf16      # also the BF16 original (55.6 GB): KL against it, building gdnfp4
 #   scripts/download-weights.sh --quasar    # also QUASAR (19.9 GB, WEIGHTS=quasar)
 #   scripts/download-weights.sh --repo ORG/NAME[@REVISION]  # also another checkpoint of the model (WEIGHTS=ORG/NAME)
+#   scripts/download-weights.sh --weights W # W instead of gdnfp4 (with what it needs), e.g. a GGUF of Qwen4-35B-A3B:
+#                                           # unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL (37.9 GB with the vision tower and DFlash 2)
 # Requires Python 3.10+ (standard library only), else uv (https://docs.astral.sh/uv/) to fetch one. None of the repos
 # is gated; HF_TOKEN only raises the rate limit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 also=()
+weights=gdnfp4
 while [ $# -gt 0 ]; do
   case "$1" in
     --dev) also+=(--also nvidia) ;;
     --bf16) also+=(--also bf16) ;;
     --quasar) also+=(--also quasar) ;;
     --repo) [ $# -ge 2 ] || { echo "--repo ORG/NAME[@REVISION]" >&2; exit 2; }; also+=(--also "$2"); shift ;;
-    *) echo "usage: $0 [--dev] [--bf16] [--quasar] [--repo ORG/NAME[@REVISION]]" >&2; exit 2 ;;
+    --weights) [ $# -ge 2 ] || { echo "--weights WEIGHTS" >&2; exit 2; }; weights=$2; shift ;;
+    *) echo "usage: $0 [--weights WEIGHTS] [--dev] [--bf16] [--quasar] [--repo ORG/NAME[@REVISION]]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -30,4 +34,4 @@ else
   py=(uv run --no-project --python 3.12 python)
 fi
 mkdir -p hf
-HF_HOME="$(cd hf && pwd -P)" "${py[@]}" scripts/download_weights.py --weights gdnfp4 "${also[@]}"
+HF_HOME="$(cd hf && pwd -P)" "${py[@]}" scripts/download_weights.py --weights "$weights" "${also[@]}"

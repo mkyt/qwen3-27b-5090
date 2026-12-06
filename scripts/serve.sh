@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 # PORT as compose.yaml takes it: the environment, then .env, then 8000.
 PORT=${PORT:-$( { sed -n 's/^PORT=//p' .env 2>/dev/null || true; } | tail -n 1 | tr -d "\"'\r")}
 PORT=${PORT:-8000}
-NAME=qwen3-27b-5090
+NAME=qjet
 
 case "${1:-}" in
   up)

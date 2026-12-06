@@ -1,4 +1,4 @@
-name: qwen3-27b-5090
+name: qjet
 
 # The engine served on port 8000 (its own small image, Dockerfile), and the development services (dev/Dockerfile).
 #   docker compose pull serve && docker compose up -d serve   # the published serving image; the OpenAI / Anthropic API on 127.0.0.1:8000
@@ -7,7 +7,7 @@ name: qwen3-27b-5090
 #   docker compose --profile dev run --rm dev <cmd>       # GPU attached (microbenchmarks, GPU reference, engine tests)
 x-dev: &dev
   build: ./dev
-  image: local/qwen3-27b-5090-dev:cuda13.3-torch2.14.1
+  image: local/qjet-dev:cuda13.3-torch2.14.1
   working_dir: /work
   # Host user, so files written into the bind mounts stay editable outside the container.
   user: "${UID:-1000}:${GID:-1000}"
@@ -42,7 +42,7 @@ services:
     # libq27.so, the server and its three Python packages; the code is in the image (`--build` after a change).
     # SERVE_TAG: a published version (`docker compose pull serve`), latest by default.
     build: .
-    image: ghcr.io/mkyt/qwen3-27b-5090:${SERVE_TAG:-latest}
+    image: ghcr.io/mkyt/qjet:${SERVE_TAG:-latest}
     user: "${UID:-1000}:${GID:-1000}"
     ipc: host
     ulimits:
@@ -50,13 +50,13 @@ services:
     volumes:
       - ./hf:/hf
     gpus: all
-    container_name: qwen3-27b-5090
+    container_name: qjet
     ports:
       # The address on the host; the server in the container always listens on 8000 (HOST=0.0.0.0: the network, and
       # /admin has no authentication).
       - "${HOST:-127.0.0.1}:${PORT:-8000}:8000"
     environment:
-      SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}  # empty: qwen3.8-27b (the vLLM / SGLang environments' name), qwen4-35b-a3b with WEIGHTS=qwen4
+      SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}  # empty: qwen3.8-27b (the vLLM / SGLang environments' name), qwen4-35b-a3b for Qwen4-35B-A3B
       ENGINE_AUTOSTART: ${ENGINE_AUTOSTART:-1}     # 0: the server starts with the engine stopped (no VRAM; start it at /ui)
       MIN_KV_TOKENS: ${MIN_KV_TOKENS:-0}           # do not start if the KV pool would hold fewer tokens (0: any size)
       VRAM_BUDGET_GIB: ${VRAM_BUDGET_GIB:-}        # empty: automatic (free memory minus WDDM_MARGIN_GIB); only lowers it
@@ -68,7 +68,7 @@ services:
       ENGINE_IDLE_UNLOAD_S: ${ENGINE_IDLE_UNLOAD_S:-0}  # seconds without a request before the engine frees its VRAM (0: off)
       MAX_TOKENS: ${MAX_TOKENS:-262144}
       MAX_TOKENS_FIT: ${MAX_TOKENS_FIT:-1}         # 1: lower MAX_TOKENS to what the VRAM fits (since P7-13 MAX_SEQS=8 fits 262144)
-      MAX_SEQS: ${MAX_SEQS:-}                      # requests the engine can run at once (fewer while the KV pool is short; more wait); unset: 8 (WEIGHTS=qwen4: 4)
+      MAX_SEQS: ${MAX_SEQS:-}                      # requests the engine can run at once (fewer while the KV pool is short; more wait); unset: 8 (Qwen4-35B-A3B: 4)
       MIN_SEQ_TPS: ${MIN_SEQ_TPS:-0}               # start another request only if each keeps this many tok/s (0: off)
       ADMIT_KV: ${ADMIT_KV:-1}                     # 1: a request waits for room in the KV pool (rather than suspend one later)
       KV_RESERVE_TOKENS: ${KV_RESERVE_TOKENS:-4096} # output tokens per request the KV admission keeps room for
@@ -77,10 +77,9 @@ services:
       BATCH_DECODE: ${BATCH_DECODE:-1}             # 1: decoding requests step together (P6-10); 0: they take turns
       PREFILL_CHUNK: ${PREFILL_CHUNK:-2048}
       KV_DTYPE: ${KV_DTYPE:-nvfp4}                # nvfp4 (default since 2026-10-11, P7-9) | fp8k_nvfp4v (PK-7) | fp8 | bf16 (P4-11)
-      WEIGHTS: ${WEIGHTS:-gdnfp4}                  # gdnfp4 (GDN projections NVFP4, juzbox/Qwen3.8-27B-NVFP4-GDN) | nvidia (FP8 projections) | quasar | ORG/NAME[@REV] | a GGUF as llama.cpp names it, ORG/NAME[@REV]:QUANT (experimental, e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL) | qwen4 (Qwen4-35B-A3B, experimental) | a model dir
+      WEIGHTS: ${WEIGHTS:-gdnfp4}                  # gdnfp4 (GDN projections NVFP4, juzbox/Qwen3.8-27B-NVFP4-GDN) | nvidia (FP8 projections) | quasar | ORG/NAME[@REV] | a GGUF as llama.cpp names it, ORG/NAME[@REV]:QUANT (experimental, e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL) (a GGUF of Qwen4-35B-A3B too: unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL) | a model dir
       SPEC: ${SPEC:-}                              # dspine (default; tencent/Qwen3.8-27B-DSpine-b16) | dflash2 | none
-      QWEN4_SPEC: ${QWEN4_SPEC:-}                  # WEIGHTS=qwen4: the drafter, dflash:D (default dflash:7) | mtp:D | none (SPEC=none loads none)
-      QWEN4_GGUF: ${QWEN4_GGUF:-}                  # WEIGHTS=qwen4: another Qwen4-35B-A3B GGUF (its -00001-of-00002 file)
+      QWEN4_SPEC: ${QWEN4_SPEC:-}                  # Qwen4-35B-A3B: the drafter, dflash:D (default dflash:7) | mtp:D | none (SPEC=none loads none)
       Q27_DRAFT_BLOCK: ${Q27_DRAFT_BLOCK:-}        # DSpine: rows of a single sequence's draft block, 2..16 (default 16)
       Q27_DRAFT_WINDOW: ${Q27_DRAFT_WINDOW:-}      # DSpine: context window of the draft, 256..8192 (default 2048; trained 8192)
       Q27_SPEC_ADAPT: ${Q27_SPEC_ADAPT:-}          # DSpine: 1 (default) = 16 or 8 rows from the recent acceptance, 0 = always 16

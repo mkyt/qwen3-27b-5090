@@ -6,7 +6,7 @@
 # 456 MB of it the forward-compatibility driver package, which GeForce GPUs cannot use; on ubuntu:24.04 with numpy, 350 MB.)
 # Nothing is stripped: the standalone Python and the wheels' libraries were edited after linking (patchelf), and
 # strip, which trusts the section headers, broke the interpreter (empty dynamic symbol names).
-# Published as ghcr.io/mkyt/qwen3-27b-5090 (.github/workflows/image.yml); built here by
+# Published as ghcr.io/mkyt/qjet (.github/workflows/image.yml); built here by
 # `docker compose up -d --build serve`.
 
 FROM ghcr.io/astral-sh/uv:0.12.13@sha256:b485bd65cc2cf1c9a93b3554012c9c3778cf7b1b5fd3d3096ce9e1226c97e1e6 AS uv

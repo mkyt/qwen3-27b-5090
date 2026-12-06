@@ -1,6 +1,6 @@
 <#
 Updates the Windows package (app\scripts\update.ps1; update.cmd runs a copy of it) to the latest release of
-mkyt/qwen3-27b-5090, or to the one -Tag names (an older one too). settings.ini, the weights and the log stay.
+mkyt/qjet, or to the one -Tag names (an older one too). settings.ini, the weights and the log stay.
 
 Installed packages run their own copy of this script to install later releases, so it assumes as little as it can
 about them. This copy finds the release, downloads its zip (curl.exe; an interrupted download resumes), checks it
@@ -29,7 +29,7 @@ param(
   [switch]$Check,  # only print the installed and the release's version
   [switch]$Force,  # also when the version is the same
   [string]$Zip = "",  # a zip already downloaded (its SHA-256 is not checked)
-  [string]$Repo = "mkyt/qwen3-27b-5090",
+  [string]$Repo = "mkyt/qjet",
   [string]$Root = "",  # the package's folder (update.cmd runs a copy of this script from %TEMP%)
   # The install step, which an older copy of this script hands over: the unpacked package of this script
   [string]$InstallFrom = "",
@@ -41,7 +41,10 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path $(if ($Root) { $Root } else { Join-Path $PSScriptRoot "..\.." })).Path
 $work = Join-Path $root "update"
 $userData = "settings.ini", "huggingface", "logs", "update"  # (never replaced)
-$agent = @{ "User-Agent" = "qwen3-27b-5090-update" }
+# Entries of earlier versions that the package no longer has, moved aside with the replaced ones: the tray app of the
+# versions before v0.10.0 (named qwen3-27b-5090)
+$retired = @("qwen3-27b-tray.exe")
+$agent = @{ "User-Agent" = "qjet-update" }
 
 function Get-Version($dir) {
   $f = Join-Path $dir "app\VERSION"
@@ -74,6 +77,10 @@ function Install-Package($pkg, [bool]$startTray) {
       $done += , @($e.Name, $had)
       Move-Entry $e.FullName $dst
     }
+    foreach ($n in $retired) {
+      $dst = Join-Path $root $n
+      if (Test-Path $dst) { Move-Entry $dst (Join-Path $old $n); $done += , @($n, $true) }
+    }
   } catch {
     $err = $_
     Write-Host "The update failed: putting the old version back."
@@ -88,7 +95,7 @@ function Install-Package($pkg, [bool]$startTray) {
     throw $err
   }
   if ($startTray) {
-    $tray = Join-Path $root "qwen3-27b-tray.exe"
+    $tray = Join-Path $root "qjet-tray.exe"
     if (Test-Path $tray) { Start-Process $tray; Write-Host "Started the tray app again." }
   }
 }
@@ -134,7 +141,7 @@ function Find-Release {
       $resp.Close()
     }
     if (-not $t -or $t -eq "releases") { throw "cannot find the latest release" }
-    $name = "qwen3-27b-5090-$t-windows-x64.zip"
+    $name = "qjet-$t-windows-x64.zip"
     $base = "https://github.com/$Repo/releases/download/$t"
     return @{ tag = $t; assets = @(@{ name = $name; url = "$base/$name"; size = 0 }, @{ name = "$name.sha256"; url = "$base/$name.sha256"; size = 0 }) }
   }
@@ -215,11 +222,17 @@ Add-Type -Namespace Q27 -Name Win -MemberDefinition @'
 function Running($exe) {
   @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -eq $exe })
 }
-$tray = Join-Path $root "qwen3-27b-tray.exe"
+# (also the tray app of the versions before v0.10.0, if a zip was unpacked over their folder: its exe and window class)
+$tray = Join-Path $root "qjet-tray.exe"
+$trayClass = "qjet-tray"
+if ((Running $tray).Count -eq 0 -and (Running (Join-Path $root "qwen3-27b-tray.exe")).Count -gt 0) {
+  $tray = Join-Path $root "qwen3-27b-tray.exe"
+  $trayClass = "qwen3-27b-5090-tray"
+}
 $trayWasRunning = (Running $tray).Count -gt 0
 if ($trayWasRunning) {
   Write-Host "Quitting the tray app (it stops the server)..."
-  $window = [Q27.Win]::FindWindowW("qwen3-27b-5090-tray", [IntPtr]::Zero)  # (a $null string would be "")
+  $window = [Q27.Win]::FindWindowW($trayClass, [IntPtr]::Zero)  # (a $null string would be "")
   if ($window -ne [IntPtr]::Zero) { [Q27.Win]::PostMessageW($window, 0x0111, [IntPtr]6, [IntPtr]::Zero) | Out-Null }
   $t0 = Get-Date
   $asked = $false
@@ -242,7 +255,7 @@ $installer = Join-Path $pkg "app\scripts\update.ps1"
 $handed = $false
 try {
   if (Test-Path $installer) {
-    $copy = Join-Path $env:TEMP "qwen3-27b-5090-install.ps1"
+    $copy = Join-Path $env:TEMP "qjet-install.ps1"
     $mark = Join-Path $work "install-started"
     Copy-Item -Force $installer $copy
     if (Test-Path $mark) { Remove-Item $mark }

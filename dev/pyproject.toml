@@ -1,7 +1,7 @@
 # Python environment of the dev image (reference model, tests, quantization, bench clients).
 # The serving engine itself does not use Python or PyTorch.
 [project]
-name = "qwen3-27b-5090-dev"
+name = "qjet-dev"
 version = "0.0.0"
 requires-python = "==3.12.*"
 dependencies = [

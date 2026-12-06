@@ -26,13 +26,15 @@
 
 namespace {
 
-const wchar_t* const APP_TITLE = L"Qwen3.8-27B";
-const wchar_t* const WINDOW_CLASS = L"qwen3-27b-5090-tray";
-const wchar_t* const LOG_CLASS = L"qwen3-27b-5090-log";
-const wchar_t* const SETTINGS_CLASS = L"qwen3-27b-5090-settings";
-const wchar_t* const MUTEX_NAME = L"Local\\qwen3-27b-5090-tray";
+const wchar_t* const APP_TITLE = L"QJet";
+const wchar_t* const WINDOW_CLASS = L"qjet-tray";
+const wchar_t* const LOG_CLASS = L"qjet-log";
+const wchar_t* const SETTINGS_CLASS = L"qjet-settings";
+const wchar_t* const MUTEX_NAME = L"Local\\qjet-tray";
 const wchar_t* const RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const wchar_t* const RUN_VALUE = L"qwen3-27b-5090";
+const wchar_t* const RUN_VALUE = L"qjet";
+// (the value of the versions before v0.10.0, named qwen3-27b-5090; moved to RUN_VALUE at the start)
+const wchar_t* const OLD_RUN_VALUE = L"qwen3-27b-5090";
 
 constexpr UINT WM_APP_TRAY = WM_APP + 1;     // from the notification icon
 constexpr UINT WM_APP_CHANGED = WM_APP + 2;  // the shared state changed
@@ -281,7 +283,7 @@ bool http_get(HINTERNET session, const wchar_t* path, std::string* body) {
 }
 
 HINTERNET http_session() {
-    HINTERNET session = WinHttpOpen(L"qwen3-27b-5090-tray", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET session = WinHttpOpen(L"qjet-tray", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (session) WinHttpSetTimeouts(session, 1000, 1000, 1500, 1500);
     return session;
@@ -777,10 +779,10 @@ std::wstring run_command() {
     return std::wstring(L"\"") + path + L"\"";
 }
 
-bool logon_value(std::wstring* value) {
+bool logon_value(std::wstring* value, const wchar_t* name = RUN_VALUE) {
     wchar_t buffer[MAX_PATH * 4 + 8];
     DWORD size = sizeof buffer;
-    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS) return false;
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, name, RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS) return false;
     *value = buffer;
     return true;
 }
@@ -2161,7 +2163,10 @@ bool can_write() {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     bool found = find_package();
     bool writable = found && can_write();
-    if (wcscmp(command_line, L"--check") == 0) return !found ? 2 : writable ? 0 : 3;  // (the package's smoke test)
+    std::wstring args(command_line ? command_line : L"");  // (cmd.exe may pass spaces around it)
+    args.erase(0, args.find_first_not_of(L' '));
+    args.erase(args.find_last_not_of(L' ') + 1);
+    if (args == L"--check") return !found ? 2 : writable ? 0 : 3;  // (the package's smoke test)
     if (!found) {
         MessageBoxW(nullptr, L"python\\python.exe and app\\ were not found next to this program. Keep it in the folder of the unzipped package.",
                     APP_TITLE, MB_ICONERROR);
@@ -2180,6 +2185,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     }
 
     std::wstring registered;  // (the package may have moved since the box was ticked)
+    if (logon_value(&registered, OLD_RUN_VALUE)) {  // (ticked before v0.10.0: the value of the old name, the old exe)
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+            RegDeleteValueW(key, OLD_RUN_VALUE);
+            RegCloseKey(key);
+        }
+        set_logon(true);
+    }
     if (logon_value(&registered) && registered != run_command()) set_logon(true);
 
     WNDCLASSEXW window_class{sizeof window_class};

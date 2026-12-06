@@ -12,7 +12,7 @@ set "HERE=%~dp0"
 set "P=%HERE:\\wsl.localhost\=%"
 set "P=%P:\\wsl$\=%"
 if "%P%"=="%HERE%" (
-  echo Run this file from the checkout in WSL, e.g. \\wsl.localhost\Ubuntu\home\you\qwen3-27b-5090\scripts\windows\serve.cmd
+  echo Run this file from the checkout in WSL, e.g. \\wsl.localhost\Ubuntu\home\you\qjet\scripts\windows\serve.cmd
   pause
   exit /b 1
 )

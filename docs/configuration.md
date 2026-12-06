@@ -106,10 +106,10 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 | `HOST` | `frontend/server.py` run directly: 0.0.0.0. Docker and the Windows package: 127.0.0.1 | Address to listen on. `0.0.0.0`: the network ([Using it from other machines](#using-it-from-other-machines)). With Docker, the address published on the host: the server in the container always listens on all its addresses |
 | `PORT` | 8000 | Port of the API and the web UI. With Docker, the port published on the host; in the container it stays 8000 |
 | `TRUSTED_ORIGINS` | empty | Web origins (`scheme://host[:port]`, comma-separated; `*`: any) whose pages may send POST requests from a browser, besides the server's own. The server sends no CORS headers, so such a page can only send them, not read the answers ([Using it from other machines](#using-it-from-other-machines)) |
-| `SERVED_MODEL_NAME` | `qwen3.8-27b` (`qwen4-35b-a3b` with `WEIGHTS=qwen4`) | Name in `/v1/models` (requests may use any model name) |
+| `SERVED_MODEL_NAME` | `qwen3.8-27b` (`qwen4-35b-a3b` for Qwen4-35B-A3B) | Name in `/v1/models` (requests may use any model name) |
 | `MAX_TOKENS` | 262144 | Context limit of one request. If the KV pool cannot hold it, `MAX_TOKENS_FIT` lowers it; the value in effect is in the startup log (`max_tokens ... lowered to`) and in `/v1/models` (`max_model_len`) |
 | `MAX_TOKENS_FIT` | 1 | 1: start with `MAX_TOKENS` lowered to what the KV pool holds (a multiple of 1,024). 0: fail to start instead (the service then restarts every 60 s). The engine library (`q27lib.Engine`) defaults to 0 |
-| `MAX_SEQS` | 8 (4 with `WEIGHTS=qwen4`) | Requests the engine can run at once (1–8); more wait in a queue. How many actually run is decided while running (`ADMIT_KV`, `MIN_SEQ_TPS`, `target_seqs` of the admin API). Each request beyond the first has a 189.6 MiB parking area at the top of the KV pool, lent to the KV cache while unused (P7-13), so `MAX_SEQS=8` costs about 0.25 GiB of fixed per-request buffers. KV pool with gdnfp4, NVFP4 KV and DFlash2: 620,096 tokens with 4, 605,504 with 8 (DSpine's tables take about 3,600 tokens of it: 601,856 with 8) |
+| `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests the engine can run at once (1–8); more wait in a queue. How many actually run is decided while running (`ADMIT_KV`, `MIN_SEQ_TPS`, `target_seqs` of the admin API). Each request beyond the first has a 189.6 MiB parking area at the top of the KV pool, lent to the KV cache while unused (P7-13), so `MAX_SEQS=8` costs about 0.25 GiB of fixed per-request buffers. KV pool with gdnfp4, NVFP4 KV and DFlash2: 620,096 tokens with 4, 605,504 with 8 (DSpine's tables take about 3,600 tokens of it: 601,856 with 8) |
 | `ADMIT_KV` | 1 | 1: a waiting request starts only when the KV pool can take it: free pages plus pages held only by prefix-cache checkpoints must cover the remaining prompts of the running requests, `KV_RESERVE_TOKENS` of output per request, and one more parking area. With nothing running a request always starts. 0: start by count only (a request that later runs out of KV is suspended) |
 | `KV_RESERVE_TOKENS` | 4096 | Output tokens per request that `ADMIT_KV` keeps room for (or the request's remaining `max_tokens`, if smaller) |
 | `MIN_SEQ_TPS` | 0 | Lower bound of tokens per second per request; 0 disables it. Another request does not start if it would push each below this. The prediction uses the measured speed at each number of running requests (decode turns, about the last 10 s); unmeasured counts are scaled from smaller ones by the step time |
@@ -118,7 +118,7 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 | `BATCH_DECODE` | 1 | 1: requests in decode advance together in one batched speculative step (P6-10; about 2.3x aggregate at 4 requests; each request's tokens are the same as alone). 0: requests take turns |
 | `PREFILL_CHUNK` | 2048 | Prefill chunk in tokens (8,192 is only 2.5% faster at 32K and needs 4x the activations, P5-4) |
 | `KV_DTYPE` | `nvfp4` | `nvfp4`, `fp8k_nvfp4v`, `fp8` or `bf16`. `fp8k_nvfp4v` stores K in FP8 and V in NVFP4 (25 KiB per token): with the GGUF weights about half NVFP4's error (perplexity +0.44% against +0.63% for NVFP4 and +0.36% for FP8, KL 0.0074 to the BF16 original like FP8's) and 376,256 tokens at 262K (434,048 with `gdnfp4`; PK-7). NVFP4 holds about 1.7x the tokens of FP8 (589,888 against 339,968 at 262K with gdnfp4), prefills as fast or faster (+1 / +6 / +9% at 19K / 73K / 194K, P7-8), and costs a little KL against the BF16 original (0.0470 against 0.0445 with FP8 KV, both measured with the one-term `lm_head`); GSM8K, the Japanese set and needle retrieval are the same. BFCL `parallel` is about 3 points lower than FP8 on short prompts and the same after 32K / 96K of agent context (P4-11, P7-8, P7-9) |
-| `WEIGHTS` | `gdnfp4` | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). A GGUF (experimental), named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; the text model from it, llama.cpp's blocks as they are (through `Q27_GGUF`), with the gdnfp4 directory for `config.json`, the tokenizer and the vision tower, and the GGUF's own chat template (see [GGUF files](#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](#other-checkpoints)). `qwen4` (experimental): Qwen4-35B-A3B from unsloth's `UD-Q4_K_XL` GGUF (both parts, the n-gram table in pinned host memory: 11.5 GB of RAM) with its MTP block and RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
+| `WEIGHTS` | `gdnfp4` | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). A GGUF (experimental), named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; the text model from it, llama.cpp's blocks as they are (through `Q27_GGUF`), with the gdnfp4 directory for `config.json`, the tokenizer and the vision tower, and the GGUF's own chat template (see [GGUF files](#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](#other-checkpoints)). A GGUF of Qwen4-35B-A3B (experimental), named the same way, e.g. `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
 | `SPEC` | `dspine` | `dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, adaptive width), `dflash2` (the DFlash2 draft, blocks of 8) or `none`. Unset with only DFlash2 downloaded (a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; `scripts/download-weights.sh` gets DSpine |
 | `Q27_DRAFT_BLOCK` | `16` | DSpine: rows of a single sequence's draft block (the last token and the drafted ones), 2..16 (DSpine was trained on 16; fewer rows verify faster). Batched steps (several sequences decoding) always draft 8 per sequence |
 | `Q27_DRAFT_WINDOW` | `2048` | DSpine: the draft's context window (its attention and context ring), 256..8192. DSpine was trained with 8,192, but at a 32K context that accepted no more tokens than 2,048 and made each step 0.2-0.3 ms longer; its ring takes 160 MiB per sequence at 8,192, 40 MiB at 2,048 (as DFlash2's) |
@@ -143,7 +143,7 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 | `QJET_DEVICE_FREE_BYTES` | set by the server | Free VRAM with other programs counted (NVML), which the engine's budget uses if it is below what `cudaMemGetInfo` says |
 | `MIN_KV_TOKENS` | 0 | Do not start the engine if the KV pool would hold fewer tokens (other programs are using the GPU, or a low budget). 0: start with the KV pool that fits ([Too little VRAM](#too-little-vram)) |
 | `QJET_LOAD_THREADS` | 8 | Threads that read the weight files ahead of the uploads (the bytes loaded are the same with any number). On WSL2 one read stream from a Windows drive (`/mnt/d`, virtiofs) gets 1.2–1.5 GB/s; 4 to 16 threads reach the filesystem's 2.6–2.8 GB/s, and the engine starts in about 10 s instead of 18–21 s. A copy of the weights on the Linux file system, `cache/weights/<org>--<name>/<revision>/` (`cp -L` of the HF snapshot; used before the HF cache when present; the serve container sees it when `compose.override.yaml` mounts `./cache/weights:/work/cache/weights:ro`), starts in about 3.3 s while it is in the page cache |
-| `SERVE_TAG` | `latest` | Tag of the serving image `ghcr.io/mkyt/qwen3-27b-5090` (compose): `latest` (main), a version such as `1.0.0`, or `sha-<commit>`. `docker compose pull serve` fetches it; `--build` builds it from the checkout instead |
+| `SERVE_TAG` | `latest` | Tag of the serving image `ghcr.io/mkyt/qjet` (compose): `latest` (main), a version such as `1.0.0`, or `sha-<commit>`. `docker compose pull serve` fetches it; `--build` builds it from the checkout instead |
 | `ENGINE_AUTOSTART` | 1 | 0: the server starts with the engine stopped (no VRAM in use). Requests get 503 until it is started at `/ui` or with `POST /admin/engine`; with `ENGINE_IDLE_UNLOAD_S` above 0, the first generation request loads it instead |
 | `ENGINE_IDLE_UNLOAD_S` | 0 | Seconds without a request after which the engine stops and frees its VRAM; the next generation request loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays ready |
 | `STATS_SAMPLE_S` | 1 | Seconds between the GPU samples (NVML: utilization, power, clocks, temperature, memory) of the stats page `/ui`; the last 10 minutes are kept. 0: no sampling (the page still shows requests, VRAM and the log) |
@@ -472,25 +472,31 @@ kernels.
 
 ## Qwen4-35B-A3B
 
-`WEIGHTS=qwen4` (experimental) serves Qwen4-35B-A3B with its own engine library, `libqwen4.so`, from unsloth's GGUF
-(`UD-Q4_K_XL`, 24.7 GB on the GPU plus the 11.5 GB n-gram table in pinned host memory). Download it, its MTP block
-and RadixArk's DFlash 2 drafter (0.8 GB) at the pinned revisions into the Hugging Face cache:
+Qwen4-35B-A3B (experimental) is served from a GGUF, named in `WEIGHTS` as llama.cpp names one, with its own engine
+library (`libqwen4.so`, `qwen4.dll`): the model is the one of the GGUF's header. The measured and tested one is
+unsloth's `UD-Q4_K_XL` (24.7 GB on the GPU plus the 11.5 GB n-gram table in pinned host memory):
 
 ```bash
-hf download unsloth/Qwen4-35B-A3B-GGUF --revision 85a51187d937d87d799be9a10fa30732ee31432c --include 'UD-Q4_K_XL/*' 'MTP/*' 'mmproj-BF16.gguf'
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
-WEIGHTS=qwen4 docker compose up -d serve
+scripts/download-weights.sh --weights unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL   # into ./hf
+WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL docker compose up -d serve
 ```
 
-The tokenizer is Qwen3.8-27B's (the same ids), read from the gdnfp4 directory, so gdnfp4 must be downloaded too. The
-chat template is the GGUF's (the compatible Jinja template of Qwen4's chat protocol). Compared with Qwen3.8-27B:
+The download takes the two files of the quantization (the second holds the n-gram table), the repository's
+`mmproj-BF16.gguf` (the vision tower; not with `VISION=off`), RadixArk's DFlash 2 drafter (0.8 GB; not with
+`SPEC=none`) and, with `QWEN4_SPEC=mtp:D`, llama.cpp's MTP GGUF of the repository (2 GB): 37.9 GB by default. Before
+that it checks the headers: the engine reads unsloth's `UD-IQ1_S` to `UD-Q4_K_XL` (the token embedding and the
+n-gram table in IQ4_NL), not `UD-Q5_*` and above, and nothing else is needed. The tokenizer is made from the GGUF's
+vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the compatible Jinja template of Qwen4's
+chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
+The server serves one model: the stats page switches among the weights of the model it started with. Compared with
+Qwen3.8-27B:
 
 | | Qwen4-35B-A3B |
 | --- | --- |
 | Requests | Up to `MAX_SEQS` at once (default 4 for Qwen4, 1–8); prompts take turns on the GPU (a prefill chunk each, as with Qwen3.8-27B); requests in decode advance together in one batched speculative step (`BATCH_DECODE=1`, the default: each request's tokens and logprobs are the same as alone). The experts each request routes to differ, so the MoE reads grow with the requests: a step of 4 takes 17.0 ms against 6.4 ms for one (DFlash 2), about 1.5x the aggregate of requests taking turns (MTP D = 3: 13.0 against 5.4 ms, 1.7x). Each request beyond the first has an 88 MiB parking area for its recurrent state; the KV cache is paged (64 tokens a page) and shared by all requests |
 | Prefix cache | Finished requests are kept as checkpoints in the free parking areas (their KV pages stay in the cache until another request needs them, oldest first). A request whose prompt extends one of them, or the previous request's prompt and output (the next turn of a conversation, a tool result), continues from it, even after other requests ran in between; any other prompt runs from the start |
 | Context | `MAX_TOKENS`, lowered to what the free VRAM holds (`MAX_TOKENS_FIT=1`; on a 32 GB card with both drafters and `VISION=host`, about 75K tokens with `MAX_SEQS=4`, 85K with `MAX_SEQS=1`; 99K with `MAX_SEQS=1` and `VISION=off`), shared by the requests running at once. The KV cache is f16 (`KV_DTYPE` is not used) |
-| Speculative decoding | Both drafters are loaded unless `SPEC=none`; `QWEN4_SPEC` picks one (default `dflash:7`; `mtp:2` suits prose) |
+| Speculative decoding | The drafters downloaded are loaded unless `SPEC=none`; `QWEN4_SPEC` picks one (default `dflash:7`; `mtp:2` suits prose, and makes the download take the MTP GGUF) |
 | Sampling | Greedy or sampled (lossless with the drafts), top-k / top-p / min-p, presence / frequency penalties, `logit_bias`, `min_tokens`, `ignore_eos`, logprobs, stop strings, `tool_choice` |
 | Structured output | `response_format`, `structured_outputs`, the Responses / Anthropic formats (the grammar masks every verify row, as with Qwen3.8-27B) |
 | `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` / `none` (no reasoning); `medium` is `high` |
@@ -503,15 +509,15 @@ and `scripts/concurrency_api_test.py` (second turns after other requests, images
 
 ## Windows package
 
-The package is portable: what it writes stays in its folder (the one with `qwen3-27b-tray.exe`), so it needs a folder
+The package is portable: what it writes stays in its folder (the one with `qjet-tray.exe`), so it needs a folder
 you can write to, not Program Files. The exception is the start at logon, a value in the registry, only if you tick it.
 
 | Path in the folder | What |
 | --- | --- |
 | `settings.ini` | Your settings (below); the package does not ship one, so an update does not touch it |
-| `huggingface\` | The weights, 23 GB (`HF_HOME`) |
+| `huggingface\` | The weights, 23 GB (`HF_HOME`; Qwen4-35B-A3B 37.9 GB) |
 | `logs\` | The tray app's `server.log`, and one older file, `server.1.log`: a new one at each start of the server and beyond 16 MiB |
-| `python\`, `app\`, `qwen3-27b-tray.exe`, `start.cmd`, `settings.example.ini`, `LICENSE` | The package; an update replaces them |
+| `python\`, `app\` (with `q27.dll` and `qwen4.dll`), `qjet-tray.exe`, `start.cmd`, `settings.example.ini`, `LICENSE` | The package; an update replaces them |
 
 ### Settings
 
@@ -545,7 +551,7 @@ about 110, or `HF_HOME` elsewhere.
 
 ### Tray app
 
-`qwen3-27b-tray.exe` does the same as `start.cmd` without a console: it runs `scripts/download_weights.py`, then the
+`qjet-tray.exe` does the same as `start.cmd` without a console: it runs `scripts/download_weights.py`, then the
 server, in a job object, so that the server and the engine end with the app, even if the app is killed. A second start
 of the app does nothing. If another server answers on the port, the app reports it and does not start one.
 
@@ -553,7 +559,7 @@ Its defaults differ from `start.cmd`: `ENGINE_AUTOSTART=0` and `ENGINE_IDLE_UNLO
 start but holds VRAM only between the first request and 30 minutes after the last one ([Unloading when idle](#unloading-when-idle)).
 
 The output goes to the log (the menu's **Show log**, which also works when the server did not start). **Start at
-logon** is the value `qwen3-27b-5090` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; the app corrects its
+logon** is the value `qjet` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; the app corrects its
 path if the folder moved.
 
 ### Settings window
@@ -608,6 +614,14 @@ By hand (and from v0.3.0, which has no `update.cmd`): quit the tray app, delete 
 version must not stay among the new ones), and unzip the new package over the folder (the zip's name has the version,
 the folder in it does not).
 
+From v0.10.0 the package is named QJet: the zip is `qjet-<version>-windows-x64.zip`, the folder in it `qjet-windows-x64`
+and the tray app `qjet-tray.exe` (before, `qwen3-27b-5090-...` and `qwen3-27b-tray.exe`). `update.cmd` of v0.3.1 and
+later updates to it like to any release; the folder keeps its name, the old `qwen3-27b-tray.exe` is moved away with the
+replaced files, and the tray app moves a ticked **Start at logon** to its new name at its first start. By hand, unzip
+the new folder over the old one's contents (the folder in the zip has the new name), or move `settings.ini`,
+`huggingface\` and `logs\` into the new folder, so the weights are not downloaded again; then delete `qwen3-27b-tray.exe`
+and start `qjet-tray.exe`.
+
 ## Development switches
 
 All default to the faster setting. Except those marked static, they can be switched within one process with
@@ -617,9 +631,8 @@ All default to the faster setting. Except those marked static, they can be switc
 | --- | --- |
 | `Q27_PROFILE=1` | GPU time per operation, also inside CUDA graphs (`Engine.profile_dump()`) |
 | `Q27_GGUF=/path/model.gguf` | Experimental (static): take the text model's weights from a GGUF file of Qwen3.8-27B (llama.cpp's `qwen35` export, e.g. unsloth's `UD-Q4_K_XL`; block types Q4_0, Q4_1, Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS) instead of the model directory, whose `config.json`, `generation_config.json` and vision tower are still used. The GEMMs run on the blocks as they are, with q8_1 activations as llama.cpp's. With a draft model, an NVFP4 copy of the GGUF's `lm_head` is made at load for it (with the draft vocabulary, in load-time scratch only) |
-| `QWEN4_GGUF=/path/model-00001-of-00002.gguf` | `WEIGHTS=qwen4`: another GGUF of Qwen4-35B-A3B to serve (the first part of a split file; the n-gram table is the second part next to it, or `QWEN4_PLE_TABLE`). Default: unsloth's `UD-Q4_K_XL` at the pinned revision |
-| `QWEN4_MMPROJ=/path/mmproj.gguf` | `WEIGHTS=qwen4`: the mmproj GGUF of the vision tower (images and videos; `VISION`). Default: the `mmproj*.gguf` next to the model GGUF or in its parent directory (unsloth's `mmproj-BF16.gguf` at the repository's root) |
-| `QWEN4_PLE_TABLE=/path/table.gguf` | Experimental (`libqwen4.so`, Qwen4-35B-A3B from unsloth's GGUF, `WEIGHTS=qwen4`): the GGUF file of the n-gram embedding table (`per_layer_token_embd`, IQ4_NL), kept in pinned host memory. Default: the second file of the split model next to the first (`*-00002-of-00002.gguf`) |
+| `QWEN4_MMPROJ=/path/mmproj.gguf` | Qwen4-35B-A3B: the mmproj GGUF of the vision tower (images and videos; `VISION`). Default: the `mmproj*.gguf` next to the model GGUF or in its parent directory (unsloth's `mmproj-BF16.gguf` at the repository's root) |
+| `QWEN4_PLE_TABLE=/path/table.gguf` | Experimental (`libqwen4.so`, Qwen4-35B-A3B from a GGUF): the GGUF file of the n-gram embedding table (`per_layer_token_embd`, IQ4_NL), kept in pinned host memory. Default: the second file of the split model next to the first (`*-00002-of-00002.gguf`) |
 | `Q27_NO_GRAPH=1` / `QJET_NO_PDL=1` / `Q27_NO_SKINNY=1` | Disable CUDA graphs / programmatic dependent launch / the skinny GEMMs |
 | `QWEN4_NO_GRAPH=1` | `libqwen4.so`: run single-token steps, speculative verify blocks, their commits and the drafts without CUDA graphs |
 | `QWEN4_MTP_VOCAB=/path/ids.txt` | `libqwen4.so` with a drafter (`Engine(..., draft=...)`, comma-separated: unsloth's `mtp-*.gguf` or its directory, the directory of RadixArk's `Qwen4-35B-A3B-Dflash2`): the draft vocabulary of the MTP drafts and of the DFlash 2 candidates, token ids one per line (`tools/draft_vocab.py`); the drafts score only these rows of the lm_head (a draft outside it just gets rejected). `engine/python` sets `bench/draft-vocab/vocab-64k.txt` when unset; `none` for the full vocabulary |

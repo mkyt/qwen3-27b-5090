@@ -43,8 +43,8 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 import structured  # noqa: E402
 import worker  # noqa: E402
-from launch import (ENGINE_ENV_DEFAULTS, Launch, default_spec, env_settings, gguf_check, model_dir, set_engine_env,  # noqa: E402,F401
-                    template_of)
+from launch import (ENGINE_ENV_DEFAULTS, Launch, default_max_seqs, default_spec, env_settings, gguf_check, model_dir,  # noqa: E402,F401
+                    model_type, set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
@@ -770,10 +770,8 @@ class Server:
             return None
         with self.images_lock:
             if self._images is None:
-                # (Qwen4: the GGUF has no preprocessor_config.json; its image processor is Qwen3.8-27B's, read from the
-                # tokenizer's directory)
-                path = pathlib.Path(cfg["tokenizer"]).parent if cfg.get("weights") == "qwen4" else cfg["model"]
-                self._images = Images(path, int(os.environ.get("IMAGE_MAX_PIXELS", 4194304)),
+                # (the model directory: a GGUF of Qwen4-35B-A3B has its own, paths.gguf_model_dir)
+                self._images = Images(cfg.get("model_dir") or cfg["model"], int(os.environ.get("IMAGE_MAX_PIXELS", 4194304)),
                                       int(os.environ.get("IMAGE_TOKENS", 16384)))
             return self._images
 
@@ -784,7 +782,7 @@ class Server:
     @property
     def efforts(self):
         """The reasoning_effort values of the engine's model (chat.REASONING_EFFORT, QWEN4_EFFORT)."""
-        return QWEN4_EFFORT if self.engine.cfg.get("weights") == "qwen4" else REASONING_EFFORT
+        return QWEN4_EFFORT if self.engine.cfg.get("model_type") == "qwen4_moe" else REASONING_EFFORT
 
     def use_template_of(self, weights):
         """Renders prompts with the chat template of `weights` from here on (an engine start on them; their tokenizer
@@ -1782,7 +1780,7 @@ def main():
                          "FP8 GDN / attention projections; quasar: every linear in NVFP4; ORG/NAME[@REVISION] of a checkpoint; "
                          "a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT or a .gguf file); or a model directory")
     ap.add_argument("--max-seqs", type=int, default=int(env("MAX_SEQS") or 0),
-                    help="requests the engine can run at once (1..8; default 8, with --weights qwen4 4); fewer run "
+                    help="requests the engine can run at once (1..8; default 8, with Qwen4-35B-A3B 4); fewer run "
                          "while the KV pool is short")
     ap.add_argument("--min-seq-tps", type=float, default=float(env("MIN_SEQ_TPS", 0)),
                     help="start another request only if each one keeps this many tok/s (0: off)")
@@ -1801,7 +1799,11 @@ def main():
                          "request loads it again (0: off, the engine stays ready)")
     args = ap.parse_args()
     global MODEL_NAME
-    if args.weights == "qwen4" and not env("SERVED_MODEL_NAME"):
+    try:
+        qwen4 = model_type(args.weights) == "qwen4_moe"
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(f"WEIGHTS={args.weights}: {e}")
+    if qwen4 and not env("SERVED_MODEL_NAME"):
         MODEL_NAME = "qwen4-35b-a3b"
 
     from tokenizer import Tokenizer, fingerprint
@@ -1820,7 +1822,7 @@ def main():
             "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
     # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
     launch = Launch(base, dict(env_settings(), weights=args.weights, kv_dtype=args.kv_dtype, spec=args.spec,
-                               max_seqs=max(1, min(args.max_seqs or (4 if args.weights == "qwen4" else 8), 8)),
+                               max_seqs=max(1, min(args.max_seqs or default_max_seqs(args.weights), 8)),
                                max_tokens=args.max_tokens),
                     tokenizer=fingerprint(path))
     HUB.start()

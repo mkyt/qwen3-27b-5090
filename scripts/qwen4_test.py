@@ -15,8 +15,9 @@ Suites (--suites, comma-separated; default all):
 
     docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80]
 
-The weights are the pinned Qwen4-35B-A3B GGUF and both drafters (scripts/download_weights.py); the tokenizer (for the
-EOS checks) is the one the server uses.
+The weights are the tested Qwen4-35B-A3B GGUF (--model another) and both drafters: QWEN4_SPEC=mtp:3
+scripts/download_weights.py --weights unsloth/Qwen4-35B-A3B-GGUF@85a51187d937d87d799be9a10fa30732ee31432c:UD-Q4_K_XL
+also downloads the MTP GGUF. The tokenizer (for the EOS checks) is the one the server makes from the GGUF.
 """
 
 import argparse
@@ -495,14 +496,14 @@ def main():
     from q27lib import Engine
 
     model = args.model or str(paths.qwen4_model())
-    drafts = args.drafts or paths.qwen4_drafts()
+    drafts = args.drafts or paths.qwen4_drafts(model)
     if not drafts or "," not in drafts:
         sys.exit("both drafters are needed (the MTP GGUF and the DFlash 2 directory): scripts/download_weights.py")
     tokenizer = None
     try:
         from tokenizers import Tokenizer
-        tokenizer = Tokenizer.from_file(str(paths.qwen4_tokenizer()))
-    except (ImportError, FileNotFoundError, AttributeError) as e:
+        tokenizer = Tokenizer.from_file(str(paths.qwen4_tokenizer(model)))
+    except (ImportError, OSError, AttributeError) as e:
         print(f"no tokenizer ({e}): the EOS checks are skipped")
     eng = Engine(model, max_tokens=16384, prefill_chunk=1024, draft=drafts)
     print(f"parking areas {eng.park_slots}, lanes {eng.max_lanes}", flush=True)

@@ -70,7 +70,7 @@ def main():
     sysm = {"role": "system", "content": f"You are a helpful assistant. Session {random.getrandbits(48):012x}."}
     m1 = [sysm, {"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url("chart.png")}},
                                        {"type": "text", "text": q}]}]
-    r = chat(m1)
+    r = chat(m1, max_tokens=128)  # (Qwen4-35B-A3B may list every month before the answer)
     r.raise_for_status()
     a1 = r.json()["choices"][0]["message"]["content"]
     u1 = r.json()["usage"]

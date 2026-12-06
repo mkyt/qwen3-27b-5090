@@ -1,8 +1,11 @@
-# Qwen3.8-27B on one RTX 5090
+# QJet
 
-A single-purpose inference engine for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on one NVIDIA RTX 5090
+**Qwen3.8-27B on one RTX 5090.** QJet is a single-purpose inference engine for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on one NVIDIA RTX 5090
 (32 GB, SM120), written from scratch in C++ / CUDA with a small Python server in front. It serves OpenAI- and
 Anthropic-compatible APIs with images, so coding agents such as Claude Code and Codex can use it as their backend.
+It also serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (experimental) from a GGUF, with an engine
+of its own behind the same server: `WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`
+([docs/configuration.md](docs/configuration.md#qwen4-35b-a3b)). The numbers below are Qwen3.8-27B's.
 
 It is not a general engine: the kernels, the memory plan and the scheduler are written for this one model on this one
 GPU. That buys two things:
@@ -154,6 +157,16 @@ docker compose up -d serve    # replace the running container with one from the 
 docker compose logs -f serve  # wait for "engine ready", then Ctrl+C (the server keeps running)
 ```
 
+- **From a checkout of the name before v0.10.0 (qwen3-27b-5090):** the project was renamed QJet, and with it the
+  repository (GitHub forwards the old URL, so `git pull` keeps working), the image (`ghcr.io/mkyt/qjet`; the old name
+  still gets the same images for now), the compose project and the container (`qjet`). Remove the old container once,
+  before the commands above, or the new one cannot take the port. The weights in `./hf` stay.
+
+  ```bash
+  docker rm -f qwen3-27b-5090
+  git remote set-url origin https://github.com/mkyt/qjet  # optional: GitHub forwards the old URL
+  ```
+
 `scripts/serve.sh update` does the last three steps in one and returns once the server answers; the engine may still be
 loading then (`/health` turns 200 when it is ready). From Windows, run `serve.cmd update` the same way. Run `git pull`
 first in either case.
@@ -163,11 +176,11 @@ first in either case.
   Updating from a version before DSpine became the default draft: run `scripts/download-weights.sh` to add it (4.1 GB);
   until then the server keeps using DFlash2 and says so in its log.
 - **Which version is running:** this prints the commit of the image you have, to compare with the
-  [commits](https://github.com/mkyt/qwen3-27b-5090/commits/main). (The output is empty for an image built here with
+  [commits](https://github.com/mkyt/qjet/commits/main). (The output is empty for an image built here with
   `--build`.)
 
   ```bash
-  docker image inspect ghcr.io/mkyt/qwen3-27b-5090:latest --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+  docker image inspect ghcr.io/mkyt/qjet:latest --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
   ```
 
 - **Where the image comes from:** from v0.5.0, every image that GitHub Actions publishes carries a signed build
@@ -175,11 +188,11 @@ first in either case.
   the workflow and commit that built it):
 
   ```bash
-  gh attestation verify oci://ghcr.io/mkyt/qwen3-27b-5090:latest --repo mkyt/qwen3-27b-5090
+  gh attestation verify oci://ghcr.io/mkyt/qjet:latest --repo mkyt/qjet
   ```
 
 - **Going back to another version:** set `SERVE_TAG` to a release version or `sha-<commit>` (the
-  [package](https://github.com/mkyt/qwen3-27b-5090/pkgs/container/qwen3-27b-5090) lists them) on both commands. It only
+  [package](https://github.com/mkyt/qjet/pkgs/container/qjet) lists them) on both commands. It only
   applies to the command it is on, so a later `docker compose up -d serve` without it uses `latest` again.
 
   ```bash
@@ -191,27 +204,28 @@ first in either case.
   `docker image prune` deletes such images, including those of other projects, and asks first.
 
 The [Windows package](#windows-native) has no image: run `update.cmd` in its folder (from v0.3.1), which downloads the
-latest [release](https://github.com/mkyt/qwen3-27b-5090/releases), quits the tray app and replaces the program. The
+latest [release](https://github.com/mkyt/qjet/releases), quits the tray app and replaces the program. The
 settings and the weights stay ([docs/configuration.md](docs/configuration.md#updating), also by hand).
 
 ### Windows (native)
 
 The same engine and server also run on Windows itself, without WSL2 or Docker, and as fast: decode measured
 326.6 / 1,393 tok/s (one / eight requests) natively against 325.4 / 1,386 under WSL2 on the same day, and the output
-is bit-identical to Linux on the golden set. The package, `qwen3-27b-5090-<version>-windows-x64.zip` (28 MB,
-attached to the [releases](https://github.com/mkyt/qwen3-27b-5090/releases) from the first versioned one;
-`scripts/windows/package.ps1` builds it from a checkout), holds `q27.dll`, the embeddable Python from python.org with the server's packages, and
-the tray app `qwen3-27b-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
+is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (60 MB,
+attached to the [releases](https://github.com/mkyt/qjet/releases) from the first versioned one;
+`scripts/windows/package.ps1` builds it from a checkout), holds `q27.dll` and `qwen4.dll` (Qwen4-35B-A3B: `WEIGHTS` in
+`settings.ini`, see `settings.example.ini`), the embeddable Python from python.org with the server's packages, and
+the tray app `qjet-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
 
-Unzip it anywhere and run `qwen3-27b-tray.exe`: an icon appears in the notification area, its color and tooltip show
+Unzip it anywhere and run `qjet-tray.exe`: an icon appears in the notification area, its color and tooltip show
 the state, and its menu starts and stops the server, changes its settings, opens the stats page and the log, and sets
 the start at logon. The
 server then takes no VRAM until the first request and frees it after 30 minutes without one
 ([docs/configuration.md](docs/configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or, from v0.5.0, check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
-qwen3-27b-5090-v0.5.0-windows-x64.zip --repo mkyt/qwen3-27b-5090` (also for `qwen3-27b-tray.exe` and
-`app\engine\build\q27.dll` in it).
+qjet-v0.10.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
+`app\engine\build\q27.dll` and `qwen4.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
 the weights (23 GB, into the folder; an interrupted download resumes), then the server listens on http://127.0.0.1:8000
@@ -299,7 +313,7 @@ to change it. The most useful ones:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MAX_TOKENS` | 262144 | Context limit of one request |
-| `MAX_SEQS` | 8 (4 with `WEIGHTS=qwen4`) | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
+| `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
 | `KV_DTYPE` | `nvfp4` | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` |
 | `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF named as llama.cpp names it (experimental: `ORG/NAME:QUANT` or a `.gguf` file, [GGUF files](docs/configuration.md#gguf-files); unsloth's `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` is closer to the BF16 original, prefill about 0.35 times and decode about 0.85 times as fast, [benchmarks](docs/benchmarks.md#gguf-weights-experimental)), another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
 | `SPEC` | `dspine` | `dspine`, `dflash2` or `none` |
@@ -408,7 +422,7 @@ scripts/      weight download, end-to-end tests, benchmarks, quality evaluations
 windows/tray/ the tray app of the Windows package (Win32, C++)
 tools/        memory plan / roofline calculator, draft vocabulary builder
 micro/        microbenchmarks of the GPU (bandwidth, MMA peaks, PCIe)
-Dockerfile    the serving image (libq27.so, the server and three Python packages; 180 MB, ghcr.io/mkyt/qwen3-27b-5090)
+Dockerfile    the serving image (libq27.so, the server and three Python packages; 180 MB, ghcr.io/mkyt/qjet)
 dev/          the development image (CUDA, PyTorch for the reference and the tests)
 bench/        golden prompts, draft vocabulary, test images
 docs/         architecture, decisions, configuration, benchmarks

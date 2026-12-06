@@ -1,5 +1,5 @@
 <#
-Builds the Windows package dist\qwen3-27b-5090-<version>-windows-x64.zip: q27.dll, the embeddable Python (python.org) with the
+Builds the Windows package dist\qjet-<version>-windows-x64.zip: q27.dll and qwen4.dll, the embeddable Python (python.org) with the
 server's packages, the server, the tray app (windows\tray), start.cmd and update.cmd (scripts\windows). Like the serving image, it holds no compiler,
 CUDA toolkit or PyTorch: the GPU driver is the only requirement. The version in the zip's name is that of
 `git describe --tags --match v*` (v0.3.0 on a tag, v0.3.0-3-g6767c0c after it) unless -Version gives one; the folder
@@ -18,7 +18,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
-$name = "qwen3-27b-5090-windows-x64"
+$name = "qjet-windows-x64"
 if (-not $Version) {
   $Version = git describe --tags --match "v*" --always
   if ($LASTEXITCODE -or -not $Version) { throw "git describe failed (give -Version)" }
@@ -27,10 +27,10 @@ $dst = Join-Path $Out $name
 $ver = $PythonVersion.Split(".")
 $tag = $ver[0] + $ver[1]
 
-# The engine, where q27lib looks for it (engine\build\q27.dll)
+# The engines, where q27lib looks for them (engine\build\q27.dll: Qwen3.8-27B, qwen4.dll: Qwen4-35B-A3B)
 cmake -S engine -B engine\build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE) { throw "cmake configure failed" }
-cmake --build engine\build --target q27
+cmake --build engine\build --target q27 qwen4
 if ($LASTEXITCODE) { throw "cmake build failed" }
 
 # The tray app
@@ -56,7 +56,7 @@ $site = Join-Path $dst "python\Lib\site-packages"
   --implementation cp --python-version "$($ver[0]).$($ver[1])" --target $site -r frontend\requirements.txt
 if ($LASTEXITCODE) { throw "pip install failed" }
 
-# The server: what the serving image copies (Dockerfile), the weight download and q27.dll
+# The server: what the serving image copies (Dockerfile), the weight download and the engine libraries
 $app = Join-Path $dst "app"
 foreach ($d in "bench\draft-vocab", "engine\python", "frontend") {
   New-Item -ItemType Directory -Force (Split-Path (Join-Path $app $d)) | Out-Null
@@ -66,19 +66,19 @@ Remove-Item -Recurse -Force (Join-Path $app "frontend\tests")
 New-Item -ItemType Directory -Force "$app\reference\qwen27b", "$app\scripts", "$app\engine\build" | Out-Null
 foreach ($f in "__init__.py", "paths.py", "ggufmeta.py", "image_tokens.py") { Copy-Item "reference\qwen27b\$f" "$app\reference\qwen27b\" }
 Copy-Item scripts\download_weights.py, scripts\windows\start_package.py, scripts\windows\update.ps1 "$app\scripts\"
-Copy-Item engine\build\q27.dll "$app\engine\build\"
+Copy-Item engine\build\q27.dll, engine\build\qwen4.dll "$app\engine\build\"
 Set-Content -Encoding ascii -NoNewline -Path (Join-Path $app "VERSION") -Value $Version  # (update.ps1 compares it with the release)
 Get-ChildItem -Recurse -Directory -Filter __pycache__ $app | Remove-Item -Recurse -Force
 Copy-Item LICENSE $dst
-# (the notices of the code compiled into q27.dll: libwebm's mkvparser, BSD; NVIDIA's NVDEC headers, MIT)
+# (the notices of the code compiled into the engine libraries: libwebm's mkvparser, BSD; NVIDIA's NVDEC headers, MIT)
 New-Item -ItemType Directory -Force "$dst\licenses" | Out-Null
 Copy-Item engine\src\third_party\libwebm\LICENSE.TXT "$dst\licenses\libwebm-LICENSE.txt"
 Copy-Item engine\src\third_party\libwebm\PATENTS.TXT "$dst\licenses\libwebm-PATENTS.txt"
 Copy-Item engine\src\third_party\nvcodec\LICENSE.txt "$dst\licenses\nv-codec-headers-LICENSE.txt"
 Copy-Item scripts\windows\start.cmd, scripts\windows\update.cmd, scripts\windows\settings.example.ini $dst
-Copy-Item windows\tray\build\qwen3-27b-tray.exe $dst
+Copy-Item windows\tray\build\qjet-tray.exe $dst
 
-$zip = Join-Path $Out "qwen3-27b-5090-$Version-windows-x64.zip"
+$zip = Join-Path $Out "qjet-$Version-windows-x64.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 # (Windows' bsdtar, by its path: Git's GNU tar may come first in PATH and makes no zip. A zip with forward
 # slashes, unlike Compress-Archive in PowerShell 5.1.)

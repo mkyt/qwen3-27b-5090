@@ -12,9 +12,12 @@ hundred KB) go through the engine's own checks (q27_plan, no GPU), so an unsuppo
 after 20 GB; the check needs the engine library (QJET_LIB), and is skipped without it.
 
 A GGUF is named as llama.cpp's -hf names it: ORG/NAME[@REVISION]:QUANT (ORG/NAME alone, for a repository of GGUF files:
-Q4_K_M, or its only model file). One file is downloaded, with gdnfp4 (config.json, the tokenizer and the vision tower
-the server takes with a GGUF); before that, its header (a few MB) is checked: Qwen3.8-27B's text model (llama.cpp's
-qwen35), block types the engine runs, and the model's vocabulary.
+Q4_K_M, or its only model file). Before a download its header (a few MB) is checked, and says which model it is:
+  - Qwen3.8-27B's text model (llama.cpp's qwen35): one file, with gdnfp4 (config.json, the tokenizer and the vision
+    tower the server takes with a GGUF) and the draft of SPEC; block types the engine runs, and the model's vocabulary.
+  - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table, IQ4_NL), the repository's mmproj GGUF
+    (the vision tower; not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D, and the
+    DFlash 2 drafter (paths.QWEN4_DFLASH2) unless SPEC=none. The tokenizer comes from the GGUF.
 
 huggingface_hub under WSL with a 9p mount of a Windows drive leaves links (LX symlinks) that Windows programs cannot
 read. --fix-links, on Windows, replaces the links of the model's repositories with hard links to the same
@@ -57,7 +60,7 @@ SERVER_FILES = ("config.json", "generation_config.json", "tokenizer.json", "toke
 
 
 def request(url, headers=None):
-    h = {"User-Agent": "qwen3-27b-5090-download"}
+    h = {"User-Agent": "qjet-download"}
     if os.environ.get("HF_TOKEN"):
         h["Authorization"] = f"Bearer {os.environ['HF_TOKEN']}"
     return urllib.request.Request(url, headers={**h, **(headers or {})})
@@ -120,8 +123,8 @@ def check_remote(repo, rev, files):
     return None
 
 
-def check_gguf(repo, rev, path):
-    """None if the server runs this GGUF file of a repository (its header, read with ranged requests), else why not."""
+def remote_header(repo, rev, path):
+    """(metadata, tensors) of a GGUF file of a repository, read with ranged requests."""
     url = f"{HF}/{repo}/resolve/{rev}/{urllib.parse.quote(path)}"
     buf, pos = bytearray(), 0
 
@@ -137,10 +140,21 @@ def check_gguf(repo, rev, path):
         pos += len(out)
         return out
 
-    try:
-        kv, tensors = ggufmeta.read_header(read)
-    except (ValueError, KeyError, struct.error) as e:
-        return f"{path}: {e}"
+    return ggufmeta.read_header(read)
+
+
+def gguf_header(repo, rev, path, local):
+    """(metadata, tensors) of a GGUF file: the downloaded one, else from the repository."""
+    if local.is_file():
+        try:
+            return ggufmeta.header(local)
+        except (ValueError, KeyError, struct.error):
+            pass  # (a partial file)
+    return remote_header(repo, rev, path)
+
+
+def check_gguf(kv, tensors):
+    """None if the server runs a GGUF file of Qwen3.8-27B with this header, else why not."""
     why = ggufmeta.check(kv, tensors)
     if why:
         return why
@@ -151,7 +165,7 @@ def check_gguf(repo, rev, path):
     if not ggufmeta.same_vocabulary(kv, tok):
         return "another vocabulary than Qwen3.8-27B's (tokenizer.ggml.tokens / merges)"
     if not kv.get("tokenizer.chat_template"):
-        print(f"  {path} has no chat template: the server will use gdnfp4's", flush=True)
+        print("  the GGUF has no chat template: the server will use gdnfp4's", flush=True)
     return None
 
 
@@ -255,7 +269,7 @@ def fix_links():
         sys.exit("--fix-links is for Windows, which tells the links it cannot read from those it can")
     fixed, failed = 0, []
     for base in sorted(paths.HF_HUB.glob("models--*--*")):
-        if "qwen3.8-27b" not in base.name.lower():
+        if not any(w in base.name.lower() for w in paths.MODEL_WORDS):
             continue
         for path in base.glob("snapshots/*/**/*"):
             if getattr(os.lstat(path), "st_reparse_tag", 0) != IO_REPARSE_TAG_LX_SYMLINK:
@@ -277,6 +291,7 @@ def main():
                     help="without the draft of SPEC (DSpine by default; speculative decoding off: SPEC=none)")
     ap.add_argument("--no-check", action="store_true", help="download a repository without the engine's check")
     ap.add_argument("--jobs", type=int, default=4, help="files downloaded at once")
+    ap.add_argument("--dry-run", action="store_true", help="check and list the files to download, download none")
     ap.add_argument("--also", action="append", default=[], metavar="WEIGHTS",
                     help="another checkpoint to download: nvidia, quasar, bf16, ORG/NAME[@REVISION][:QUANT] (repeatable)")
     ap.add_argument("--fix-links", action="store_true", help="on Windows: the model's LX symlinks as hard links to their blobs")
@@ -287,27 +302,49 @@ def main():
         return
 
     pins = []
+    draft27 = (*paths.DRAFTS.get(os.environ.get("SPEC") or "dspine", paths.DSPINE), None, None)
+    vision = os.environ.get("VISION") != "off"
+    mtp = (os.environ.get("QWEN4_SPEC") or "").startswith("mtp")
+
+    def add(*new):
+        pins.extend(p for p in new if p not in pins)
+
+    def needs(model, main):
+        """The checkpoints a GGUF of `model` (ggufmeta.ARCHS) is served with, besides its own files."""
+        if model == "qwen4_moe":
+            if main and not args.no_draft:
+                add((*paths.QWEN4_DFLASH2, None, None))
+        else:
+            add((*paths.GDNFP4, None, None))
+            if main and not args.no_draft:
+                add(draft27)
+
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         spec = ggufmeta.parse(w)
+        main = opt == "--weights"
         if w in PROFILE_PINS or w == "bf16":
-            new = [(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in PROFILE_PINS.get(w, [paths.BF16])]
-        elif spec and spec[0] == "repo":  # (a GGUF: one file, and gdnfp4 for the rest)
-            new = [(*paths.GDNFP4, None, None), (spec[1], spec[2] or "main", "gguf", spec[3])]
+            add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in PROFILE_PINS.get(w, [paths.BF16])])
+            if main and not args.no_draft:
+                add(draft27)
+        elif spec and spec[0] == "repo":  # (a GGUF: its header says what else, needs())
+            add((spec[1], spec[2] or "main", "gguf-main" if main else "gguf", spec[3]))
         elif spec:  # (a local .gguf file)
             if not spec[1].is_file():
                 sys.exit(f"{opt}: {w}: no such file")
-            new = [(*paths.GDNFP4, None, None)]
+            try:
+                needs(ggufmeta.model_type(ggufmeta.header(spec[1])[0]), main)
+            except (OSError, ValueError, KeyError) as e:
+                sys.exit(f"{opt}: {w}: {e}")
         elif repo := paths.hf_repo(w):
-            new = [(repo[0], repo[1] or "main", "check", None)]
+            add((repo[0], repo[1] or "main", "check-main" if main else "check", None))
         else:
             sys.exit(f"{opt}: a profile ({', '.join(PROFILE_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
                      f"not {w!r}")
-        pins += [p for p in new if p not in pins]
-    if not args.no_draft:
-        pins.append((*paths.DRAFTS.get(os.environ.get("SPEC") or "dspine", paths.DSPINE), None, None))
 
     todo, total = [], 0
-    for repo, rev, check, only in pins:
+    for repo, rev, check, only in pins:  # (needs() adds to pins while this runs)
+        main = bool(check) and check.endswith("-main")
+        check = check and check.removesuffix("-main")
         base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
         try:
             commit = commit_of(repo, rev)
@@ -320,28 +357,51 @@ def main():
             print(f"{repo}: cannot reach {HF} ({e}); using {snap}", flush=True)
             continue
         names = [p for p, _, _ in listing]
+        snap = base / "snapshots" / commit
         if check == "check" and "config.json" not in names and ggufmeta.model_files(names):
             check = "gguf"  # (ORG/NAME of a repository of GGUF files: llama.cpp's default file)
-            if (*paths.GDNFP4, None, None) not in pins:
-                pins.append((*paths.GDNFP4, None, None))
+        elif check == "check" and main and not args.no_draft:
+            add(draft27)
+        gguf_ok = False
         if check == "gguf":
             try:
                 only = ggufmeta.pick(names, only)
-            except ValueError as e:
+                kv, tensors = gguf_header(repo, commit, only, snap / only)
+            except (OSError, ValueError, KeyError, struct.error) as e:
                 sys.exit(f"{repo}@{commit[:7]}: {e}")
-            listing = [f for f in listing if f[0] == only]
-        snap = base / "snapshots" / commit
+            model = ggufmeta.model_type(kv)
+            wanted = ggufmeta.parts(only)
+            if model == "qwen4_moe":
+                wanted += ggufmeta.companions(names, only, mmproj=vision, mtp=mtp)
+            needs(model, main)
+            missing_names = [p for p in wanted if p not in names]
+            if missing_names:
+                sys.exit(f"{repo}@{commit[:7]}: {', '.join(missing_names)} not in the repository")
+            listing = [f for f in listing if f[0] in wanted]
+            if not args.no_check:
+                why = check_gguf(kv, tensors) if model != "qwen4_moe" else ggufmeta.check(kv, tensors)
+                if not why and model == "qwen4_moe":
+                    table = wanted[1]
+                    why = ggufmeta.check_table(gguf_header(repo, commit, table, snap / table)[1])
+                if why:
+                    sys.exit(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")
+                gguf_ok = True
         missing = [(p, s, h) for p, s, h in listing if not ((snap / p).is_file() and (snap / p).stat().st_size == s)]
-        if check == "gguf" and missing and not args.no_check:
-            why = check_gguf(repo, commit, only)
-            if why:
-                sys.exit(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")
-            print(f"{repo}@{commit[:7]}/{only}: the server takes it", flush=True)
-        elif check and missing and not args.no_check:
+        links = [p for p, _, _ in missing if os.path.lexists(snap / p) and not (snap / p).exists()]
+        if links and os.name == "nt":  # (huggingface_hub under WSL: links Windows cannot follow; the files are there)
+            sys.exit(f"{repo}@{commit[:7]}: {', '.join(links)} are links Windows cannot read; "
+                     "scripts/download_weights.py --fix-links makes them readable without downloading them again")
+        if gguf_ok and missing:
+            print(f"{repo}@{commit[:7]}/{only}: the server takes it ({ggufmeta.MODEL_NAMES.get(model, model)})", flush=True)
+        elif check == "check" and missing and not args.no_check:
             why = check_remote(repo, commit, listing)
             if why and not why.startswith("skipped"):
                 sys.exit(f"{repo}@{commit[:7]} cannot be served: {why}")
             print(f"{repo}@{commit[:7]}: " + (why or "the engine accepts it"), flush=True)
+        if args.dry_run:
+            print(f"{repo}@{commit[:7]}: would download {len(missing)} files ({sum(s for _, s, _ in missing) / 1e9:.2f} GB): "
+                  + ", ".join(p for p, _, _ in missing), flush=True)
+            continue
         if rev != commit:  # (the branch or tag, for paths.repo_snapshot)
             (base / "refs").mkdir(parents=True, exist_ok=True)
             (base / "refs" / rev).write_text(commit, encoding="utf-8")
@@ -351,6 +411,9 @@ def main():
             todo.append((repo, commit, p, s, h, snap / p))
             part = snap / (p + ".incomplete")
             total += s - (part.stat().st_size if part.exists() else 0)
+    if args.dry_run:
+        print("dry run: nothing downloaded")
+        return
     if not todo:
         print("all checkpoints are present")
         return
