@@ -140,6 +140,24 @@ cache, the same scripts and settings as above
 Decode reads 1.3 GiB more weights per step (0.85 times without speculation); prefill and the batched verify steps run
 int8 tensor cores at half the FP4 rate with a scale multiply-add per 32 values (prefill about 0.35 times).
 
+#### Smaller files
+
+Measured on 2026-12-06 on `78db528` the same way (DSpine, NVFP4 KV cache). The `UD-Q4_K_XL` column repeats the
+2026-11-24 runs above. Results: [results/](results/) `20261206-*-ud-q4-k-m-*.json` and `20261206-*-ud-iq3-xxs-*.json`.
+
+| | `UD-Q4_K_XL` | `UD-Q4_K_M` | `UD-IQ3_XXS` |
+| --- | ---: | ---: | ---: |
+| Decode, one request, code / JSON / prose (tok/s, median) | 380 / 552 / 213 | 360 / 568 / 232 | 368 / 652 / 226 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s) | 251–252 / 713–738 / 982–997 | 284–285 / 726–754 / 1,010–1,031 | 267 / 731–733 / 1,010–1,018 |
+| Prefill at 19K / 73K / 194K (tok/s) | 4,008 / 3,633 / 2,984 | 4,233 / 3,839 / 3,139 | 3,573 / 3,285 / 2,786 |
+| Time to first token, 19K / 73K / 194K | 4.74 / 20.1 / 65.0 s | 4.49 / 19.0 / 61.8 s | 5.32 / 22.2 / 69.6 s |
+| Decode without speculation at 19K / 73K / 194K (tok/s) | 79.8 / 74.9 / 67.2 | 85.0 / 80.3 / 71.1 | 94.5 / 87.7 / 76.8 |
+| KV pool (tokens) | 521,600 | 583,616 | 864,512 |
+| GSM8K (300 fixed questions) | 95.7% | 96.0% | 94.0% |
+| Golden vs the BF16 original, KV bf16: top-1 / KL | 96.0% / 0.0071 | 95.2% / 0.0103 | 85.6% / 0.0902 |
+
+With 300 questions the GSM8K differences are within sampling noise; the golden comparison separates the files.
+
 ### Reproduce
 
 ```bash

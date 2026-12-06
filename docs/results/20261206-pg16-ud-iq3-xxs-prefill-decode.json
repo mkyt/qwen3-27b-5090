@@ -1,0 +1,45 @@
+{
+ "weights": "unsloth/Qwen3.8-27B-GGUF@4af51b3542f775b0a8e4b310bfb3f17e01c306c9:UD-IQ3_XXS",
+ "kv_dtype": "nvfp4",
+ "tokens": 64,
+ "sampling": [
+  0.0,
+  20,
+  0.95
+ ],
+ "rows": [
+  {
+   "ctx": 19000,
+   "prefill_tok_s": 3572.9,
+   "prefill_s": [
+    5.318,
+    5.349
+   ],
+   "decode_ms": 10.588,
+   "decode_tok_s": 94.45,
+   "decode_ms_p90": 10.684
+  },
+  {
+   "ctx": 73000,
+   "prefill_tok_s": 3284.8,
+   "prefill_s": [
+    22.224,
+    22.264
+   ],
+   "decode_ms": 11.406,
+   "decode_tok_s": 87.67,
+   "decode_ms_p90": 11.52
+  },
+  {
+   "ctx": 194000,
+   "prefill_tok_s": 2786.3,
+   "prefill_s": [
+    69.659,
+    69.625
+   ],
+   "decode_ms": 13.018,
+   "decode_tok_s": 76.81,
+   "decode_ms_p90": 13.079
+  }
+ ]
+}

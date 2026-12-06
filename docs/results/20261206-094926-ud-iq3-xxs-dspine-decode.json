@@ -1,0 +1,126 @@
+{
+  "label": "ud-iq3-xxs-dspine",
+  "model": "qwen3.8-27b",
+  "started": "2026-12-06T09:48:59.516465",
+  "args": {
+    "base_url": "http://127.0.0.1:8100",
+    "label": "ud-iq3-xxs-dspine",
+    "scenarios": "decode",
+    "seed": 0,
+    "thinking": false,
+    "decode_reps": 3,
+    "decode_max_tokens": 1024,
+    "agent_sessions": "1,4",
+    "agent_turns": 8,
+    "agent_max_tokens": 512,
+    "system_tokens": 4000,
+    "tools": 20,
+    "tool_output_min": 800,
+    "tool_output_max": 3000,
+    "longctx_tokens": "32000,120000",
+    "longctx_max_tokens": 256,
+    "extra_body": "{}"
+  },
+  "results": {
+    "decode": {
+      "rows": [
+        {
+          "prompt": "code",
+          "rep": 0,
+          "completion_tokens": 1024,
+          "ttft": 0.044,
+          "decode_tps": 367.51
+        },
+        {
+          "prompt": "code",
+          "rep": 1,
+          "completion_tokens": 1024,
+          "ttft": 0.033,
+          "decode_tps": 316.42
+        },
+        {
+          "prompt": "code",
+          "rep": 2,
+          "completion_tokens": 1024,
+          "ttft": 0.033,
+          "decode_tps": 468.25
+        },
+        {
+          "prompt": "json",
+          "rep": 0,
+          "completion_tokens": 1024,
+          "ttft": 0.034,
+          "decode_tps": 693.0
+        },
+        {
+          "prompt": "json",
+          "rep": 1,
+          "completion_tokens": 1024,
+          "ttft": 0.033,
+          "decode_tps": 652.1
+        },
+        {
+          "prompt": "json",
+          "rep": 2,
+          "completion_tokens": 1024,
+          "ttft": 0.033,
+          "decode_tps": 605.44
+        },
+        {
+          "prompt": "prose",
+          "rep": 0,
+          "completion_tokens": 1024,
+          "ttft": 0.03,
+          "decode_tps": 236.29
+        },
+        {
+          "prompt": "prose",
+          "rep": 1,
+          "completion_tokens": 1024,
+          "ttft": 0.028,
+          "decode_tps": 214.97
+        },
+        {
+          "prompt": "prose",
+          "rep": 2,
+          "completion_tokens": 1024,
+          "ttft": 0.028,
+          "decode_tps": 225.57
+        }
+      ],
+      "decode_tps": {
+        "mean": 419.95,
+        "p50": 367.51,
+        "min": 214.97,
+        "max": 693.0
+      },
+      "per_prompt_tps": {
+        "code": {
+          "mean": 384.06,
+          "p50": 367.51,
+          "min": 316.42,
+          "max": 468.25
+        },
+        "json": {
+          "mean": 650.18,
+          "p50": 652.1,
+          "min": 605.44,
+          "max": 693.0
+        },
+        "prose": {
+          "mean": 225.61,
+          "p50": 225.57,
+          "min": 214.97,
+          "max": 236.29
+        }
+      },
+      "prefix_cache_hit_rate": 0.0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_queries": 357,
+      "prefix_cache_reusable": 241,
+      "prefix_cache_hit_of_reusable": 0.0,
+      "spec_mean_accept_len": 4.974,
+      "spec_draft_acceptance": null
+    }
+  }
+}
