@@ -144,6 +144,8 @@ void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float*
                     int sgld, const float* lo, int ld, int T, cudaStream_t s);
 
 // ---- DFlash 2 drafter (Qwen4DFlash2; rows [T][2048], T a multiple of the block of 8 for the convolutions)
+// rms_rows with one weight row (another order of the sums: the drafter's only; float4 rows when D is 1024 N <= 8192).
+void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s);
 // The 2-tap dynamic convolution: v[n] = c0 h[n] + c1 h[n - 1] (no second term on a block's first row), c_tap[d] =
 // base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v).
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
@@ -168,5 +170,14 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
 // projection), then the walk -> out [7].
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
                const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s);
+
+// ---- speculative sampling
+// Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'), point-mass proposals: row r's
+// target distribution is the sampler's over its sorted top-K logits tv / ti [D + 1][K] (temperature > 0, min_p,
+// top-p); draft r is accepted with probability p_r(draft r), else the token comes from p_r without it and the step
+// ends; after D accepts the bonus token comes from p_D. out[0] = tokens n, out[1..n] the tokens. Uniforms: counter-based
+// on (seed, step).
+void spec_chain_accept(const float* tv, const int32_t* ti, int K, const int32_t* drafts, int D, float temperature,
+                       float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out, cudaStream_t s);
 
 }  // namespace q27::qw4

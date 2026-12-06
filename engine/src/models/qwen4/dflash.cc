@@ -212,7 +212,7 @@ void Qwen4Model::df_tap(int i, int T) {
 void Qwen4Model::df_ctx(int n) {
   if (n <= 0) return;
   df_mm(df_fc_, df_taps_, DF::kCtxIn, n, df_ctx_);
-  qw4::rms_rows(df_ctx_, kD, n, kD, df_hnorm_, 1, DF::kEps, df_ctx_, s_);
+  qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, s_);
   constexpr int KV = DF::kLayers * DF::kKv;
   df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_);
   const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
@@ -233,7 +233,7 @@ void Qwen4Model::df_draft_body() {
     const DfLayer& L = df_l_[l];
     float *rk = df_ring_k_ + l * ring, *rv = df_ring_v_ + l * ring;
     // attention between the two halves of its convolution (coefficients from the normed input)
-    qw4::rms_rows(df_x_, kD, B, kD, L.in_norm, 1, DF::kEps, df_hn_, s_);
+    qw4::df_rms_rows(df_x_, kD, B, kD, L.in_norm, DF::kEps, df_hn_, s_);
     qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
     qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, B, df_hc_, false, s_);
     df_mm(L.qkv, df_hc_, kD, B, df_qkv_);
@@ -243,7 +243,7 @@ void Qwen4Model::df_draft_body() {
     df_mm(L.o, df_ao_, AQ, B, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, B, df_x_, true, s_);
     // the MLP, likewise
-    qw4::rms_rows(df_x_, kD, B, kD, L.post_norm, 1, DF::kEps, df_hn_, s_);
+    qw4::df_rms_rows(df_x_, kD, B, kD, L.post_norm, DF::kEps, df_hn_, s_);
     qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
     qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, B, df_hc_, false, s_);
     df_mm(L.gate_up, df_hc_, kD, B, df_gu_);
@@ -252,7 +252,7 @@ void Qwen4Model::df_draft_body() {
     qw4::df_conv(df_y_, df_coef_, 1, L.mlp_base, B, df_x_, true, s_);
   }
   // rows 1..7: the final norm, the lm_head's top-16, the selector's projection and walk
-  qw4::rms_rows(df_x_ + kD, kD, ND, kD, df_norm_, 1, DF::kEps, df_hn_, s_);
+  qw4::df_rms_rows(df_x_ + kD, kD, ND, kD, df_norm_, DF::kEps, df_hn_, s_);
   quant(df_hn_, kD, ND, kD);
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
   mm(head, ND, logits_);
@@ -262,13 +262,17 @@ void Qwen4Model::df_draft_body() {
   qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, df_lat_, df_out_, s_);
 }
 
-void Qwen4Model::dflash_draft(int32_t anchor, int32_t* drafts) {
+void Qwen4Model::dflash_draft_launch(int32_t anchor) {
   Q27_CHECK(dflash_, "dflash_draft: no DFlash 2 drafter loaded");
   Q27_CHECK(anchor >= 0 && anchor < M::kVocab, "dflash_draft: token id out of range");
   Q27_CHECK(pos_ + DF::kBlock <= max_tokens_, "dflash_draft: no room for a block within max_tokens");
   drop_pending();
   h_io_[0] = anchor;
   graph_run(dgraphs_, 0, [&] { df_draft_body(); });
+}
+
+void Qwen4Model::dflash_draft(int32_t anchor, int32_t* drafts) {
+  dflash_draft_launch(anchor);
   Q27_CUDA(cudaMemcpyAsync(io_ti(), df_out_, DF::kDraft * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));
   memcpy(drafts, io_ti(), DF::kDraft * 4);

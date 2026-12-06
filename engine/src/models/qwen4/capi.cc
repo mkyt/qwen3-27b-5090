@@ -88,6 +88,40 @@ int q27_dflash_draft(void* m, int anchor, int32_t* drafts) {
   return guard([&] { static_cast<Qwen4Model*>(m)->dflash_draft(anchor, drafts); });
 }
 
+// Speculative decoding (Qwen4Model::spec_begin / spec_step), libq27.so's signature: greedy or sampling (temperature,
+// top_k, top_p, min_p, seed) so far; penalties, logprobs, masks, until and bias must be off; uniform is unused (the
+// first token's uniform comes from the seed); ignore_eos: the steps do not stop at an end-of-sequence id either way,
+// the caller stops.
+int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
+                   float uniform, int max_new, float min_p, float presence, float frequency, int logprobs,
+                   int32_t* out, int masked, int until, int biased, int ignore_eos) {
+  return guard([&] {
+    (void)uniform, (void)ignore_eos;
+    Q27_CHECK(presence == 0.f && frequency == 0.f && logprobs < 0 && !masked && until < 0 && !biased,
+              "qwen4: spec_begin without penalties, logprobs, masks, until or bias so far");
+    *out = static_cast<Qwen4Model*>(m)->spec_begin(ids, n, temperature, top_k, top_p, min_p, seed, max_new);
+  });
+}
+
+// out[16]: the step's tokens; returns their count.
+int q27_spec_step(void* m, int32_t* out) {
+  int n = -1;
+  if (int rc = guard([&] { n = static_cast<Qwen4Model*>(m)->spec_step(out); }); rc != 0) return rc;
+  return n;
+}
+
+// ahead 0: do not launch the next step before returning.
+int q27_spec_step2(void* m, int32_t* out, int ahead) {
+  int n = -1;
+  if (int rc = guard([&] { n = static_cast<Qwen4Model*>(m)->spec_step(out, ahead != 0); }); rc != 0) return rc;
+  return n;
+}
+
+// The drafter of the next steps (Qwen4 only, Qwen4Model::spec_set_drafter): kind 0 none, 1 MTP, 2 DFlash 2; D drafts.
+int q27_spec_set_drafter(void* m, int kind, int D) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->spec_set_drafter(kind, D); });
+}
+
 // The drafters loaded: bit 0 the MTP, bit 1 DFlash 2.
 int q27_has_draft(void* m) {
   auto* model = static_cast<Qwen4Model*>(m);

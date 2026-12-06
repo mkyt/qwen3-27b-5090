@@ -79,6 +79,22 @@ class Qwen4Model {
   bool has_dflash() const { return dflash_; }
   void dflash_draft(int32_t anchor, int32_t* drafts);
 
+  // Speculative decoding in one call per step (spec.cc). spec_begin runs the prompt at pos() (as forward_topk) and
+  // returns the first token; each spec_step drafts the D tokens after the last returned one with the drafter of
+  // spec_set_drafter, verifies them, keeps the accepted ones and returns them with the target's next token (out[1..D +
+  // 1], returns the count). Greedy (temperature 0) so far: the output is the same as plain decode's. A step syncs
+  // with the host once (the verify's result); with `ahead` the next step (commit, draft, verify) is launched before
+  // spec_step returns, so the caller's time between steps overlaps the device's. max_new > 0: the steps output at
+  // most max_new tokens in all (the first token included). Any other call drops a step launched ahead.
+  enum Drafter { kNoDraft = 0, kMtp = 1, kDFlash = 2 };
+  // kind kNoDraft: plain decode steps (verify of one token); D: 1..3 MTP (more: allowed, long chains rarely pay),
+  // 1..7 DFlash 2. Default: DFlash 2 with D 7 when loaded, else the MTP with D 3; QWEN4_SPEC ("dflash:7", "mtp:2",
+  // "none") overrides it at load.
+  void spec_set_drafter(int kind, int D);
+  int32_t spec_begin(const int32_t* ids, int n, float temperature, int top_k, float top_p, float min_p, uint64_t seed,
+                     int max_new);
+  int spec_step(int32_t* out, bool ahead = true);
+
  private:
   struct Layer {
     const float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;
@@ -134,7 +150,15 @@ class Qwen4Model {
   void run(int T);                          // forward's device work (ids_d_ in place; advances pos_d_ only)
   void decode_body(int k);
   bool decode_graph(int32_t id, int k, int32_t* ti, float* tl);
-  void verify_body(int k, int topk);
+  // src: where the verify block's tokens come from: 0 the host (h_io_), 1 / 2 the token in h_io_[0] and then the MTP's
+  // / DFlash 2's drafts (device).
+  // sk > 0: the rows' sorted top-sk logits into top_l_ / top_i_ (the sampler's lists) instead of the top-k log-probs.
+  void verify_body(int k, int topk, int src, int sk = 0);
+  void verify_launch(const int32_t* ids, int k, int topk, int src, int sk = 0);  // up to the copy into io_ti / io_tl
+  int mtp_draft_launch(int32_t next, int D);  // returns the D drafted (fewer near max_tokens); the drafts in mtp_out_d_
+  void dflash_draft_launch(int32_t anchor);   // drafts in df_out_
+  void spec_default_drafter();  // DFlash 2 D 7 / MTP D 3 / none, or QWEN4_SPEC
+  void spec_launch();  // a step's draft and verify for spec_last_ (spec_d_ / spec_kind_ of this step)
   // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
   // the lm_head and the greedy draft of that row into top_i_[0], its output streams into mtp_hprev_.
   void mtp_run(const float* hin, const int32_t* ids, int T, int row);
@@ -170,6 +194,17 @@ class Qwen4Model {
   int par_ = 0;
   bool spec_ = false;  // run() is a verify: the recurrent states go to copy 1 - par_, the GDN inputs to v*_
   int pending_ = 0;    // k of the uncommitted verify block (0: none)
+  // spec_begin / spec_step
+  int spec_kind_ = kNoDraft, spec_dmax_ = 0;  // the drafter and its D (spec_set_drafter)
+  int spec_k_ = 0;               // the launched step's verify rows (0: none in flight), its drafter
+  int spec_src_ = 0;
+  int32_t spec_last_ = -1;       // the last token returned (the next step's first verify token)
+  int spec_left_ = 0;            // tokens the steps may still output (max_new; INT32_MAX: no limit)
+  float spec_temp_ = 0.f, spec_topp_ = 1.f, spec_minp_ = 0.f;  // the sampling of the spec steps
+  int spec_topk_ = 64;
+  uint64_t spec_seed_ = 0, spec_ctr_ = 0;  // the uniforms: (seed, step counter)
+  int32_t* spec_out_d_ = nullptr;  // [1 + kSpecMax]: the sampled step's count and tokens
+  bool mtp_keep_ = true;         // forward / commit keep their rows for the MTP (off while spec steps use DFlash 2)
   // The verify block's GDN inputs per GDN layer (replayed by commit): raw conv inputs [gl][kSpecMax][8192],
   // q / k [gl][kSpecMax][16][128], v [gl][kSpecMax][32][128], g / beta [gl][kSpecMax][32].
   float *vraw_ = nullptr, *vq_ = nullptr, *vk_ = nullptr, *vv_ = nullptr, *vg_ = nullptr, *vb_ = nullptr;
@@ -250,6 +285,7 @@ class Qwen4Model {
   float* io_tl() { return reinterpret_cast<float*>(h_io_ + io_ids_ + kSpecMax * 64); }
   int32_t* io_pos() { return h_io_ + io_ids_ + 2 * kSpecMax * 64; }
   int32_t* io_cpos() { return h_io_ + io_ids_ + 2 * kSpecMax * 64 + 1; }
+  int32_t* io_drafts() { return h_io_ + io_ids_ + 2 * kSpecMax * 64 + 2; }  // [kSpecMax]: a spec step's drafts
   std::map<int, cudaGraphExec_t> graphs_;  // decode graphs by (k, copy) (null: not captured yet)
 
   // Activation buffers (chunk_ rows)

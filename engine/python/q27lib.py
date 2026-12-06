@@ -154,6 +154,7 @@ SIGNATURES = {
     "q27_commit": ([P, I], I),
     "q27_mtp_draft": ([P, I, I, P], I),
     "q27_dflash_draft": ([P, I, P], I),
+    "q27_spec_set_drafter": ([P, I, I], I),
     "q27_forward_sample": ([P, P, I, F, I, F, F, F, F, F, I, P, I, I], I),
     "q27_bias_set": ([P, P, P, I, I], I),
     "q27_logprobs": ([P, I, P, P, P, P], I),
@@ -348,6 +349,11 @@ class Engine:
         out = array.array("i", bytes(4 * d))
         self._check(lib().q27_mtp_draft(self.h, next_token, d, out.buffer_info()[0]), "q27_mtp_draft")
         return list(out)
+
+    def spec_set_drafter(self, kind, d):
+        """The drafter of the next spec steps (libqwen4 only): kind "none", "mtp" or "dflash", d drafted tokens."""
+        k = {"none": 0, "mtp": 1, "dflash": 2}[kind]
+        self._check(lib().q27_spec_set_drafter(self.h, k, d), "q27_spec_set_drafter")
 
     def dflash_draft(self, anchor):
         """DFlash 2 drafts (libqwen4 with a DFlash 2 drafter): the 7 greedy tokens after anchor (the token after the

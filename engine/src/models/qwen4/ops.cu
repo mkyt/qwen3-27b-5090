@@ -57,6 +57,31 @@ __global__ void rms_rows_kernel(const float* x, int64_t ld, int D, const float* 
   for (int d = threadIdx.x; d < D; d += blockDim.x) out[int64_t(r) * D + d] = xr[d] * inv * wr[d];
 }
 
+// The same for D = 1024 N (N <= 8, rows 16-byte aligned): a thread's float4s loaded once and kept.
+template <int N>
+__global__ void rms_rows_vec_kernel(const float* x, int64_t ld, const float* w, int wrows, float eps, float* out) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int D = 1024 * N;
+  const int r = blockIdx.x;
+  const float4* xr = reinterpret_cast<const float4*>(x + r * ld);
+  float4 v[N];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < N; j++) {
+    v[j] = xr[j * 256 + threadIdx.x];
+    ss += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
+  }
+  const float inv = rsqrtf(block_sum(ss) / D + eps);
+  const float4* wr = reinterpret_cast<const float4*>(w + int64_t(r % wrows) * D);
+  float4* o = reinterpret_cast<float4*>(out + int64_t(r) * D);
+#pragma unroll
+  for (int j = 0; j < N; j++) {
+    const float4 wv = wr[j * 256 + threadIdx.x];
+    o[j * 256 + threadIdx.x] = make_float4(v[j].x * inv * wv.x, v[j].y * inv * wv.y, v[j].z * inv * wv.z, v[j].w * inv * wv.w);
+  }
+}
+
 __constant__ int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 // Thread per (row, block of 32).
@@ -1429,6 +1454,25 @@ void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int w
   Q27_CUDA(cudaGetLastError());
 }
 
+void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s) {
+  if (rows == 0) return;
+  const int wrows = 1;
+  // (in place, x == out, is fine: a row's block reads all of it before writing)
+  if (D % 1024 == 0 && D <= 8192 && ld % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(out) % 16 == 0) {
+    switch (D / 1024) {
+#define Q4_RMS(N) \
+  case N: launch_pdl(rms_rows_vec_kernel<N>, dim3(rows), dim3(256), 0, s, x, ld, w, wrows, eps, out); break;
+      Q4_RMS(1) Q4_RMS(2) Q4_RMS(3) Q4_RMS(4) Q4_RMS(5) Q4_RMS(6) Q4_RMS(7) Q4_RMS(8)
+#undef Q4_RMS
+    }
+    Q27_CUDA(cudaGetLastError());
+    return;
+  }
+  launch_pdl(rms_rows_kernel, dim3(rows), dim3(256), 0, s, x, ld, D, w, wrows, eps, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s) {
   Q27_CHECK(K % 32 == 0, "iq4nl_rows: K a multiple of 32");
   if (n == 0) return;
@@ -1757,7 +1801,7 @@ __global__ void __launch_bounds__(DF::kHeadDim) df_qk_kernel(const float* x, int
 
 // Block (query head h, key split sp), warp = block row t (its query at q = *pos_d + t), a lane 4 of the 128 dims: the
 // keys at positions max(0, q - 2047) .. q of the split's share (online softmax), partials (m, l, acc) to part.
-constexpr int kDfSplits = 16;
+constexpr int kDfSplits = 64;
 constexpr int kDfPart = DF::kHeadDim + 4;
 __global__ void __launch_bounds__(DF::kBlock * 32) df_attn_kernel(const float* q, const float* ring_k,
                                                                   const float* ring_v, const int* pos_d, int T,
@@ -1774,8 +1818,25 @@ __global__ void __launch_bounds__(DF::kBlock * 32) df_attn_kernel(const float* q
   const float scale = rsqrtf(float(DF::kHeadDim));
   const float4 qv = *reinterpret_cast<const float4*>(q + (int64_t(t) * DF::kHeads + h) * DF::kHeadDim + lane * 4);
   float m = -INFINITY, l = 0.f, a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-  for (int p = k0; p <= k1; p++) {
-    const int64_t c = (int64_t(p % DF::kRing) * DF::kKvHeads + g) * DF::kHeadDim + lane * 4;
+  auto cell = [&](int p) { return (int64_t(p % DF::kRing) * DF::kKvHeads + g) * DF::kHeadDim + lane * 4; };
+  int p = k0;
+  for (; p + 1 <= k1; p += 2) {  // two keys at a time (independent loads and reductions)
+    const int64_t c0 = cell(p), c1 = cell(p + 1);
+    const float4 ka = *reinterpret_cast<const float4*>(ring_k + c0), kb = *reinterpret_cast<const float4*>(ring_k + c1);
+    const float4 va = *reinterpret_cast<const float4*>(ring_v + c0), vb = *reinterpret_cast<const float4*>(ring_v + c1);
+    float sa = qv.x * ka.x + qv.y * ka.y + qv.z * ka.z + qv.w * ka.w;
+    float sb = qv.x * kb.x + qv.y * kb.y + qv.z * kb.z + qv.w * kb.w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sa += __shfl_xor_sync(0xffffffffu, sa, o), sb += __shfl_xor_sync(0xffffffffu, sb, o);
+    sa *= scale, sb *= scale;
+    const float mn = fmaxf(m, fmaxf(sa, sb)), r = expf(m - mn), ea = expf(sa - mn), eb = expf(sb - mn);
+    l = l * r + ea + eb;
+    a0 = a0 * r + ea * va.x + eb * vb.x, a1 = a1 * r + ea * va.y + eb * vb.y;
+    a2 = a2 * r + ea * va.z + eb * vb.z, a3 = a3 * r + ea * va.w + eb * vb.w;
+    m = mn;
+  }
+  if (p <= k1) {
+    const int64_t c = cell(p);
     const float4 k = *reinterpret_cast<const float4*>(ring_k + c);
     const float4 v = *reinterpret_cast<const float4*>(ring_v + c);
     const float sc = warp_sum(qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w) * scale;
@@ -1789,26 +1850,29 @@ __global__ void __launch_bounds__(DF::kBlock * 32) df_attn_kernel(const float* q
   if (lane == 0) o[DF::kHeadDim] = m, o[DF::kHeadDim + 1] = l;
 }
 
-// Block (row t, head h), thread d: the splits' partials combined.
+// Block (row t, head h), thread d: the splits' partials combined (their (m, l) through shared memory first).
 __global__ void __launch_bounds__(DF::kHeadDim) df_attn_combine_kernel(const float* part, int T, float* out) {
   pdl_trigger();
   pdl_wait();
   const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+  __shared__ float sm[kDfSplits], sl[kDfSplits];
+  auto at = [&](int sp) { return part + ((int64_t(sp) * T + t) * DF::kHeads + h) * kDfPart; };
+  if (d < kDfSplits) sm[d] = at(d)[DF::kHeadDim], sl[d] = at(d)[DF::kHeadDim + 1];
+  __syncthreads();
   float M = -INFINITY;
-  for (int sp = 0; sp < kDfSplits; sp++)
-    M = fmaxf(M, part[((int64_t(sp) * T + t) * DF::kHeads + h) * kDfPart + DF::kHeadDim]);
+  for (int sp = 0; sp < kDfSplits; sp++) M = fmaxf(M, sm[sp]);
   float L = 0.f, A = 0.f;
+#pragma unroll 8
   for (int sp = 0; sp < kDfSplits; sp++) {
-    const float* o = part + ((int64_t(sp) * T + t) * DF::kHeads + h) * kDfPart;
-    const float m = o[DF::kHeadDim];
+    const float m = sm[sp];
     if (m == -INFINITY) continue;
     const float r = expf(m - M);
-    L += o[DF::kHeadDim + 1] * r, A += o[d] * r;
+    L += sl[sp] * r, A += at(sp)[d] * r;
   }
   out[(int64_t(t) * DF::kHeads + h) * DF::kHeadDim + d] = A / L;
 }
 
-// Top-16 of rows of logits [rows][V]: stage 1, block (chunk c, row r) over 2048 values (8 a thread, all kept) -> 16
+// Top-16 of rows of logits [rows][V]: stage 1, block (chunk c, row r) over 2048 values (warp top-16s, merged) -> 16
 // (value, id); stage 2, block r over the chunks' 16s (at most 128 chunks: 8 a thread). Order: value descending, then
 // the lower id. 16 rounds of a block argmax.
 constexpr int kDfTopChunk = 2048, kDfTopChunksMax = 128;
@@ -1844,29 +1908,61 @@ __device__ void df_block_top16(float (&v)[8], int (&id)[8], int nv, float* out_v
   }
 }
 
-__global__ void __launch_bounds__(256) df_top1_kernel(const float* logits, int V, float* pv, int32_t* pi) {
+// The warp's top-16 of its lanes' n values each (removed as taken) -> out (lane i < 16 holds entry i).
+template <int N>
+__device__ __forceinline__ void df_warp_top16(float (&v)[N], int (&id)[N], float& out_v, int& out_i) {
+  const int lane = threadIdx.x % 32;
+  out_v = -INFINITY, out_i = INT_MAX;
+  for (int r = 0; r < DF::kSelK; r++) {
+    float bv = -INFINITY;
+    int bi = INT_MAX;
+#pragma unroll
+    for (int j = 0; j < N; j++)
+      if (df_better(v[j], id[j], bv, bi)) bv = v[j], bi = id[j];
+    float wv = bv;
+    int wi = bi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+      if (df_better(ov, oi, wv, wi)) wv = ov, wi = oi;
+    }
+    if (lane == r) out_v = wv, out_i = wi;
+#pragma unroll
+    for (int j = 0; j < N; j++)  // (ids are distinct: only the owner matches)
+      if (id[j] == wi) v[j] = -INFINITY, id[j] = INT_MAX;
+  }
+}
+
+// Stage 1, block (chunk c, row r) of 4 warps: each warp the top-16 of its 512 values (16 a lane), then warp 0 the
+// top-16 of the 4 x 16.
+__global__ void __launch_bounds__(128) df_top1_kernel(const float* logits, int V, float* pv, int32_t* pi) {
   pdl_trigger();
   pdl_wait();
-  const int c = blockIdx.x, r = blockIdx.y, nc = gridDim.x;
-  const int b = c * kDfTopChunk, e = min(V, b + kDfTopChunk);
-  // each thread its best 8 of its strided values (kept sorted by insertion)
-  float v[8];
-  int id[8];
-  for (int j = 0; j < 8; j++) v[j] = -INFINITY, id[j] = INT_MAX;
+  const int c = blockIdx.x, r = blockIdx.y, nc = gridDim.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int b = c * kDfTopChunk + warp * (kDfTopChunk / 4);
   const float* x = logits + int64_t(r) * V;
-  for (int i = b + threadIdx.x; i < e; i += blockDim.x) {
-    const float xv = x[i];
-    if (!df_better(xv, i, v[7], id[7])) continue;
-    int j = 7;
-    while (j > 0 && df_better(xv, i, v[j - 1], id[j - 1])) v[j] = v[j - 1], id[j] = id[j - 1], j--;
-    v[j] = xv, id[j] = i;
+  float v[16];
+  int id[16];
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const int i = b + j * 32 + lane;
+    v[j] = i < V ? x[i] : -INFINITY, id[j] = i < V ? i : INT_MAX;
   }
-  __shared__ float ov[DF::kSelK];
-  __shared__ int32_t oi[DF::kSelK];
-  df_block_top16(v, id, 8, ov, oi);
-  if (threadIdx.x < DF::kSelK) {
-    pv[(int64_t(r) * nc + c) * DF::kSelK + threadIdx.x] = ov[threadIdx.x];
-    pi[(int64_t(r) * nc + c) * DF::kSelK + threadIdx.x] = oi[threadIdx.x];
+  float wv;
+  int wi;
+  df_warp_top16(v, id, wv, wi);
+  __shared__ float sv[4 * DF::kSelK];
+  __shared__ int si[4 * DF::kSelK];
+  if (lane < DF::kSelK) sv[warp * DF::kSelK + lane] = wv, si[warp * DF::kSelK + lane] = wi;
+  __syncthreads();
+  if (warp != 0) return;
+  float v2[2] = {sv[lane], sv[32 + lane]};
+  int id2[2] = {si[lane], si[32 + lane]};
+  df_warp_top16(v2, id2, wv, wi);
+  if (lane < DF::kSelK) {
+    pv[(int64_t(r) * nc + c) * DF::kSelK + lane] = wv;
+    pi[(int64_t(r) * nc + c) * DF::kSelK + lane] = wi;
   }
 }
 
@@ -1985,7 +2081,7 @@ void df_top16(const float* logits, int rows, int V, float* vals, int32_t* ids, f
   Q27_CHECK(nc <= kDfTopChunksMax, "df_top16: V up to 128 x 2048");
   float* pv = ws;
   int32_t* pi = reinterpret_cast<int32_t*>(ws + size_t(rows) * nc * DF::kSelK);
-  launch_pdl(df_top1_kernel, dim3(nc, rows), dim3(256), 0, s, logits, V, pv, pi);
+  launch_pdl(df_top1_kernel, dim3(nc, rows), dim3(128), 0, s, logits, V, pv, pi);
   Q27_CUDA(cudaGetLastError());
   launch_pdl(df_top2_kernel, dim3(rows), dim3(256), 0, s, pv, pi, nc, vals, ids);
   Q27_CUDA(cudaGetLastError());
@@ -2004,6 +2100,91 @@ void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, cons
              lattice);
   Q27_CUDA(cudaGetLastError());
   launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------- speculative sampling
+
+namespace {
+
+// Counter-based uniform in [0, 1) (the same mix as common/spec.h's rng_uniform).
+__device__ __forceinline__ float chain_uniform(uint64_t seed, uint64_t step, uint32_t idx) {
+  uint64_t z = seed + (step * 256 + idx + 1) * 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  z ^= z >> 31;
+  return float(z >> 40) * (1.f / 16777216.f);
+}
+
+// The sampler's distribution over a sorted list v [K] (descending): p (unnormalized) after the temperature, min_p and
+// top-p cuts; returns the entries kept, their mass in `mass` (common/sampling.cu's target_dist).
+__device__ int chain_dist(const float* v, int K, float temperature, float top_p, float min_p, float* p, float& mass) {
+  float total = 0.f;
+  for (int i = 0; i < K; i++) total += p[i] = expf((v[i] - v[0]) / temperature);
+  if (min_p > 0.f) {
+    int m = 1;
+    while (m < K && p[m] >= min_p) m++;
+    if (m < K) {
+      K = m, total = 0.f;
+      for (int i = 0; i < K; i++) total += p[i];
+    }
+  }
+  int n = K;
+  float cum = 0.f;
+  for (int i = 0; i < K; i++) {
+    cum += p[i] / total;
+    if (cum >= top_p) {
+      n = i + 1;
+      break;
+    }
+  }
+  mass = 0.f;
+  for (int i = 0; i < n; i++) mass += p[i];
+  return n;
+}
+
+__global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, const int32_t* drafts, int D,
+                                         float temperature, float top_p, float min_p, uint64_t seed, uint64_t step,
+                                         int32_t* out) {
+  if (threadIdx.x != 0) return;
+  float p[64];
+  for (int r = 0;; r++) {
+    const float* v = tv + r * K;
+    const int32_t* id = ti + r * K;
+    float mass;
+    const int m = chain_dist(v, K, temperature, top_p, min_p, p, mass);
+    if (r < D) {
+      const int x = drafts[r];
+      int xi = -1;
+      for (int i = 0; i < m; i++)
+        if (id[i] == x) xi = i;
+      if (xi >= 0 && chain_uniform(seed, step, 32 + r) * mass < p[xi]) {
+        out[1 + r] = x;
+        continue;
+      }
+      if (xi >= 0) mass -= p[xi], p[xi] = 0.f;  // rejected: the residual p - q = p without x
+    }
+    float c = 0.f, u = chain_uniform(seed, step, 160 + r) * mass;
+    int tok = -1;
+    for (int i = 0; i < m && tok < 0; i++) {
+      c += p[i];
+      if (u < c && p[i] > 0.f) tok = id[i];
+    }
+    if (tok < 0)  // (rounding at the end of the list: the last kept entry with mass)
+      for (int i = m - 1; i >= 0 && tok < 0; i--)
+        if (p[i] > 0.f) tok = id[i];
+    out[1 + r] = tok;
+    out[0] = r + 1;
+    return;
+  }
+}
+
+}  // namespace
+
+void spec_chain_accept(const float* tv, const int32_t* ti, int K, const int32_t* drafts, int D, float temperature,
+                       float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out, cudaStream_t s) {
+  Q27_CHECK(K >= 1 && K <= 64 && D >= 0 && D < 16 && temperature > 0.f, "spec_chain_accept: K 1..64, D 0..15");
+  spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, drafts, D, temperature, top_p, min_p, seed, step, out);
   Q27_CUDA(cudaGetLastError());
 }
 
