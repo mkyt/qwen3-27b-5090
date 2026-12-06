@@ -392,12 +392,15 @@ class Qwen4Model {
   std::string model_file_;
   const float *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr, *mtp_head_norm_ = nullptr;
   float* mtp_hin_ = nullptr;     // [max(chunk_, kSpecMax)][8192]: the kept rows' main hidden streams
+  float* mtp_hv_ = nullptr;      // [kSpecMax][8192]: a verify block's rows, into mtp_hin_ at its commit (a dropped
+                                 // block leaves the kept rows as they were, for its redraft)
   float* mtp_hprev_ = nullptr;   // [8192]: the last draft row's output streams (the next chain step's input)
   int32_t* mtp_tok_d_ = nullptr;   // [max(chunk_, kSpecMax)]: the kept rows' tokens (the last one set by flush / draft)
   int32_t* mtp_chain_d_ = nullptr; // [1]: the chain step's token
   int32_t* mtp_out_d_ = nullptr;   // [kSpecMax]: drafts
   int* mtp_pos_d_ = nullptr;
   int mtp_cell_ = 0, mtp_rows_ = 0;  // the kept rows: first cell, count
+  int mtp_draft_rows_ = 0;  // the rows the last MTP draft took (drop_pending keeps them again for the step's redo)
   std::map<int64_t, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D)
   // DFlash 2
   using DF = Qwen4DFlash2;

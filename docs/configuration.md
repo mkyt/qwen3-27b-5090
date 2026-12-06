@@ -496,6 +496,11 @@ chat template is the GGUF's (the compatible Jinja template of Qwen4's chat proto
 | `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` / `none` (no reasoning); `medium` is `high` |
 | Images and videos | The vision tower of unsloth's `mmproj-BF16.gguf` (`VISION`, `IMAGE_MAX_PIXELS`, `IMAGE_TOKENS` as with Qwen3.8-27B; its workspace, 0.4 GiB for 4 MP images, is not shared with the prefill's buffers) |
 
+Tests that need the weights: `scripts/qwen4_test.py` checks the engine (speculative steps against plain decoding,
+logprobs, penalties, logit bias, stops, grammar masks, parked sequences, checkpoints and batched steps, each against
+the same sequence run another way); against a running server, `scripts/api_test.py`, `scripts/vision_api_test.py`
+and `scripts/concurrency_api_test.py` (second turns after other requests, images and text at once).
+
 ## Windows package
 
 The package is portable: what it writes stays in its folder (the one with `qwen3-27b-tray.exe`), so it needs a folder

@@ -80,6 +80,11 @@ def qwen4_model() -> pathlib.Path:
                                 f"hf download {QWEN4[0]} --revision {QWEN4[1]} --include 'UD-Q4_K_XL/*' 'MTP/*' 'mmproj-BF16.gguf'") from None
 
 
+def qwen4_tokenizer() -> pathlib.Path:
+    """The tokenizer.json of Qwen4-35B-A3B (Qwen3.8-27B's: the same ids), as the server reads it."""
+    return engine_target("qwen4") / "tokenizer.json"
+
+
 def qwen4_drafts() -> str | None:
     """The drafters of Qwen4-35B-A3B downloaded, as the engine takes them (comma-separated: the MTP GGUF, the DFlash 2
     directory), or None."""

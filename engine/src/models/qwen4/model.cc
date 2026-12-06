@@ -500,6 +500,7 @@ void Qwen4Model::alloc_buffers() {
   if (mtp_) {
     const int R = std::max(C, int(kSpecMax));
     mtp_hin_ = dalloc_t<float>(size_t(R) * kHD);
+    mtp_hv_ = dalloc_t<float>(size_t(kSpecMax) * kHD);
     mtp_hprev_ = dalloc_t<float>(kHD);
     mtp_tok_d_ = dalloc_t<int32_t>(R);
     mtp_chain_d_ = dalloc_t<int32_t>(1);
@@ -1084,6 +1085,9 @@ void Qwen4Model::drop_pending() {
     if (penalized()) qw4::chain_count(counts_d_, spec_out_d_, -1, s_);
     spec_ctr_--;
   }
+  // (an MTP-drafted step: its kept rows back, so the step drafts again as it would have; the draft rewrites the same
+  // MTP cells. Without them the next step would run undrafted: the same tokens greedy, other ones sampled.)
+  if (spec_k_ && spec_src_ == kMtp) mtp_rows_ = mtp_draft_rows_;
   pending_ = 0, spec_k_ = 0;  // (a spec step launched ahead goes with it)
   Q27_CUDA(cudaMemcpyAsync(pos_d_, &pos_, sizeof(int), cudaMemcpyHostToDevice, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));  // (pos_ is pageable: copied before the call returns)
@@ -1103,7 +1107,7 @@ void Qwen4Model::verify_body(int k, int topk, int src, int sk) {
   spec_ = true;
   run(k);  // (leaves x_ in xq_ as q8_1)
   spec_ = false;
-  if (mtp_) Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
+  if (mtp_) Q27_CUDA(cudaMemcpyAsync(mtp_hv_, h_, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
   mm(lm_head_, k, logits_);
   if (sk == kNoTop) return;  // (the sampler's kernels follow: sample_launch)
   if (sk > 0)
@@ -1174,6 +1178,7 @@ void Qwen4Model::commit(int n) {
   // (n == k: copy 1 - par_ already holds the states after the k tokens, pos_d_ is pos_ + k)
   if (dflash_) graph_run(dgraphs_, n, [&] { df_ctx(n); });
   if (mtp_ && mtp_keep_) {  // the n rows wait for mtp_draft (tokens: the verified ones after them, then the next)
+    Q27_CUDA(cudaMemcpyAsync(mtp_hin_, mtp_hv_, size_t(n) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
     if (n > 1) Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + 1, size_t(n - 1) * 4, cudaMemcpyDeviceToDevice, s_));
     mtp_cell_ = pos_, mtp_rows_ = n;
   }
@@ -1254,7 +1259,7 @@ int Qwen4Model::mtp_draft_launch(int32_t next, int D) {
   Q27_CHECK(mtp_rows_ > 0, "mtp_draft: no rows kept (a prompt or a committed verify block first)");
   drop_pending();
   mtp_trim();  // (a prompt chunk: all but its last row now, the last one in the graph)
-  const int T = mtp_rows_;
+  const int T = mtp_draft_rows_ = mtp_rows_;
   D = std::min(D, max_tokens_ - (mtp_cell_ + T));
   Q27_CHECK(D >= 1, "mtp_draft: no room for drafts within max_tokens");
   ensure_pages(mtp_cell_ + T + D);
