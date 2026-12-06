@@ -77,3 +77,12 @@ qjet_add_model(q27 q27 qwen38_27b
   src/models/qwen38_27b/model.cc
   src/models/qwen38_27b/capi.cc
 )
+
+# Qwen4 (GGUF architecture qwen4exp; config.json model_type qwen4_moe): libqwen4.so / qwen4.dll.
+qjet_add_model(qwen4 qwen4 qwen4
+  src/models/qwen4/ops.cu
+  src/models/qwen4/gdn.cu
+  src/models/qwen4/model.cc
+  src/models/qwen4/capi.cc
+)
+

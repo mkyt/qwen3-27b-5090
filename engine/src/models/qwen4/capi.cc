@@ -1,0 +1,53 @@
+// C ABI of libqwen4.so, the Qwen4 library. The engine entry points carry the same names and arguments as libq27.so's
+// (engine/python/q27lib.py drives either), so far the ones golden.py uses; the model-independent entry points (the
+// last error, videos, the shared kernels' wrappers) are common/capi.cc.
+#include <cstring>
+
+#include "capi.h"
+#include "common.h"
+#include "model.h"
+
+using namespace q27;
+using namespace q27::capi;
+
+extern "C" {
+
+// model_dir: the model GGUF (or its directory); kv_type: 0 (f16 KV, the only one so far); draft_dir: unused.
+void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
+  Qwen4Model* m = nullptr;
+  guard([&] {
+    Q27_CHECK(kv_type == 0, "qwen4: only the default KV type (f16) so far");
+    Q27_CHECK(!draft_dir || !*draft_dir, "qwen4: no draft model so far");
+    m = new Qwen4Model(model_dir, max_tokens > 0 ? max_tokens : 32768, prefill_chunk > 0 ? prefill_chunk : 1024);
+  });
+  return m;
+}
+
+void q27_destroy(void* m) { delete static_cast<Qwen4Model*>(m); }
+
+int q27_reset(void* m) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->reset(); });
+}
+
+int q27_pos(void* m) { return static_cast<Qwen4Model*>(m)->pos(); }
+
+int q27_max_tokens(void* m) { return static_cast<Qwen4Model*>(m)->max_tokens(); }
+
+// Top-k next-token log-probs for every one of the n positions: out_ids / out_logp [n][k].
+int q27_forward_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids, float* out_logp) {
+  return guard([&] {
+    auto* model = static_cast<Qwen4Model*>(m);
+    const int p0 = model->pos();
+    model->forward_topk(ids, n, k, [&](int pos, const int32_t* ti, const float* tl) {
+      memcpy(out_ids + size_t(pos - p0) * k, ti, size_t(k) * 4);
+      memcpy(out_logp + size_t(pos - p0) * k, tl, size_t(k) * 4);
+    });
+  });
+}
+
+// Tests: the residual streams after layer `layer` (kLayers: the lm_head's input) for n tokens (Qwen4Model::forward_hidden).
+int q27t_qwen4_hidden(void* m, const int32_t* ids, int n, int layer, float* out) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->forward_hidden(ids, n, layer, out); });
+}
+
+}  // extern "C"

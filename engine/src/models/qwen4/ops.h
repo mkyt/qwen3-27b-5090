@@ -1,0 +1,94 @@
+// Qwen4's own kernels (ops.cu): hyper-connections, the n-gram embedding (PLE), the GDN layer's pre / post
+// processing around the shared delta-rule kernels, sparse attention (QSA) with its indexer, MoE routing. Plain
+// first versions: fp32, one sequence, written to match reference/qwen4/model.py.
+#pragma once
+
+#include <cuda_fp16.h>
+
+#include <cstdint>
+
+#include "common.h"
+#include "kernels.h"  // (common/kernels.h: bf16, the shared kernels)
+
+namespace q27::qw4 {
+
+// out[r][d] = x[r][d] / rms(x[r]) * w[(r % wrows) * D + d], D a multiple of 32, rows ld floats apart (out: D apart).
+void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int wrows, float eps, float* out,
+              cudaStream_t s);
+// out[i][k] = rows ids[i] of an IQ4_NL table (src: row_bytes apart, may be mapped host memory), K values each.
+void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s);
+// y[t][n] += x[t][k] . w[n][k] for fp32 activations and BF16 / F32 weights (beta 0: y = ...). x rows ldx apart.
+void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, cudaStream_t s);
+void linear_f32w(const float* x, int64_t ldx, const float* w, int T, int N, int K, float* y, cudaStream_t s);
+
+// ---- hyper-connections (h: [T][kHc][kHidden])
+void hc_repeat(const float* x, int T, float* h, cudaStream_t s);
+// a[t][i] = silu(lo[t][i] / kHc) for i < kHcRank (lo rows ld apart): the up projection's input.
+void hc_act(const float* lo, int ld, int T, float* a, cudaStream_t s);
+// mixed[t][n] = mean_s xn[t][s][n] * sigmoid(gate[t][s][n]).
+void hc_mix(const float* xn, const float* gate, int T, float* mixed, cudaStream_t s);
+// h[t][s][n] += 2 sigmoid(lo[t][kHcRank + s] / kHc) * y[t][n].
+void hc_combine(float* h, const float* y, const float* lo, int ld, int T, cudaStream_t s);
+
+// ---- n-gram embedding
+struct PleIds {
+  int64_t mult[3];
+  int32_t vocab[16];
+  int32_t offset[16];
+};
+// rows[t][16] of the PLE table for ids[T] after the two predecessors prev[2] (device, oldest first; EOS when none),
+// then prev <- the last two tokens.
+void ple_rows(const int32_t* ids, int T, int32_t* prev, const PleIds& p, int32_t* rows, cudaStream_t s);
+// score[t][s] = sign(g) sqrt(max(|g|, 1e-6)), g = <key[t][s], query[t][s]> / sqrt(kHidden) (both normalized).
+void ple_score(const float* key, const float* query, int T, float* score, cudaStream_t s);
+// gated[t][s][n] = value[t][n] * sigmoid(score[t][s]).
+void ple_gate(const float* value, const float* score, int T, float* gated, cudaStream_t s);
+// h += gated + silu(conv(normed)), conv: depthwise over time, kernel 4, dilation 3, with the 9 past normed positions
+// hist [C][9] (oldest first, C = kHc * kHidden), which are then advanced. w [C][4].
+void ple_out(float* h, const float* gated, const float* normed, float* hist, const float* w, int T, cudaStream_t s);
+
+// ---- GDN (key heads 16, value heads 32; the GGUF's value heads in tiled order: head j * 16 + g reads key head g)
+// conv[t][c] = silu(sum_i w[c][i] x[t + i - 3]) over [state (3) | qkv[t][c]] (qkv rows ld apart), then
+// state <- the last 3 inputs.
+void gdn_conv(const float* qkv, int ld, float* state, const float* w, int T, float* conv, cudaStream_t s);
+// From the conv output: q, k [T][16][128] l2-normalized (q also / sqrt(128)), v [T][32][128] and g, beta [T][32]
+// in grouped order (grouped head g * 2 + j = tiled head j * 16 + g) for the shared delta-rule kernels.
+// ba rows ld apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
+void gdn_split(const float* conv, const float* ba, int ld, const float* a, const float* dt, int T, float* q, float* k,
+               float* v, float* g, float* beta, cudaStream_t s);
+// out[t][h * 128 + d] (tiled head h) = o_h / rms(o_h) * w[d] * sigmoid(z[t][h * 128 + d]); o in grouped order.
+void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, float* out,
+                  cudaStream_t s);
+
+// ---- sparse attention
+// out[t][h][:] = RMSNorm(x[t][h][:D]) * w, then RoPE (NeoX halves of the first 64 dims) at position pos0 + t.
+// x rows ldx apart, heads hstride apart.
+void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, int T, int pos0, float eps,
+               float* out, cudaStream_t s);
+// K, V (k [T][2][256] normalized, v rows ldv apart) -> f16 caches [L][2][256] at pos0.
+void kv_store(const float* k, const float* v, int ldv, int T, int pos0, __half* kc, __half* vc, cudaStream_t s);
+// The indexer's raw keys k [T][128] -> raw [L][128] at pos0; then the groups that became complete, g in
+// [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w).
+void idx_store(const float* k, int T, int pos0, float* raw, const float* w, float eps, float* pooled,
+               cudaStream_t s);
+// Selection of the groups token t (position pos0 + t) attends: all its complete groups when they are at most 512,
+// else the 512 best by sum_h relu(q[t][h] . pooled[g]). sel [T][512] ascending, nsel [T]. ws: T * groups floats.
+void qsa_select(const float* q, const float* pooled, int T, int pos0, int32_t* sel, int32_t* nsel, float* ws,
+                cudaStream_t s);
+size_t qsa_select_ws_bytes(int T, int L);
+// out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
+// sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart).
+void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
+                   const int32_t* nsel, int T, int pos0, float* out, cudaStream_t s);
+
+// ---- MoE
+// Router: probs = softmax(logits [T][256]); ids / w [T][8]: the top 8 (descending), w normalized to sum 1.
+void moe_route(const float* logits, int T, int32_t* ids, float* w, cudaStream_t s);
+// Rows src[map[i]] of a q8_1 activation (codes [K] int8, scales [K / 32] float2) -> dst[i].
+void gather_q8_1(const int8_t* q, const float2* ds, const int32_t* map, int n, int K, int8_t* dq, float2* dds,
+                 cudaStream_t s);
+// out[t][n] = sum_j w[t][j] * y[slot[t * 8 + j]][n] + sh[t][n] * sigmoid(sg[t]).
+void moe_combine(const float* y, const int32_t* slot, const float* w, const float* sh, const float* sg, int T,
+                 float* out, cudaStream_t s);
+
+}  // namespace q27::qw4

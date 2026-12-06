@@ -8,7 +8,9 @@ import os
 import sys
 
 # One engine library per model architecture (Phase M), picked by the checkpoint's config.json model_type.
-MODEL_LIBS = {"qwen3_5": "q27"}  # Qwen3.8-27B
+MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4"}  # Qwen3.8-27B, Qwen4-35B-A3B
+# A GGUF file's general.architecture -> the model_type it stands for (a GGUF has no config.json).
+GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe"}
 DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json
 # Windows: the CMake build in engine/build (cmake -S engine -B engine/build); Linux: the dev image's /build.
 _DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name == "nt" else "/build/engine")
@@ -37,8 +39,30 @@ def _file_name(name):
     return f"{name}.dll" if os.name == "nt" else f"lib{name}.so"
 
 
+def gguf_architecture(path):
+    """general.architecture of a GGUF file (llama.cpp writes it as the first key), else None."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            f.read(4 + 8 + 8)  # version, tensor count, key count
+            (n,) = struct.unpack("<Q", f.read(8))
+            key = f.read(n).decode("utf-8", "replace")
+            (vtype,) = struct.unpack("<I", f.read(4))
+            if key != "general.architecture" or vtype != 8:  # (8: a string)
+                return None
+            (n,) = struct.unpack("<Q", f.read(8))
+            return f.read(n).decode("utf-8", "replace")
+    except (OSError, struct.error):
+        return None
+
+
 def model_type(model_dir):
-    """config.json's model_type of a model directory (None without one)."""
+    """config.json's model_type of a model directory, or what a GGUF file's architecture stands for (None without
+    either)."""
+    if str(model_dir).endswith(".gguf"):
+        return GGUF_ARCHS.get(gguf_architecture(model_dir))
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
             return json.load(f).get("model_type")
