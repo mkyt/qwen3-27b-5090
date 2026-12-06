@@ -1,0 +1,315 @@
+// Batched speculative steps of Qwen4 (Qwen4Model::spec_step_lanes): several decoding sequences ("lanes", the running
+// one and parked ones) step together. A parked lane is bound by pointing the members that name the running
+// sequence's state (the committed copy of the recurrent states, the penalty counts, the bias, the MTP rows, the DFlash
+// 2 ring, the M-RoPE table, its position, page table and pinned I/O) at its parking area and at the slot buffers of
+// its lane, its host state swapped in (seq_exchange): the single-sequence code (the drafts, the sampler, the commit)
+// then runs on it as it is. The verify runs every lane's rows in one forward (run() with lanes_on_): what does not
+// depend on the sequence or on the row count over all the rows, the rest per lane (each_lane). Each lane's tokens are
+// the ones its spec_step would give: the per-row products (skinny_gg, the MoE as decode steps) do not depend on the
+// row count, the per-lane parts run as a single step's verify of that lane.
+#include <algorithm>
+#include <climits>
+#include <cstring>
+
+#include "common.h"
+#include "model.h"
+#include "spec.h"  // (common: topk_rows)
+
+namespace q27 {
+
+template <class Mt>
+void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
+                      cudaStream_t s);
+
+namespace {
+using M = Qwen4_35B_A3B;
+constexpr int kHD = M::kHc * M::kHidden;
+
+bool is_eos(int32_t t) { return t == Qwen4Model::kEos[0] || t == Qwen4Model::kEos[1]; }
+}  // namespace
+
+void Qwen4Model::lane_bind(int z) {
+  const Lane& l = lanes_[z];
+  if (l.area < 0) return;  // (the running sequence: the members are its own)
+  Area& A = areas_[l.area];
+  std::vector<void**> m = {
+      reinterpret_cast<void**>(&conv_all_[par_]), reinterpret_cast<void**>(&ssm_all_[par_]),
+      reinterpret_cast<void**>(&ple_hist_[par_]), reinterpret_cast<void**>(&ple_prev_[par_]),
+      reinterpret_cast<void**>(&counts_d_),       reinterpret_cast<void**>(&bias_ids_d_),
+      reinterpret_cast<void**>(&bias_vals_d_)};
+  if (mtp_) m.insert(m.end(), {reinterpret_cast<void**>(&mtp_hin_), reinterpret_cast<void**>(&mtp_tok_d_)});
+  if (dflash_) m.insert(m.end(), {reinterpret_cast<void**>(&df_ring_k_), reinterpret_cast<void**>(&df_ring_v_)});
+  if (vision_) m.insert(m.end(), {reinterpret_cast<void**>(&mrope_tab_), reinterpret_cast<void**>(&mrope_lim_)});
+  const size_t nr = m.size();  // (seq_regions' order)
+  Q27_CHECK(nr == region_off_.size(), "qwen4: the lane's regions do not match the parking area's");
+  m.insert(m.end(), {reinterpret_cast<void**>(&pos_d_), reinterpret_cast<void**>(&pt_d_),
+                     reinterpret_cast<void**>(&pt_host_), reinterpret_cast<void**>(&h_io_),
+                     reinterpret_cast<void**>(&spec_out_d_), reinterpret_cast<void**>(&lp_d_),
+                     reinterpret_cast<void**>(&lp_h_)});
+  static thread_local std::vector<void*> saved;
+  if (bound_ == z) {  // back to the running sequence's
+    for (size_t i = 0; i < m.size(); i++) *m[i] = saved[i];
+    seq_exchange(A.h);
+    bound_ = -1, gtag_ = 0;
+    return;
+  }
+  Q27_CHECK(bound_ < 0, "qwen4: a lane is bound already");
+  saved.resize(m.size());
+  for (size_t i = 0; i < m.size(); i++) saved[i] = *m[i];
+  for (size_t i = 0; i < nr; i++) *m[i] = A.dev + region_off_[i];
+  pos_d_ = lane_pos_d_ + z;
+  pt_d_ = lane_pt_d_[z], pt_host_ = lane_pt_h_[z];
+  h_io_ = lane_io_[z];
+  spec_out_d_ = lane_out_d_ + size_t(z) * (1 + kSpecMax);
+  lp_d_ = lane_lp_d_ + z, lp_h_ = lane_lp_h_ + z;
+  seq_exchange(A.h);
+  bound_ = z;
+  // (the graphs hold the area's and the slot's pointers, and the running sequence's other copy as the scratch)
+  gtag_ = int64_t(1 + (l.area * kMaxLanes + z) * 2 + par_) << 40;
+}
+
+const Logprobs& Qwen4Model::logprobs(int lane) const {
+  if (lane < 0 || lane >= int(lane_last_.size())) return lp_last_;
+  const int a = lane_last_[lane].area;
+  if (a < 0 || a >= int(areas_.size()) || areas_[a].kind != kParked) return lp_last_;
+  return areas_[a].h.lp_last;
+}
+
+// Each lane drafts its step (its drafter's graph on its pointers); its verify tokens go to ids_d_ from its first row.
+void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
+  Q27_CHECK(n >= 1 && n <= max_lanes(), "spec_step_lanes: 1..MAX_SEQS lanes");
+  int running = 0;
+  for (int z = 0; z < n; z++) {
+    if (lanes[z] < 0) {
+      running++;
+      Q27_CHECK(spec_last_ >= 0, "spec_step_lanes: the running sequence has no spec_begin");
+      continue;
+    }
+    Q27_CHECK(parked(lanes[z]).h.spec_last >= 0, "spec_step_lanes: a parked sequence has no spec_begin");
+    for (int y = 0; y < z; y++) Q27_CHECK(lanes[y] != lanes[z], "spec_step_lanes: a sequence twice");
+  }
+  Q27_CHECK(running <= 1, "spec_step_lanes: the running sequence twice");
+  seq_quiesce();  // (the running sequence's step launched ahead dropped)
+  spec_k_ = 0, spec_dd_ = -1;
+  lanes_.assign(n, Lane{});
+  for (int z = 0; z < n; z++) lanes_[z].area = lanes[z];
+  // The rows of the step: kSpecMax per lane at most, and what the buffers hold (kMaxBatchRows, the prefill chunk, the
+  // kept GDN inputs, the DFlash 2 taps).
+  int rows = std::min({kMaxBatchRows, vrows_, chunk_});
+  if (dflash_) rows = std::min(rows, df_rows_);
+  const int dcap = rows / n - 1;
+  Q27_CHECK(dcap >= 0, "spec_step_lanes: too many lanes for the step's rows");
+  // The parked lanes' positions and page tables into their slots; pages for the step (before anything is launched:
+  // a KvFull leaves every sequence as it was).
+  for (int z = 0; z < n; z++) {
+    if (lanes_[z].area < 0) continue;
+    const SeqHost& h = areas_[lanes_[z].area].h;
+    lane_pos_h_[z] = h.pos;
+    Q27_CUDA(cudaMemcpyAsync(lane_pos_d_ + z, lane_pos_h_ + z, sizeof(int), cudaMemcpyHostToDevice, s_));
+    if (!h.pt.empty()) {
+      memcpy(lane_pt_h_[z], h.pt.data(), h.pt.size() * sizeof(int));
+      Q27_CUDA(cudaMemcpyAsync(lane_pt_d_[z], lane_pt_h_[z], h.pt.size() * sizeof(int), cudaMemcpyHostToDevice, s_));
+    }
+  }
+  each_lane([&](int, int, int) {
+    Q27_CHECK(spec_left_ > 0, "spec_step_lanes: max_new tokens already output, or an end-of-sequence id");
+    if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
+    ensure_pages(pos_ + kSpecMax);  // (the draft's and the verify's cells)
+  });
+  // DFlash 2 for every lane (none near max_tokens): the blocks in one pass (df_draft_lanes_body); else each lane's
+  // drafter on its own.
+  bool batch = dflash_ && spec_kind_ == kDFlash && dcap >= 1;
+  each_lane([&](int, int, int) { batch = batch && pos_ + DF::kBlock <= max_tokens_ && max_tokens_ - pos_ - 1 >= 1; });
+  int r0 = 0;
+  for (int z = 0; z < n; z++) {
+    lane_bind(z);
+    try {
+      Lane& l = lanes_[z];
+      h_io_[0] = spec_last_;  // (the anchor; the drafters set it too)
+      if (batch) {
+        l.src = kDFlash, l.D = std::min({spec_dmax_, dcap, max_tokens_ - pos_ - 1});
+      } else {
+        const int dmax = spec_dmax_;
+        spec_dmax_ = std::min(spec_dmax_, dcap);
+        try {
+          spec_draft_launch();  // (the drafts copied to io_drafts(): the commit's tokens)
+        } catch (...) {
+          spec_dmax_ = dmax;
+          throw;
+        }
+        spec_dmax_ = dmax;
+        l.src = spec_src_, l.D = spec_dd_;
+        spec_dd_ = -1;
+      }
+      l.k = l.D + 1, l.r0 = r0;
+      r0 += l.k;
+      Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0, h_io_, 4, cudaMemcpyHostToDevice, s_));
+      if (l.D && !batch)
+        Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0 + 1, l.src == kMtp ? mtp_out_d_ : df_out_, size_t(l.D) * 4,
+                                 cudaMemcpyDeviceToDevice, s_));
+    } catch (...) {
+      lane_bind(z);
+      lanes_.clear();
+      throw;
+    }
+    lane_bind(z);
+  }
+  if (!batch) return;
+  std::vector<int> key = {-2, n};  // (the pointers: the lanes' areas and slots)
+  for (const Lane& l : lanes_) key.push_back(l.area);
+  lanes_graph(key, [&] { df_draft_lanes_body(); });
+  each_lane([&](int z, int r, int) {
+    const int D = lanes_[z].D;
+    const int32_t* d = df_out_ + size_t(z) * DF::kDraft;
+    Q27_CUDA(cudaMemcpyAsync(io_drafts(), d, size_t(D) * 4, cudaMemcpyDeviceToHost, s_));
+    Q27_CUDA(cudaMemcpyAsync(ids_d_ + r + 1, d, size_t(D) * 4, cudaMemcpyDeviceToDevice, s_));
+  });
+}
+
+// Runs body once eagerly, then captured into a CUDA graph of lgraphs_ (key: the layout) and replayed.
+void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<void()>& body) {
+  if (graphs_off()) return body();
+  auto it = lgraphs_.find(key);
+  if (it == lgraphs_.end()) {
+    if (lgraphs_.size() >= 128) {  // (layouts come and go with the requests)
+      Q27_CUDA(cudaStreamSynchronize(s_));
+      for (auto& g : lgraphs_)
+        if (g.second) cudaGraphExecDestroy(g.second);
+      lgraphs_.clear();
+    }
+    lgraphs_[key] = nullptr;  // eager this time, captured the next
+    return body();
+  }
+  if (!it->second) {
+    cudaGraph_t g = nullptr;
+    Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+    body();
+    Q27_CUDA(cudaStreamEndCapture(s_, &g));
+    Q27_CUDA(cudaGraphInstantiate(&it->second, g, 0));
+    Q27_CUDA(cudaGraphDestroy(g));
+  }
+  Q27_CUDA(cudaGraphLaunch(it->second, s_));
+}
+
+// One forward over every lane's rows (ids_d_ in place), each lane's rows kept for its MTP, the lm_head of all the
+// rows and their greedy tokens into lane_top_h_.
+void Qwen4Model::lanes_verify_body(int R) {
+  run(R);
+  if (mtp_)
+    each_lane([&](int, int r0, int k) {
+      Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_ + size_t(r0) * kHD, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
+    });
+  mm(lm_head_, R, logits_);
+  logsoftmax_topk(logits_, R, M::kVocab, 1, top_i_, top_l_, s_);
+  Q27_CUDA(cudaMemcpyAsync(lane_top_h_, top_i_, size_t(R) * 4, cudaMemcpyDeviceToHost, s_));
+}
+
+// A bound lane's commit of its first n verified tokens: its recurrent states replayed in place (the verify left them
+// as they were), the DFlash 2 context of the n rows, the MTP rows' tokens; the position from io_cpos().
+void Qwen4Model::lane_commit_body(int n) {
+  const int GL = M::kGdnLayers, V = vrows_;
+  const size_t r = size_t(lrow_);
+  const int c = par_;
+  Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
+  qw4::gdn_conv_commit(vraw_ + r * M::kConvDim, V, n, conv_all_[c], conv_all_[c], GL, s_);
+  gdn_recurrent_to<M>(vq_ + r * M::kKHeads * M::kKDim, vk_ + r * M::kKHeads * M::kKDim, vv_ + r * M::kVHeads * M::kVDim,
+                      vg_ + r * M::kVHeads, vb_ + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c], int64_t(kSsmSt), GL,
+                      nullptr, s_);
+  qw4::ple_commit(ids_d_ + r, n, ple_prev_[c], ple_prev_[c], pkey_ + r * kHD, ple_hist_[c], ple_hist_[c], s_);
+  if (dflash_) df_ctx(n);
+  if (mtp_ && mtp_keep_ && n > 1)
+    Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + r + 1, size_t(n - 1) * 4, cudaMemcpyDeviceToDevice, s_));
+}
+
+void Qwen4Model::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
+  lanes_draft(lanes, n);
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  for (int z = 0; z < n; z++) {
+    lane_bind(z);
+    const Lane& l = lanes_[z];
+    int32_t* c = chain + kLaneSlot * z;
+    for (int i = 0; i < kLaneSlot; i++) c[i] = i == 0 ? spec_last_ : i <= l.D ? io_drafts()[i - 1] : -1;
+    lane_bind(z);
+  }
+  lanes_drafted_ = true;
+}
+
+void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+  bool drafted = lanes_drafted_ && int(lanes_.size()) == n;
+  for (int z = 0; drafted && z < n; z++) drafted = lanes_[z].area == lanes[z];
+  lanes_drafted_ = false;
+  if (!drafted) lanes_draft(lanes, n);
+  const int R = lanes_.back().r0 + lanes_.back().k;
+  // The verify: one graph per layout (the lanes' sequences, slots and rows).
+  std::vector<int> key = {par_, R};
+  for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
+  lanes_on_ = true, moe_vec_max_ = kMaxBatchRows;
+  try {
+    lanes_graph(key, [&] { lanes_verify_body(R); });
+  } catch (...) {
+    lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
+    lanes_.clear();
+    throw;
+  }
+  lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
+  // The sampled lanes' accept (eager, on their logits rows, mask slots and drafts).
+  for (int z = 0; z < n; z++) {
+    lane_bind(z);
+    const Lane& l = lanes_[z];
+    if (smp_dev()) {
+      lrow_ = l.r0, lmask_ = kLaneSlot * z;
+      sample_launch(l.k, ids_d_ + l.r0 + 1, l.D, pos_ + 1);
+      lrow_ = 0, lmask_ = 0;
+    }
+    lane_bind(z);
+  }
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  for (int z = 0; z < n; z++) {
+    lane_bind(z);
+    const Lane& l = lanes_[z];
+    int32_t* o = out + kLaneSlot * z;
+    int m = 0;
+    if (smp_dev()) {
+      m = io_ti()[0];
+      Q27_CHECK(m >= 1 && m <= l.D + 1, "spec_step_lanes: bad accept result");
+      memcpy(o, io_ti() + 1, size_t(m) * 4);
+    } else {
+      const int32_t *res = lane_top_h_ + l.r0, *dr = io_drafts();
+      int na = 0;
+      while (na < l.D && res[na] == dr[na]) na++;
+      memcpy(o, dr, size_t(na) * 4);
+      o[na] = res[na];
+      m = na + 1;
+    }
+    m = std::min(m, spec_left_);
+    bool eos = false;
+    for (int i = 0; i < m; i++) {
+      if ((eos = !smp_.ignore_eos && is_eos(o[i])) || o[i] == smp_.until) {
+        m = i + 1;
+        break;
+      }
+    }
+    // the commit of the block's first m tokens (the anchor, then the drafts)
+    hist_.push_back(spec_last_);
+    hist_.insert(hist_.end(), io_drafts(), io_drafts() + m - 1);
+    *io_cpos() = pos_ + m;
+    lrow_ = l.r0;
+    graph_run(cgraphs_, ((int64_t(l.r0) * 17 + m) * 2 + par_) * 2 + (mtp_keep_ ? 1 : 0) + (int64_t(1) << 32),
+              [&] { lane_commit_body(m); });
+    lrow_ = 0;
+    if (mtp_ && mtp_keep_) mtp_cell_ = pos_, mtp_rows_ = m;
+    pos_ += m;
+    sample_read(m);
+    last_block_ = l.k;
+    spec_last_ = o[m - 1];
+    if (spec_left_ != INT_MAX) spec_left_ -= m;
+    if (eos) spec_left_ = 0;
+    counts[z] = m;
+    lane_bind(z);
+  }
+  lane_last_ = lanes_;
+  lanes_.clear();
+}
+
+}  // namespace q27

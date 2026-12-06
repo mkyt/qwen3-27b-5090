@@ -64,29 +64,32 @@ void Qwen4Model::smp_set(const Sampling& smp) {
 // them (rows kMaxTopLogprobs apart).
 void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_pos) {
   constexpr int V = M::kVocab;
+  float* logits = logits_ + size_t(lrow_) * V;  // (a lane of a batched step: its rows, its mask slot)
+  const int32_t* chain = ids_d_ + lrow_;
+  uint32_t *mh = mask_host_ + size_t(lmask_) * kMaskWords, *md = mask_dev_ + size_t(lmask_) * kMaskWords;
   if (smp_.biased && (bias_n_ > 0 || bias_eos_before_ > 0))
-    qw4::bias_rows(logits_, V, k, bias_ids_d_, bias_vals_d_, bias_n_, eos_d_, 2, bias_eos_before_, first_pos, s_);
+    qw4::bias_rows(logits, V, k, bias_ids_d_, bias_vals_d_, bias_n_, eos_d_, 2, bias_eos_before_, first_pos, s_);
   if (smp_.masked) {  // (after the bias, as the 27B engine: a banned token stays banned whatever its bias)
-    Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(k) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
-    mask_logits(logits_, V, mask_dev_, kMaskWords, LaneRows::one(k), 1u, s_);
+    Q27_CUDA(cudaMemcpyAsync(md, mh, size_t(k) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
+    mask_logits(logits, V, md, kMaskWords, LaneRows::one(k), 1u, s_);
   }
   const int K = spec_temp_ > 0.f ? spec_topk_ : 1;
   int ld = K;
   if (penalized()) {
     ld = 64;
-    topk_rows(logits_, k, V, 64, top_l_, top_i_, s_);
-    qw4::penalize_chain(top_l_, top_i_, k, counts_d_, ids_d_, smp_.presence, smp_.frequency, s_);
+    topk_rows(logits, k, V, 64, top_l_, top_i_, s_);
+    qw4::penalize_chain(top_l_, top_i_, k, counts_d_, chain, smp_.presence, smp_.frequency, s_);
   } else {
-    topk_rows(logits_, k, V, K, top_l_, top_i_, s_);
+    topk_rows(logits, k, V, K, top_l_, top_i_, s_);
   }
   int32_t* li = top_i_ + kSpecMax * 64;
   float* ll = top_l_ + kSpecMax * 64;
-  if (smp_.logprobs >= 0) logsoftmax_topk(logits_, k, V, kMaxTopLogprobs, li, ll, s_);
+  if (smp_.logprobs >= 0) logsoftmax_topk(logits, k, V, kMaxTopLogprobs, li, ll, s_);
   qw4::spec_chain_accept(top_l_, top_i_, K, ld, drafts, D, spec_temp_, spec_topp_, spec_minp_, spec_seed_,
                          spec_ctr_++, spec_out_d_, s_);
   if (penalized()) qw4::chain_count(counts_d_, spec_out_d_, 1, s_);
   if (smp_.logprobs >= 0) {
-    qw4::chain_logprobs(logits_, V, li, ll, smp_.logprobs, spec_out_d_, lp_d_, s_);
+    qw4::chain_logprobs(logits, V, li, ll, smp_.logprobs, spec_out_d_, lp_d_, s_);
     Q27_CUDA(cudaMemcpyAsync(lp_h_, lp_d_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
   }
   Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(D + 2) * 4, cudaMemcpyDeviceToHost, s_));

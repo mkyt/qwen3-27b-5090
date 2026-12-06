@@ -1,7 +1,7 @@
 // C ABI of libqwen4.so, the Qwen4 library. The engine entry points carry the same names and arguments as libq27.so's
 // (engine/python/q27lib.py drives either): the ones golden.py and the server's engine process (frontend/worker.py)
-// use. Parking areas (MAX_SEQS), grammar masks and vision; no batched steps or prefix cache (prefix_begin continues
-// the sequence held); the model-independent entry points (the last error, videos, the shared kernels' wrappers) are
+// use. Parking areas (MAX_SEQS) with batched steps, grammar masks and vision; prefix checkpoints in free parking areas
+// (prefix_begin); the model-independent entry points (the last error, videos, the shared kernels' wrappers) are
 // common/capi.cc.
 #include <algorithm>
 #include <cstring>
@@ -158,11 +158,11 @@ int q27_spec_set_masked(void* m, int area) {
   return guard([&] { static_cast<Qwen4Model*>(m)->spec_set_masked(area); });
 }
 
-// Logprobs of the tokens the last q27_spec_begin / q27_spec_step / q27_forward_sample returned (lane: -1 or 0):
+// Logprobs of the tokens the last q27_spec_begin / q27_spec_step / q27_forward_sample returned (lane -1), or of lane z
+// of the last q27_spec_step_lanes:
 // returns their count (0: none were asked for), lp[16] the tokens' own, top_id / top_lp [16][20] the top entries.
 int q27_logprobs(void* m, int lane, int* top, float* lp, int32_t* top_id, float* top_lp) {
-  (void)lane;
-  const Logprobs& l = static_cast<Qwen4Model*>(m)->logprobs();
+  const Logprobs& l = static_cast<Qwen4Model*>(m)->logprobs(lane);
   *top = l.n ? l.top : 0;
   memcpy(lp, l.lp, sizeof l.lp);
   memcpy(top_id, l.top_id, sizeof l.top_id);
@@ -203,8 +203,8 @@ int q27_last_step_block(void* m) { return static_cast<Qwen4Model*>(m)->last_step
 
 // The server's engine process (frontend/worker.py): MAX_SEQS - 1 parking areas (Qwen4Model::seq_*), which hold
 // checkpoints of finished sequences while free (q27_checkpoint, q27_seq_suspend; q27_prefix_begin resumes the sequence
-// held or a checkpoint whose tokens its prompt extends; the `at` positions are not used), no batched steps, no KV
-// loans.
+// held or a checkpoint whose tokens its prompt extends; the `at` positions are not used), batched steps of up to
+// MAX_SEQS sequences, no KV loans.
 int q27_park_slots(void* m) { return static_cast<Qwen4Model*>(m)->park_slots(); }
 int q27_seq_park(void* m, int* area) {
   return guard([&] { *area = static_cast<Qwen4Model*>(m)->seq_park(); });
@@ -221,7 +221,19 @@ int q27_seq_drop(void* m, int area) {
 int q27_seq_suspend(void* m, int area) {
   return guard([&] { static_cast<Qwen4Model*>(m)->seq_suspend(area); });
 }
-int q27_max_lanes(void*) { return 1; }
+// Batched steps (Qwen4Model::spec_step_lanes): lanes[n] (-1: the running sequence, else a parking area); out[16 z ..]
+// lane z's tokens, counts[z] their number. q27_spec_draft_lanes first for masked lanes (chain[16 z ..]: lane z's
+// verify tokens, then -1).
+int q27_max_lanes(void* m) { return static_cast<Qwen4Model*>(m)->max_lanes(); }
+int q27_spec_step_lanes(void* m, const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->spec_step_lanes(lanes, n, out, counts); });
+}
+int q27_spec_draft_lanes(void* m, const int32_t* lanes, int n, int32_t* chain) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->spec_draft_lanes(lanes, n, chain); });
+}
+// Rows of lane z's block in the last q27_spec_step_lanes (0: no such lane), its drafts.
+int q27_last_lane_block(void* m, int z) { return static_cast<Qwen4Model*>(m)->last_lane_block(z); }
+int q27_last_lane_draft(void* m, int z) { return std::max(0, static_cast<Qwen4Model*>(m)->last_lane_block(z) - 1); }
 int q27_prefix_begin(void* m, const int32_t* ids, int n, const int32_t* at, int nat, int spec, int* cached) {
   (void)at, (void)nat, (void)spec;
   return guard([&] { *cached = static_cast<Qwen4Model*>(m)->prefix_begin(ids, n); });

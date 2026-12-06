@@ -130,8 +130,21 @@ class Qwen4Model {
   uint32_t* mask_rows() const { return mask_host_; }
   void spec_draft(int32_t* chain);
   void spec_set_masked(int area = -1);  // (area >= 0: the sequence parked there)
-  // Logprobs of the tokens the last spec_begin / spec_step / forward_sample returned (n 0: none were asked for).
-  const Logprobs& logprobs() const { return lp_last_; }
+  // Logprobs of the tokens the last spec_begin / spec_step / forward_sample returned (lane -1), or of lane z of the
+  // last spec_step_lanes (n 0: none were asked for).
+  const Logprobs& logprobs(int lane = -1) const;
+  // Batched steps (lanes.cc): the decoding sequences lanes[n] (-1: the running one, else a parked one's area; n <=
+  // park_slots() + 1) step together, each as its spec_step would (the same tokens; nothing launched ahead): each lane
+  // drafts on its own, one verify runs every lane's block (the products, the MoE and the lm_head over all the rows at
+  // once, the recurrent layers, the attention and the products whose result depends on the row count per lane, on
+  // the lane's own state, page table and position), each lane accepts and commits its tokens (the accepted rows
+  // replayed into its one state copy). out[16 z ..]: lane z's tokens, counts[z] their number. Masked lanes:
+  // spec_draft_lanes drafts the step first (chain[16 z ..]: lane z's verify tokens, then -1; the host writes mask rows
+  // kLaneSlot z ..), then spec_step_lanes of the same lanes verifies.
+  int max_lanes() const { return park_slots() + 1; }
+  void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
+  void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);
+  int last_lane_block(int z) const { return z >= 0 && z < int(lane_last_.size()) ? lane_last_[z].k : 0; }
   // Continues the sequence held when it is a prefix of ids (shorter than ids, every token committed), else resumes the
   // checkpoint (see checkpoint below) of the longest such prefix: returns its length; else resets and returns 0.
   int prefix_begin(const int32_t* ids, int n);
@@ -239,6 +252,47 @@ class Qwen4Model {
   // sk = kNoTop: the logits only (sample_launch follows).
   static constexpr int kNoTop = 65;
   void verify_body(int k, int topk, int src, int sk = 0);
+  // Lanes (lanes.cc)
+  struct Lane {
+    int area = -1;     // -1: the running sequence
+    int r0 = 0, k = 0;  // its verify rows r0 .. r0 + k - 1
+    int src = 0, D = 0;  // its drafter and drafts
+  };
+  std::vector<Lane> lanes_, lane_last_;  // the step's lanes (lanes_ only while it runs), the last step's
+  bool lanes_on_ = false;     // run() is a batched verify (lanes_)
+  bool lanes_drafted_ = false;  // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
+  int bound_ = -1;            // the lane whose sequence the members hold (-1: the running sequence's own)
+  int64_t gtag_ = 0;          // graph keys of a bound lane (its area and slot: their pointers)
+  int lrow_ = 0;              // sample_launch / df_ctx: the lane's first row
+  int lmask_ = 0;             // sample_launch: the lane's first mask row (kLaneSlot z)
+  int vrows_ = kSpecMax;      // rows of the kept GDN inputs per layer (the lanes' rows packed)
+  int nlanes_ = 1;            // MAX_SEQS
+  std::vector<size_t> region_off_;  // offsets of seq_regions in an area
+  int* lane_pos_d_ = nullptr;   // [kMaxLanes]: a parked lane's position (slot z)
+  int* lane_pos_h_ = nullptr;   // (pinned)
+  std::vector<int*> lane_pt_d_, lane_pt_h_, lane_io_;  // per slot: page table (device, pinned), h_io_ (pinned)
+  int32_t* lane_out_d_ = nullptr;   // [kMaxLanes][1 + kSpecMax]: the sampler's results
+  Logprobs *lane_lp_d_ = nullptr, *lane_lp_h_ = nullptr;
+  int32_t* lane_top_h_ = nullptr;  // pinned [kMaxBatchRows]: every row's greedy token
+  std::map<std::vector<int>, cudaGraphExec_t> lgraphs_;  // batched verify graphs by the lanes' layout
+  void lane_bind(int z);    // the members <-> lane z's sequence (a parked one; again: back)
+  template <class F>
+  void each_lane(F&& f) {  // f(z, r0, k) with lane z bound
+    for (int z = 0; z < int(lanes_.size()); z++) {
+      lane_bind(z);
+      try {
+        f(z, lanes_[z].r0, lanes_[z].k);
+      } catch (...) {
+        lane_bind(z);
+        throw;
+      }
+      lane_bind(z);
+    }
+  }
+  void lanes_draft(const int32_t* lanes, int n);
+  void lanes_verify_body(int R);
+  void lanes_graph(const std::vector<int>& key, const std::function<void()>& body);
+  void lane_commit_body(int n);
   void verify_launch(const int32_t* ids, int k, int topk, int src, int sk = 0);  // up to the copy into io_ti / io_tl
   int mtp_draft_launch(int32_t next, int D);  // returns the D drafted (fewer near max_tokens); the drafts in mtp_out_d_
   void dflash_draft_launch(int32_t anchor);   // drafts in df_out_
@@ -268,7 +322,7 @@ class Qwen4Model {
   void mtp_draft_body(int T, int D);
   void commit_body(int n);
   // Runs body once eagerly, then (the next call with the key) captured into a CUDA graph of m and replayed.
-  void graph_run(std::map<int, cudaGraphExec_t>& m, int key, const std::function<void()>& body);
+  void graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, const std::function<void()>& body);
   void drop_pending();  // an uncommitted verify block is dropped (pos_d_ back to pos_)
   bool graphs_off() const;
   float* conv_st(int gi, int c) { return conv_all_[c] + size_t(gi) * kConvSt; }
@@ -322,10 +376,11 @@ class Qwen4Model {
   std::vector<int32_t> hist_;
   int pend_src_ = 0;
   bool mtp_keep_ = true;         // forward / commit keep their rows for the MTP (off while spec steps use DFlash 2)
-  // The verify block's GDN inputs per GDN layer (replayed by commit): raw conv inputs [gl][kSpecMax][8192],
-  // q / k [gl][kSpecMax][16][128], v [gl][kSpecMax][32][128], g / beta [gl][kSpecMax][32].
+  // The verify block's GDN inputs per GDN layer (replayed by commit): raw conv inputs [gl][vrows_][8192],
+  // q / k [gl][vrows_][16][128], v [gl][vrows_][32][128], g / beta [gl][vrows_][32] (a batched step: lane z's rows
+  // from its r0).
   float *vraw_ = nullptr, *vq_ = nullptr, *vk_ = nullptr, *vv_ = nullptr, *vg_ = nullptr, *vb_ = nullptr;
-  std::map<int, cudaGraphExec_t> vgraphs_, cgraphs_;  // verify graphs by (k, topk, copy), commit graphs by (n, copy)
+  std::map<int64_t, cudaGraphExec_t> vgraphs_, cgraphs_;  // verify graphs by (k, topk, copy), commit graphs by (n, copy)
   // MTP
   bool mtp_ = false;
   Layer mtp_l_;
@@ -343,7 +398,7 @@ class Qwen4Model {
   int32_t* mtp_out_d_ = nullptr;   // [kSpecMax]: drafts
   int* mtp_pos_d_ = nullptr;
   int mtp_cell_ = 0, mtp_rows_ = 0;  // the kept rows: first cell, count
-  std::map<int, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D)
+  std::map<int64_t, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D)
   // DFlash 2
   using DF = Qwen4DFlash2;
   struct DfLayer {
@@ -372,11 +427,12 @@ class Qwen4Model {
   float *df_hp_ = nullptr, *df_cv_ = nullptr, *df_lat_ = nullptr;
   int32_t *df_ci_ = nullptr, *df_out_ = nullptr;
   float* df_ws_ = nullptr;  // the attention's key splits, the top-16's chunks
-  std::map<int, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0)
+  std::map<int64_t, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0)
   void df_alloc();
   void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
   void df_ctx(int n);         // the context of n kept rows (positions *pos_d_ - n ..)
   void df_draft_body();
+  void df_draft_lanes_body();  // (lanes.cc's batched step: every lane's block)
   // Vision
   struct MmSpan {
     int start, gh, gw, row;  // positions start .. start + gh * gw - 1, rows of mm_ from row (-1: none yet)
@@ -505,7 +561,8 @@ class Qwen4Model {
   float* lin_ws_[2] = {};  // the fp32 GEMMs' K splits (linear_*w): main stream, side stream
   size_t lin_ws_bytes_ = 0;
   // MoE
-  static constexpr int kMoeVecMax = 16;  // tokens up to which the routed experts run as gg_moe_* (= kSpecMax: a verify
+  static constexpr int kMoeVecMax = 16;
+  int moe_vec_max_ = kMoeVecMax;  // (a batched verify: kMaxBatchRows, every token as a decode step would)  // tokens up to which the routed experts run as gg_moe_* (= kSpecMax: a verify
                                         // block computes every token as a decode step would)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,
         *eg_ = nullptr, *eu_ = nullptr, *ey_ = nullptr;

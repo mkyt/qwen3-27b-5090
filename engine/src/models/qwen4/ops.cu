@@ -258,22 +258,24 @@ __global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, 
 constexpr int kLinWave = 2 * 170;  // CTAs (2 per SM)
 template <class W>
 void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K, float* y, float* ws, size_t ws_bytes,
-                   cudaStream_t s) {
+                   cudaStream_t s, bool gemv) {
   if (T == 0) return;
-  if (T <= kGemvRows && K % 1024 == 0 && ldx % 4 == 0) {
+  if ((T <= kGemvRows || gemv) && K % 1024 == 0 && ldx % 4 == 0) {
     // (up to kGemvRows tokens as gemv calls of at most kGemvMax rows: every row the same arithmetic as one token's,
-    // so a speculative verify block gives a decode step's results)
+    // so a speculative verify block gives a decode step's results; gemv: any T, in calls of up to 32 rows)
     const dim3 g(N);
-    for (int t0 = 0; t0 < T; t0 += kGemvMax) {
+    for (int t0 = 0; t0 < T;) {
       const float* xt = x + t0 * ldx;
       float* yt = y + int64_t(t0) * N;
-      switch (std::min(kGemvMax, T - t0)) {
+      const int n = gemv && T - t0 >= 32 ? 32 : gemv && T - t0 >= 16 ? 16 : std::min(kGemvMax, T - t0);
+      switch (n) {
 #define Q4_GEMV(TT) \
   case TT: launch_pdl(gemv_kernel<W, TT>, dim3(g), dim3(128), 0, s, xt, ldx, w, N, K, yt); break;
-        Q4_GEMV(1) Q4_GEMV(2) Q4_GEMV(3) Q4_GEMV(4) Q4_GEMV(5) Q4_GEMV(6) Q4_GEMV(7) Q4_GEMV(8)
+        Q4_GEMV(1) Q4_GEMV(2) Q4_GEMV(3) Q4_GEMV(4) Q4_GEMV(5) Q4_GEMV(6) Q4_GEMV(7) Q4_GEMV(8) Q4_GEMV(16) Q4_GEMV(32)
 #undef Q4_GEMV
       }
       Q27_CUDA(cudaGetLastError());
+      t0 += n;
     }
   } else {
     Q27_CHECK(K % kLinBK == 0 && ldx % 4 == 0, "linear: K a multiple of 16, ldx of 4");
@@ -1520,13 +1522,13 @@ void mm_rows(const bf16* mm, const int32_t* ids, int n, int V, int K, float* out
 }
 
 void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, float* ws,
-                  size_t ws_bytes, cudaStream_t s) {
-  linear_launch<bf16>(x, ldx, w, T, N, K, y, ws, ws_bytes, s);
+                  size_t ws_bytes, cudaStream_t s, bool gemv) {
+  linear_launch<bf16>(x, ldx, w, T, N, K, y, ws, ws_bytes, s, gemv);
 }
 
 void linear_f32w(const float* x, int64_t ldx, const float* w, int T, int N, int K, float* y, float* ws,
-                 size_t ws_bytes, cudaStream_t s) {
-  linear_launch<float>(x, ldx, w, T, N, K, y, ws, ws_bytes, s);
+                 size_t ws_bytes, cudaStream_t s, bool gemv) {
+  linear_launch<float>(x, ldx, w, T, N, K, y, ws, ws_bytes, s, gemv);
 }
 
 void rms_quant(const float* x, int64_t ld, int rows, const float* w, int wrows, float eps, float* rinv, int8_t* q,

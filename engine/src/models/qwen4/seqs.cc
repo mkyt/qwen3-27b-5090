@@ -55,10 +55,35 @@ void Qwen4Model::alloc_areas() {
   const char* e = getenv("MAX_SEQS");
   const int n = e && *e ? std::clamp(atoi(e), 1, kMaxLanes) - 1 : 0;
   area_bytes_ = 0;
-  for (const Region& r : seq_regions()) area_bytes_ += r.bytes;
+  region_off_.clear();
+  for (const Region& r : seq_regions()) {
+    region_off_.push_back(area_bytes_);
+    area_bytes_ += r.bytes;
+  }
   areas_.resize(n);
   for (Area& a : areas_) a.dev = static_cast<char*>(dalloc(area_bytes_));
   if (n) log("qwen4: %d parking areas of %.1f MiB (MAX_SEQS %d)", n, area_bytes_ / 1048576.0, n + 1);
+  if (!n) return;
+  // The batched steps' per-slot buffers of the parked lanes (lanes.cc): position, page table, h_io_, the sampler's
+  // results and logprobs; every row's greedy token.
+  auto pinned = [&](size_t bytes) {
+    void* p = nullptr;
+    Q27_CUDA(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+    host_allocs_.push_back(p);
+    return p;
+  };
+  const int L = n + 1, tab = max_tokens_ / qw4::kPageTokens + 1;
+  lane_pos_d_ = dalloc_t<int>(L);
+  lane_pos_h_ = static_cast<int*>(pinned(size_t(L) * sizeof(int)));
+  for (int z = 0; z < L; z++) {
+    lane_pt_d_.push_back(dalloc_t<int>(tab));
+    lane_pt_h_.push_back(static_cast<int*>(pinned(size_t(tab) * sizeof(int))));
+    lane_io_.push_back(static_cast<int*>(pinned((size_t(io_ids_) + 2 * kSpecMax * 64 + 2 + kSpecMax) * 4)));
+  }
+  lane_out_d_ = dalloc_t<int32_t>(size_t(L) * (1 + kSpecMax));
+  lane_lp_d_ = dalloc_t<Logprobs>(L);
+  lane_lp_h_ = static_cast<Logprobs*>(pinned(size_t(L) * sizeof(Logprobs)));
+  lane_top_h_ = static_cast<int32_t*>(pinned(kMaxBatchRows * sizeof(int32_t)));
 }
 
 // The running sequence's host state <-> h.

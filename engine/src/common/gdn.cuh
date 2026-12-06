@@ -39,7 +39,8 @@ __global__ void conv_state_kernel(const float* qkv, int ld, float* state, int T)
 // Per token: S *= exp(g); kv = S^T k; sq = S^T q; delta = (v - kv) * beta; o = sq + delta (k.q);
 // S += k delta^T.
 constexpr int kCols = 32, kGroups = 8;
-// (st_in / st_out: the state before / after the T tokens; the same pointer updates it in place.)
+// (st_in / st_out: the state before / after the T tokens; the same pointer updates it in place; st_out null: not
+// written.)
 template <class M, bool kOut = true>
 __device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* k, const float* v, const float* g,
                                                    const float* beta, int T, const float* st_in, float* st_out,
@@ -88,6 +89,7 @@ __device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* 
 #pragma unroll
     for (int i = 0; i < kRows; i++) S[i] += sk[r * kRows + i] * d;
   }
+  if (!st_out) return;  // (the output only: a batched step's verify, its commit replays)
   float* so = st_out + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
   for (int i = 0; i < kRows; i++) so[(r * kRows + i) * M::kVDim + c0 + c] = S[i];
