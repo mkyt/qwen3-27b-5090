@@ -5,12 +5,32 @@ import array
 import ctypes
 import json
 import os
+import sys
 
 # One engine library per model architecture (Phase M), picked by the checkpoint's config.json model_type.
 MODEL_LIBS = {"qwen3_5": "q27"}  # Qwen3.8-27B
 DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json
 # Windows: the CMake build in engine/build (cmake -S engine -B engine/build); Linux: the dev image's /build.
 _DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name == "nt" else "/build/engine")
+
+
+_WARNED = set()
+
+
+def env(name, default=None):
+    """An environment switch of the shared runtime (QJET_*): QJET_X, else its old name Q27_X with a one-time
+    deprecation warning on stderr (the engine's qjet_env does the same for the switches it reads)."""
+    v = os.environ.get(name)
+    if v is not None:
+        return v
+    old = "Q27_" + name.removeprefix("QJET_")
+    v = os.environ.get(old)
+    if v is None:
+        return default
+    if old not in _WARNED:
+        _WARNED.add(old)
+        print(f"{old} is deprecated, use {name} (the old name will be removed)", file=sys.stderr)
+    return v
 
 
 def _file_name(name):
@@ -27,15 +47,15 @@ def model_type(model_dir):
 
 
 def library_path(model_dir=None):
-    """The engine library for a model directory (None: the default model). Q27_LIB names the library file for every
+    """The engine library for a model directory (None: the default model). QJET_LIB names the library file for every
     model, or a directory that holds the models' libraries."""
     mt = (model_type(model_dir) if model_dir else None) or DEFAULT_MODEL_TYPE
     if mt not in MODEL_LIBS:
         raise RuntimeError(f"{model_dir}: no engine library for model_type {mt!r} (supported: {', '.join(MODEL_LIBS)})")
-    env = os.environ.get("Q27_LIB")
-    if env and not os.path.isdir(env):
-        return env
-    return os.path.join(env or _DEFAULT_DIR, _file_name(MODEL_LIBS[mt]))
+    path = env("QJET_LIB")
+    if path and not os.path.isdir(path):
+        return path
+    return os.path.join(path or _DEFAULT_DIR, _file_name(MODEL_LIBS[mt]))
 
 
 LIB_PATH = None  # the library loaded (lib())
@@ -183,7 +203,7 @@ def lib(model_dir=None):
     for name, (args, res) in SIGNATURES.items():
         try:
             fn = getattr(_lib, name)
-        except AttributeError:  # an older build (Q27_LIB) without this entry point
+        except AttributeError:  # an older build (QJET_LIB) without this entry point
             continue
         fn.argtypes, fn.restype = args, res
     return _lib

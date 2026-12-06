@@ -14,7 +14,7 @@ class Pool {
   explicit Pool(std::string name, bool host_pinned = false) : name_(std::move(name)), host_(host_pinned) {}
   // A device pool committed through CUDA's virtual memory management, in chunks of kVmmChunk: parts of it can give
   // their memory back and take it again at the same addresses (release / restore). Where VMM is missing (or
-  // Q27_KV_VMM=0) the pool is one cudaMalloc and releases nothing.
+  // QJET_KV_VMM=0) the pool is one cudaMalloc and releases nothing.
   static constexpr size_t kVmmChunk = size_t(32) << 20;
   void use_vmm() { vmm_wanted_ = !host_; }
   bool vmm() const { return !chunks_.empty(); }

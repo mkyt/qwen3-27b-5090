@@ -61,8 +61,8 @@ def test_skinny_fp8(M, N, K):
 @pytest.mark.parametrize("fmt", ["fp4", "fp8", "bf16"])
 def test_rows_independent_of_m(fmt):
     """A token's row is bit-identical whatever the number of tokens (speculative verify vs decode), with the
-    M-independent split policy (Q27_SKINNY_EXACT=1, read at every launch)."""
-    os.environ["Q27_SKINNY_EXACT"] = "1"
+    M-independent split policy (QJET_SKINNY_EXACT=1, read at every launch)."""
+    os.environ["QJET_SKINNY_EXACT"] = "1"
     N, K = 5120, 17408
     ws = torch.zeros(WS, dtype=torch.uint8, device=dev)
     outs = {}
@@ -86,7 +86,7 @@ def test_rows_independent_of_m(fmt):
         else:
             call("q27t_skinny_bf16", M, N, K, a, b, d, ws, WS)
         outs[M] = d.cpu()
-    os.environ.pop("Q27_SKINNY_EXACT")
+    os.environ.pop("QJET_SKINNY_EXACT")
     for M, d in outs.items():
         assert torch.equal(d, outs[64][:M]), f"M={M}"
 

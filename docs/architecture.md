@@ -191,7 +191,7 @@ At startup the engine computes a plan, allocates each pool once and never calls 
   CPU) and sizes the surfaces, `kv_lend` empties whole blocks just below the parking areas as parking does (pages
   moved, checkpoints evicted if it must) and unmaps their chunks, and `kv_unlend` maps them again when the decode
   is done (tens of milliseconds each way; running kernels are not waited for). If the pool cannot spare it, the
-  video is decoded with one decoder and the memory is taken beyond the budget. Without VMM (`Q27_KV_VMM=0`) the
+  video is decoded with one decoder and the memory is taken beyond the budget. Without VMM (`QJET_KV_VMM=0`) the
   pool is one allocation and nothing is lent.
 - **Host memory** (pinned): the embedding table (2.4 GiB), the prefix-cache checkpoints (`STATE_HOST_CACHE`,
   4 GiB), the vision tower (0.9 GiB) and the image embeddings.
@@ -328,7 +328,7 @@ Prefill runs in chunks of 2,048 tokens through the same weights.
   most prefill shapes (gdn z 1.8-2.7% and BF16 0.5-1% slower) and the prefill 0.6% / 0.0% faster at 19K / 73K. The K
   loop keeps its stage arithmetic on the uniform datapath, the producer warp issues its loads from one elected lane
   without a branch, and the tiles go N fastest unless the weights exceed L2. The GEMMs run at the power limit (P5-3), so instructions and bytes, not stalls, set their speed.
-- **Attention** (`attention.cu`, flash attention on tensor cores, `Q27_ATTN_FP8`):
+- **Attention** (`attention.cu`, flash attention on tensor cores, `QJET_ATTN_FP8`):
   - FP8 KV cache (mode 2): Q K^T and P V on FP8 MMAs; K and V as stored, Q with a per-row scale, P scaled by 256
     into E4M3. Exponentials in f16x2 with base 2, masking only on the diagonal chunk (P5-10).
   - NVFP4 KV cache (mode 3, default): Q K^T on the native FP4 MMA with K as stored and Q quantized to NVFP4, and
@@ -462,7 +462,7 @@ over the temporal patch instead of one image twice; attention, position embeddin
   vision tower's input path.
 - Under WSL2 a decode first wakes the GPU (`wake_gpu`): a CUDA context created and destroyed at once raises it to
   P1 for about 6 s, without a clock or power setting. It costs about 0.1 s and, for that long, 0.5 GiB of device
-  memory, at most once in 2 s (`Q27_NVDEC_WAKE`; not part of the decode times below). Without it a decode starting
+  memory, at most once in 2 s (`QJET_NVDEC_WAKE`; not part of the decode times below). Without it a decode starting
   in P8 could hang until Windows reset the engine (TDR), and the process lost its CUDA context. A decode that loses
   the context all the same returns -4 (`videoproc.DeviceLost`): the engine process exits, the request gets HTTP 503
   (not the 400 of a broken video) and the server starts a new engine.
@@ -528,7 +528,7 @@ Responses API (for Codex), and Anthropic messages and count_tokens (for Claude C
   planner: `q27_plan` runs the constructor's planning (the pools, `MAX_TOKENS_FIT`, the KV pool) for a given free
   and total device memory and stops before the first CUDA call, so the prediction is the startup log's numbers
   exactly. A helper process runs the plans, since each sets the environment the engine reads.
-- Loading (`engine/src/common/prefetch.cc`): the loaders plan the byte ranges they read, `Q27_LOAD_THREADS` threads read
+- Loading (`engine/src/common/prefetch.cc`): the loaders plan the byte ranges they read, `QJET_LOAD_THREADS` threads read
   them ahead into pinned slots (the embedding straight into its pinned table), and the loaders upload them in plan
   order as before. The prefix cache's pinned state slots (4 GiB) are allocated after startup, one by one while the
   engine is idle (`q27_cache_grow`) or when a checkpoint needs one.
@@ -556,14 +556,14 @@ and computes plainly.
   - a request in a batch equals the request alone,
   - a prefill resumed from a checkpoint equals the prefill that ran through, at any 64-aligned boundary,
   - parking, swapping and moving KV pages change nothing, nor does lending KV pool memory for a video decode
-    (`scripts/lend_test.py`) or mapping the pool through VMM (golden identical with `Q27_KV_VMM=0`),
+    (`scripts/lend_test.py`) or mapping the pool through VMM (golden identical with `QJET_KV_VMM=0`),
   - `VISION=host` equals `VISION=bf16`.
 
   One caveat: the skinny GEMM splits K differently for one row than for several (it is faster), so a decode row
   and a verify row of the same token can differ in the last bit. Tests that compare across row counts set
-  `Q27_SKINNY_EXACT=1`; the verify rows of a step and the rows of a batch always use the same split. Likewise tree
+  `QJET_SKINNY_EXACT=1`; the verify rows of a step and the rows of a batch always use the same split. Likewise tree
   verification (`Q27_SPEC_PATHS` > 1) runs its attention on CUDA cores while decode and chains use tensor cores, so
-  the tests set `Q27_ATTN_TC=0` for trees; with it, greedy trees match plain decoding and the chi-square tests pass.
+  the tests set `QJET_ATTN_TC=0` for trees; with it, greedy trees match plain decoding and the chi-square tests pass.
 - **Speculative sampling** is tested statistically (`scripts/spec_sampling_test.py`): the token frequencies with
   and without speculation agree (chi-square tests over 2,000 samples each).
 - **Quality options** (weights, KV cache type, attention numerics) are judged on the BF16 original's distributions

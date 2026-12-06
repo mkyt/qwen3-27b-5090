@@ -104,7 +104,7 @@ gate without an explicit decision, recorded below with its numbers.
   200 -> 130 us, the speculative step at 131K 17.34 -> 15.97 ms (-7.9%), eight requests of 32K each -8%. Plain
   decode +0.2 to 1.4%. Golden on the decode path against the BF16 original: KL 0.0344 -> 0.0359; needle retrieval
   at 256K 56 -> 57 of 64. With the FP8 KV cache the verify is already near its read time and gains 0 to 2%, so it
-  is not the default there (`Q27_ATTN_TC_F8=1`). Rows of one token stay bit-identical across 1 to 8 tokens.
+  is not the default there (`QJET_ATTN_TC_F8=1`). Rows of one token stay bit-identical across 1 to 8 tokens.
 - **P3-36: the 16-row verify attention (DSpine).** A verify of 11 to 16 rows needs 5 or 6 compute warps of 16 rows.
   With 4 producer warps that instance was capped at 168 registers (3 warps per SMSP) and spilled; with 2 producer
   warps it keeps 255 registers: one NVFP4 layer at 32K keys, 16 rows, 93.9 -> 50.2 us (8 rows: 44.4 us), DSpine's
@@ -163,7 +163,7 @@ gate without an explicit decision, recorded below with its numbers.
   exactly (a strict test). Short-context decode came out 1.36 to 1.62 times SGLang's DFlash2 on the same GPU.
 - **One split-K for every row count** (2026-11, v0.6.2, issue #9). From 2026-10-05 the skinny GEMMs split K more
   finely for one row (plain decode) than for verify and batched rows, and the strict test above kept passing only
-  because it set `Q27_SKINNY_EXACT=1`. With the default settings the different summation order flipped FP4
+  because it set `QJET_SKINNY_EXACT=1`. With the default settings the different summation order flipped FP4
   roundings of the activations, and greedy output of `SPEC=none` and of a drafter parted within 5 to 82 tokens
   (NVIDIA's weights, NVFP4 KV, DSpine): both were exact samples of slightly different logits, but "lossless" did
   not hold against plain decoding. Making every M use the split that a single row now shares with the wider calls
@@ -285,7 +285,7 @@ gate without an explicit decision, recorded below with its numbers.
   gate / up, which only feed SiLU and FP4 quantization).
 - **P5-4: chunks of 2,048 tokens.** At 32K, chunks of 2,048 / 4,096 / 8,192 took 4.66 / 4.60 / 4.54 s: 2.5% for 4
   times the activation memory.
-- **FP8 prefill attention** (`Q27_ATTN_FP8=2`, the FP8 KV default). Q K^T and P V on FP8 MMAs: one 32K layer
+- **FP8 prefill attention** (`QJET_ATTN_FP8=2`, the FP8 KV default). Q K^T and P V on FP8 MMAs: one 32K layer
   81.4 -> 47.1 ms, a 194K prefill 65 -> 45 s. Golden and needle retrieval (256K: 57 of 64 against 58 for BF16)
   indistinguishable from the BF16 attention. Subtracting K's mean (SageAttention) is unnecessary: K is already
   stored in FP8 with scale 1.

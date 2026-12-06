@@ -151,7 +151,7 @@ def cmd_spec(args, tok, proc):
     from qwen27b.weights import TARGET, draft_snapshot, snapshot
 
     os.environ.setdefault("VISION", "bf16")
-    os.environ["Q27_SKINNY_EXACT"] = "1"  # (verify-sized GEMMs with the decode summation order, as bench_spec.py)
+    os.environ["QJET_SKINNY_EXACT"] = "1"  # (verify-sized GEMMs with the decode summation order, as bench_spec.py)
     eng = Engine(snapshot(*TARGET), max_tokens=8192, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     ok = True
     for name in args.cases:

@@ -271,7 +271,7 @@ class EngineClient:
     def start(self):
         free = HUB.device_free_now()
         HUB.engine_starting()
-        cfg = dict(self.cfg, env=dict(self.cfg.get("env", {}), Q27_DEVICE_FREE_BYTES=None if free is None else str(free)))
+        cfg = dict(self.cfg, env=dict(self.cfg.get("env", {}), QJET_DEVICE_FREE_BYTES=None if free is None else str(free)))
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe()
         self.proc = ctx.Process(target=worker.run, args=(child, cfg), daemon=True, name="q27-engine")

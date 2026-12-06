@@ -2,7 +2,7 @@
 (frontend/structured.py) and mask writers (frontend/worker.py).
 
 same: with the masks, speculative decoding (spec_draft + masks + spec_step) must give the tokens of plain decoding
-(forward_sample with row 0 masked; Q27_SKINNY_EXACT=1 computes the verify rows as decode rows), greedy, for a JSON
+(forward_sample with row 0 masked; QJET_SKINNY_EXACT=1 computes the verify rows as decode rows), greedy, for a JSON
 schema, any JSON object, a regex and a choice; the output must match the grammar and end with EOS.
 
 late: thinking on, the grammar starting after </think> (spec_begin's until ends the step there, Engine.spec_set_masked
@@ -57,7 +57,7 @@ def main():
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     ap.add_argument("--speed", action="store_true", help="also time the steps with and without the masks")
     args = ap.parse_args()
-    os.environ.setdefault("Q27_SKINNY_EXACT", "1")
+    os.environ.setdefault("QJET_SKINNY_EXACT", "1")
     os.environ.setdefault("MAX_SEQS", "4")  # (parking areas and batched steps)
 
     import llguidance
@@ -268,8 +268,8 @@ def main():
 
     if args.speed:
         print("== speed", flush=True)
-        os.environ.pop("Q27_SKINNY_EXACT", None)
-        eng.configure(Q27_SKINNY_EXACT=None)
+        os.environ.pop("QJET_SKINNY_EXACT", None)
+        eng.configure(QJET_SKINNY_EXACT=None)
         ids = chat(CASES[1][1])
         for smp in ((0.0, 1, 1.0), (1.0, 20, 0.95)):
             for rep in range(2):

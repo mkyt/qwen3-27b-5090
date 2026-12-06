@@ -21,7 +21,7 @@ CFG = TextConfig(hidden=5120, vocab=248320, layer_types=[], n_heads=H, n_kv_head
 F8_TOL = {1: 0.03, 2: 0.05}
 F8_TOL_FP4 = {2: 0.07, 3: 0.13}  # NVFP4 KV rounded to E4M3 for mode 2: about 4.1% (emulation 4.2%); mode 3 (Q in
 # NVFP4 for the FP4 Q K^T, P7-8): about 8.8% (emulation 8.9%)
-# Decode / verify with FP8 MMAs (Q27_ATTN_TC_F8, P7-7): the prefill's mode-2 numerics.
+# Decode / verify with FP8 MMAs (QJET_ATTN_TC_F8, P7-7): the prefill's mode-2 numerics.
 # K FP8 + V NVFP4 (PK-7): V rounded to E4M3 for the FP8 MMAs, as NVFP4's mode 2.
 TC8_TOL = {"fp8": 0.05, "nvfp4": 0.07, "fp8k_nvfp4v": 0.07}
 MIX = "fp8k_nvfp4v"
@@ -84,15 +84,15 @@ def rel_err(a, b):
                                   ("nvfp4", 3), (MIX, 2)])
 def test_attention_calls(kv, f8, decode, tc8, monkeypatch):
     """K FP8 + V NVFP4: the prefill runs mode 2 only and the decode FP8 MMAs only; its decode with tc8 = 0 is the
-    CUDA-core kernel (Q27_ATTN_TC=0, the tree verify's)."""
+    CUDA-core kernel (QJET_ATTN_TC=0, the tree verify's)."""
     if f8 and decode and kv != MIX:
-        pytest.skip("Q27_ATTN_FP8 is the prefill kernel only")
+        pytest.skip("QJET_ATTN_FP8 is the prefill kernel only")
     if tc8 and kv == "bf16":
-        pytest.skip("Q27_ATTN_TC_F8 needs FP8 or NVFP4 KV")
-    monkeypatch.setenv("Q27_ATTN_FP8", str(f8))
-    monkeypatch.setenv("Q27_ATTN_TC_F8", str(tc8))
+        pytest.skip("QJET_ATTN_TC_F8 needs FP8 or NVFP4 KV")
+    monkeypatch.setenv("QJET_ATTN_FP8", str(f8))
+    monkeypatch.setenv("QJET_ATTN_TC_F8", str(tc8))
     if kv == MIX and decode and not tc8:
-        monkeypatch.setenv("Q27_ATTN_TC", "0")
+        monkeypatch.setenv("QJET_ATTN_TC", "0")
     pages = 48
     page_table = torch.randperm(pages, dtype=torch.int32).to(dev)  # scrambled physical pages
     kc, vc = new_kv(kv, pages)
@@ -125,10 +125,10 @@ def test_attention_calls(kv, f8, decode, tc8, monkeypatch):
         mask = torch.arange(L, device=dev)[None, :] > torch.arange(pos, pos + T, device=dev)[:, None]
         o = torch.einsum("htl,lhd->thd", scores.masked_fill(mask, float("-inf")).softmax(-1), Vf)
         ref = (o.reshape(T, H * D) * torch.sigmoid(qg[..., D:].reshape(T, H * D)))
-        # Both paths run on tensor cores with Q and P rounded to BF16 (Q27_ATTN_PREFILL_TC=0: the
+        # Both paths run on tensor cores with Q and P rounded to BF16 (QJET_ATTN_PREFILL_TC=0: the
         # CUDA-core prefill kernel in fp32).
-        # FP8 MMAs (Q27_ATTN_FP8): P (and Q) in E4M3.
-        tol = 1e-4 if os.environ.get("Q27_ATTN_PREFILL_TC") == "0" and not (decode and T <= 8) else 1e-2
+        # FP8 MMAs (QJET_ATTN_FP8): P (and Q) in E4M3.
+        tol = 1e-4 if os.environ.get("QJET_ATTN_PREFILL_TC") == "0" and not (decode and T <= 8) else 1e-2
         if f8 and not (decode and T <= 8):
             tol = F8_TOL_FP4[f8] if kv in ("nvfp4", MIX) else F8_TOL[f8]
         if kv == MIX and decode and T <= 8 and not tc8:
@@ -153,8 +153,8 @@ def test_attention_calls(kv, f8, decode, tc8, monkeypatch):
 def test_decode_rows_independent_of_t(kv, tc8, pos, T, monkeypatch):
     """A chain of T new tokens (the speculative verify; 16: DSpine's) gives each token exactly the decode result
     (the decode runs a token on 4 warps, the verify a token per warp; 30000: many chunks per split).
-    tc8: Q27_ATTN_TC_F8 ("": the default, FP8 MMAs with FP8 and NVFP4 KV)."""
-    monkeypatch.setenv("Q27_ATTN_TC_F8", tc8)
+    tc8: QJET_ATTN_TC_F8 ("": the default, FP8 MMAs with FP8 and NVFP4 KV)."""
+    monkeypatch.setenv("QJET_ATTN_TC_F8", tc8)
     pages = max(72, (pos + T) // PAGE + 8)
     page_table = torch.randperm(pages, dtype=torch.int32).to(dev)
     if kv == "bf16":
@@ -182,7 +182,7 @@ def test_decode_rows_independent_of_t(kv, tc8, pos, T, monkeypatch):
 def test_prefill_rows_independent_of_tiling(kv, f8, T, cut, monkeypatch):
     """A prefill cut anywhere (the prefix cache resumes there) gives the same rows as an uncut one, also
     across the key split (blocks ending past 1024 keys)."""
-    monkeypatch.setenv("Q27_ATTN_FP8", str(f8))
+    monkeypatch.setenv("QJET_ATTN_FP8", str(f8))
     pages = (T + PAGE - 1) // PAGE
     page_table = torch.randperm(pages, dtype=torch.int32).to(dev)
     kc, vc = new_kv(kv, pages)
@@ -203,7 +203,7 @@ def test_prefill_rows_independent_of_tiling(kv, f8, T, cut, monkeypatch):
 def test_prefill_nvfp4_stage_same_rows(T, pos, monkeypatch):
     """P7-8: NVFP4 KV, mode 2: the keys rounded to E4M3 once into the stage give the rows of the per-CTA
     conversion bit for bit."""
-    monkeypatch.setenv("Q27_ATTN_FP8", "2")
+    monkeypatch.setenv("QJET_ATTN_FP8", "2")
     n = pos + T
     pages = (n + PAGE - 1) // PAGE
     page_table = torch.randperm(pages + 3, dtype=torch.int32)[:pages].to(dev)
@@ -217,7 +217,7 @@ def test_prefill_nvfp4_stage_same_rows(T, pos, monkeypatch):
     ws = torch.empty(T * H * 2 * (D + 2) * 4, dtype=torch.uint8, device=dev)
     outs = []
     for stage in ("0", "1"):
-        monkeypatch.setenv("Q27_ATTN_FP4_STAGE", stage)
+        monkeypatch.setenv("QJET_ATTN_FP4_STAGE", stage)
         out = torch.full((T, H * D), float("nan"), device=dev)
         call("q27t_attention", q_out[pos:].contiguous(), qg[pos:].contiguous(), T, pos, kc, vc, KV_CODE["nvfp4"],
              page_table, out, ws, ws.numel())

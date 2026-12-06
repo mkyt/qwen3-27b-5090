@@ -27,7 +27,7 @@ class Prefetcher {
   };
   static constexpr size_t kSlotBytes = 32 << 20;
 
-  // Q27_LOAD_THREADS threads (default 8; 1: one thread, still ahead of the uploads).
+  // QJET_LOAD_THREADS threads (default 8; 1: one thread, still ahead of the uploads).
   explicit Prefetcher(std::vector<Read> reads);
   ~Prefetcher();
   Prefetcher(const Prefetcher&) = delete;
@@ -60,7 +60,7 @@ class Prefetcher {
   std::vector<std::thread> threads_;
 };
 
-// Q27_LOAD_THREADS (default 8).
+// QJET_LOAD_THREADS (default 8).
 int load_threads();
 
 }  // namespace q27

@@ -39,6 +39,10 @@ What it takes for a setting to change depends on who reads it, and when:
 - Only variables listed in the `serve` service of `compose.yaml` reach the container. That is all of this page except
   `HOST` and `PORT` (published by compose, above), the Windows package's, and most of
   [Development switches](#development-switches): add those in `compose.override.yaml`.
+- Names: the serving settings have no prefix (`WEIGHTS`, `KV_DTYPE`, ...). Switches of the shared engine code and
+  runtime (kernels, memory, loading, video decoding, the library path) start with `QJET_`; switches of one model
+  start with that model's prefix (Qwen3.8-27B: `Q27_`). The shared switches were called `Q27_*` before: the old names
+  (`Q27_LOAD_THREADS`, `Q27_LIB`, ...) still work, with a warning in the log, when the new name is unset.
 
 ## Using it from other machines
 
@@ -136,9 +140,9 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 | `VIDEO_MAX_TOKENS` | the checkpoint's 12,288 | Tokens of a video at most (the pixels of all its sampled frames together, 2,048 per token; the checkpoint's `size.longest_edge`), besides the time stamps of its pairs. A pair of frames takes at most 768 tokens all the same, so a video of up to 16 pairs (16 s at 2 frames per second) keeps its size; longer ones get larger frames. A request's `mm_processor_kwargs.size.longest_edge` replaces it for that request ([Long videos](#long-videos)) |
 | `VIDEO_MAX_FRAMES` | the checkpoint's 768 | Frames sampled from a video at most (2 per second until then), and the most a request's `num_frames` / `min_frames` / `max_frames` may ask for |
 | `VRAM_BUDGET_GIB` / `WDDM_MARGIN_GIB` | free − 0.6 / 0.6 | VRAM budget and the margin kept free for the display driver. The budget is never above the automatic one (free − margin, at most 30.3 GiB for the process): beyond it the driver moves memory to system RAM without an error, about 7 times slower. A higher `VRAM_BUDGET_GIB` is lowered, with a line in the log |
-| `Q27_DEVICE_FREE_BYTES` | set by the server | Free VRAM with other programs counted (NVML), which the engine's budget uses if it is below what `cudaMemGetInfo` says |
+| `QJET_DEVICE_FREE_BYTES` | set by the server | Free VRAM with other programs counted (NVML), which the engine's budget uses if it is below what `cudaMemGetInfo` says |
 | `MIN_KV_TOKENS` | 0 | Do not start the engine if the KV pool would hold fewer tokens (other programs are using the GPU, or a low budget). 0: start with the KV pool that fits ([Too little VRAM](#too-little-vram)) |
-| `Q27_LOAD_THREADS` | 8 | Threads that read the weight files ahead of the uploads (the bytes loaded are the same with any number). On WSL2 one read stream from a Windows drive (`/mnt/d`, virtiofs) gets 1.2–1.5 GB/s; 4 to 16 threads reach the filesystem's 2.6–2.8 GB/s, and the engine starts in about 10 s instead of 18–21 s. A copy of the weights on the Linux file system, `cache/weights/<org>--<name>/<revision>/` (`cp -L` of the HF snapshot; used before the HF cache when present; the serve container sees it when `compose.override.yaml` mounts `./cache/weights:/work/cache/weights:ro`), starts in about 3.3 s while it is in the page cache |
+| `QJET_LOAD_THREADS` | 8 | Threads that read the weight files ahead of the uploads (the bytes loaded are the same with any number). On WSL2 one read stream from a Windows drive (`/mnt/d`, virtiofs) gets 1.2–1.5 GB/s; 4 to 16 threads reach the filesystem's 2.6–2.8 GB/s, and the engine starts in about 10 s instead of 18–21 s. A copy of the weights on the Linux file system, `cache/weights/<org>--<name>/<revision>/` (`cp -L` of the HF snapshot; used before the HF cache when present; the serve container sees it when `compose.override.yaml` mounts `./cache/weights:/work/cache/weights:ro`), starts in about 3.3 s while it is in the page cache |
 | `SERVE_TAG` | `latest` | Tag of the serving image `ghcr.io/mkyt/qwen3-27b-5090` (compose): `latest` (main), a version such as `1.0.0`, or `sha-<commit>`. `docker compose pull serve` fetches it; `--build` builds it from the checkout instead |
 | `ENGINE_AUTOSTART` | 1 | 0: the server starts with the engine stopped (no VRAM in use). Requests get 503 until it is started at `/ui` or with `POST /admin/engine`; with `ENGINE_IDLE_UNLOAD_S` above 0, the first generation request loads it instead |
 | `ENGINE_IDLE_UNLOAD_S` | 0 | Seconds without a request after which the engine stops and frees its VRAM; the next generation request loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays ready |
@@ -149,9 +153,9 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `Q27_ATTN_FP8` | empty | Prefill attention MMAs, read per call. Empty: `2` with FP8 KV, `3` with NVFP4 KV (`2` without the staging buffer). FP8 KV: `2` QK^T and P·V in FP8, `1` P·V only, `0` BF16. NVFP4 KV: `3` QK^T on native FP4 MMAs (Q quantized to NVFP4, K as cached, V from the E4M3 staging buffer; P7-8), `2` K and V rounded to E4M3 for FP8 MMAs, otherwise exact in f16. FP8 K + NVFP4 V KV: `2` only |
-| `Q27_ATTN_FP4_STAGE` | 1 | NVFP4 KV prefill: `1` converts the context to an E4M3 staging buffer once per layer and chunk (mode 3: V only, 1 KiB per token of `max_tokens`, 256 MiB at 262K; with `Q27_ATTN_FP8=2` at startup K and V, 2 KiB per token, bit-identical to per-CTA conversion). `0`: convert in every CTA (mode 2). Sized at startup, read per call. FP8 K + NVFP4 V KV: V only, always; `0` is refused |
-| `Q27_ATTN_TC_F8` | empty | Decode / verify attention MMAs, read per call. Empty or `1`: FP8 with FP8 and NVFP4 KV (P7-7; FP8 KV since P3-36), `0`: BF16 / f16 (a 16-row verify then takes two launches with FP8 KV). FP8 means Q in E4M3 with per-row scales, NVFP4 KV re-rounded to E4M3, P in E4M3: 8% faster speculative steps at 131K and at 8 x 32K, no change on golden or needle retrieval. FP8 K + NVFP4 V KV: always on |
+| `QJET_ATTN_FP8` | empty | Prefill attention MMAs, read per call. Empty: `2` with FP8 KV, `3` with NVFP4 KV (`2` without the staging buffer). FP8 KV: `2` QK^T and P·V in FP8, `1` P·V only, `0` BF16. NVFP4 KV: `3` QK^T on native FP4 MMAs (Q quantized to NVFP4, K as cached, V from the E4M3 staging buffer; P7-8), `2` K and V rounded to E4M3 for FP8 MMAs, otherwise exact in f16. FP8 K + NVFP4 V KV: `2` only |
+| `QJET_ATTN_FP4_STAGE` | 1 | NVFP4 KV prefill: `1` converts the context to an E4M3 staging buffer once per layer and chunk (mode 3: V only, 1 KiB per token of `max_tokens`, 256 MiB at 262K; with `QJET_ATTN_FP8=2` at startup K and V, 2 KiB per token, bit-identical to per-CTA conversion). `0`: convert in every CTA (mode 2). Sized at startup, read per call. FP8 K + NVFP4 V KV: V only, always; `0` is refused |
+| `QJET_ATTN_TC_F8` | empty | Decode / verify attention MMAs, read per call. Empty or `1`: FP8 with FP8 and NVFP4 KV (P7-7; FP8 KV since P3-36), `0`: BF16 / f16 (a 16-row verify then takes two launches with FP8 KV). FP8 means Q in E4M3 with per-row scales, NVFP4 KV re-rounded to E4M3, P in E4M3: 8% faster speculative steps at 131K and at 8 x 32K, no change on golden or needle retrieval. FP8 K + NVFP4 V KV: always on |
 
 ## Long videos
 
@@ -264,7 +268,7 @@ finer time.
   restarts), the last 500 entries.
 
 The page also starts, stops and restarts the engine (a start takes about 3.3 s with the weights in the page cache, about 10 s
-reading them from a Windows drive under WSL2: see `Q27_LOAD_THREADS`). The engine process holds all the VRAM; the HTTP server
+reading them from a Windows drive under WSL2: see `QJET_LOAD_THREADS`). The engine process holds all the VRAM; the HTTP server
 holds none, so stopping the engine frees the GPU for other work while the service and the page stay up. Requests in
 flight fail with 503, and so do new ones until the engine is started again. The prefix cache is lost. The same from
 a script: `curl -s -X POST localhost:8000/admin/engine -H 'Content-Type: application/json' -d '{"action": "stop"}'`
@@ -412,7 +416,7 @@ draft vocabulary, only to build its own head: the copy then lives in the KV pool
 afterwards). Weight-only checkpoints
 (NVFP4A16), other engines' formats and checkpoints that mix in other types are refused with the tensor at
 fault (GGUF files: [below](#gguf-files)). `scripts/download_weights.py` runs the engine's checks on the safetensors headers before it downloads anything
-(it needs the engine library, `Q27_LIB`).
+(it needs the engine library, `QJET_LIB`).
 
 The stats page lists the downloaded checkpoints of the model under the start settings. The server keeps the tokenizer
 of the weights it started with, so it starts an engine only on weights whose tokenizer has the same ids (vocabulary,
@@ -582,26 +586,26 @@ All default to the faster setting. Except those marked static, they can be switc
 | --- | --- |
 | `Q27_PROFILE=1` | GPU time per operation, also inside CUDA graphs (`Engine.profile_dump()`) |
 | `Q27_GGUF=/path/model.gguf` | Experimental (static): take the text model's weights from a GGUF file of Qwen3.8-27B (llama.cpp's `qwen35` export, e.g. unsloth's `UD-Q4_K_XL`; block types Q4_0, Q4_1, Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS) instead of the model directory, whose `config.json`, `generation_config.json` and vision tower are still used. The GEMMs run on the blocks as they are, with q8_1 activations as llama.cpp's. With a draft model, an NVFP4 copy of the GGUF's `lm_head` is made at load for it (with the draft vocabulary, in load-time scratch only) |
-| `Q27_NO_GRAPH=1` / `Q27_NO_PDL=1` / `Q27_NO_SKINNY=1` | Disable CUDA graphs / programmatic dependent launch / the skinny GEMMs |
+| `Q27_NO_GRAPH=1` / `QJET_NO_PDL=1` / `Q27_NO_SKINNY=1` | Disable CUDA graphs / programmatic dependent launch / the skinny GEMMs |
 | `Q27_SKINNY_CHECK=1` | Compare the skinny GEMMs with the prefill GEMMs and log the difference |
-| `Q27_GG_VEC_MAX` | GGUF weights: rows (tokens) up to which the skinny GEMM takes the dp4a kernel (one lane per weight row; default 2, 0 = always the mma kernel). Both give the same outputs bit for bit; the dp4a kernel is faster for 1 to 2 rows (decode without a draft: 76 -> 82 tok/s) |
-| `Q27_SKINNY_EXACT=1` | Split K for every row count as decode did before v0.6.2 (2 waves rounded up; a row's result stays independent of M) |
-| `Q27_SKINNY_M1_UP=1` | The pre-v0.6.2 default: one-row calls (plain decode) split K into 2 waves rounded up, wider calls rounded down. Plain decode about 1% faster, but a token's result then depends on M, and greedy speculative decoding no longer reproduces `SPEC=none` exactly |
-| `Q27_SKINNY_EXT_REDUCE_M` | Rows from which the skinny GEMM's split-K reduction runs as a separate kernel (default 1: M >= 2; at M = 1 the last CTA reduces; same result; P7-4) |
+| `QJET_GG_VEC_MAX` | GGUF weights: rows (tokens) up to which the skinny GEMM takes the dp4a kernel (one lane per weight row; default 2, 0 = always the mma kernel). Both give the same outputs bit for bit; the dp4a kernel is faster for 1 to 2 rows (decode without a draft: 76 -> 82 tok/s) |
+| `QJET_SKINNY_EXACT=1` | Split K for every row count as decode did before v0.6.2 (2 waves rounded up; a row's result stays independent of M) |
+| `QJET_SKINNY_M1_UP=1` | The pre-v0.6.2 default: one-row calls (plain decode) split K into 2 waves rounded up, wider calls rounded down. Plain decode about 1% faster, but a token's result then depends on M, and greedy speculative decoding no longer reproduces `SPEC=none` exactly |
+| `QJET_SKINNY_EXT_REDUCE_M` | Rows from which the skinny GEMM's split-K reduction runs as a separate kernel (default 1: M >= 2; at M = 1 the last CTA reduces; same result; P7-4) |
 | `Q27_DRAFT_ATTN_TC=0` | The draft's attention on CUDA cores (default: tensor cores; P7-4) |
 | `Q27_SKIP=norm,silu,gdn,attn,gemm,gemm4,gemm8,draft,dctx` | Skip a kind of kernel to measure its share of the time (`gemm4` / `gemm8`: FP4 / FP8 GEMMs only; `draft` / `dctx`: the draft model / its context update in a speculative step; the output is garbage) |
 | `Q27_DECODE_MEMCPY=1` | Decode inputs and outputs by copies instead of mapped pinned memory |
-| `Q27_ATTN_TC=0` | Decode / verify attention on CUDA cores (tree verification always uses them) |
-| `Q27_ATTN_TC_DEC=0` | Decode (T = 1) attention with one warp per token (same result) |
-| `Q27_ATTN_TC8_GRP=0` | With the FP8 MMAs (`Q27_ATTN_TC_F8`), compute T <= 2 in one warp instead of four (same result; static) |
+| `QJET_ATTN_TC=0` | Decode / verify attention on CUDA cores (tree verification always uses them) |
+| `QJET_ATTN_TC_DEC=0` | Decode (T = 1) attention with one warp per token (same result) |
+| `QJET_ATTN_TC8_GRP=0` | With the FP8 MMAs (`QJET_ATTN_TC_F8`), compute T <= 2 in one warp instead of four (same result; static) |
 | `Q27_KV_BLOCK=N` | Pages per block of the KV pool (P7-13; default the smallest count whose slice is >= 2 MiB: 57 for NVFP4, 32 for FP8, 16 for BF16). 1 lays pages out one by one (long-context decode 1.5% slower). Read at startup |
 | `Q27_PAGES_HIGH=1` | Hand out KV pages from the top (tests, P7-13): the KV cache then occupies the parking areas, so every park moves pages. Read at startup |
-| `Q27_KV_VMM=0` | Allocate the KV pool in one `cudaMalloc` instead of through CUDA's virtual memory management: then no KV pool memory is lent to video decoding, and NVDEC's surfaces are taken beyond the VRAM budget. Read at startup |
-| `Q27_NVDEC_WAKE=0` / `1` | Before a video decode, wake the idle GPU by creating and destroying a CUDA context (about 0.1 s and, for that long, 0.5 GiB of device memory; no clock or power setting is changed; at most once in 2 s). Default: on under WSL2 only, where an NVDEC decode starting on a GPU idled down to P8 could hang until Windows reset it, which ends the engine process. 0: never. 1: also elsewhere. Read at the first decode |
-| `Q27_ATTN_PREFILL_TC=0` | Prefill attention on CUDA cores (static) |
-| `Q27_GDN_CHUNK=0` / `1` | GDN in prefill: 0 = sequential (static); 1 = the chunk prep writes W and U (P5-2, read per call). Default 2: the prep writes only (I + L)^-1 and the chunk kernel forms delta itself (P5-14, prefill +1.9% at 19K) |
-| `Q27_AB_TC=1` | Prefill in_proj_a / b (T > 8): one block per 32 tokens over all of K (before P5-16, read per call). Default: K split in 4 over a cluster, partial sums added in order (prompts of 128 / 512 tokens +7.4 / +6.4%) |
-| `Q27_AB_NORM=0` | Prefill: the input RMSNorm writes its fp32 rows for in_proj_a / b (before P5-17, read per call). Default: it writes only 1 / rms per token and in_proj_a / b normalizes the residual itself (bit-identical; 19K +0.5%) |
+| `QJET_KV_VMM=0` | Allocate the KV pool in one `cudaMalloc` instead of through CUDA's virtual memory management: then no KV pool memory is lent to video decoding, and NVDEC's surfaces are taken beyond the VRAM budget. Read at startup |
+| `QJET_NVDEC_WAKE=0` / `1` | Before a video decode, wake the idle GPU by creating and destroying a CUDA context (about 0.1 s and, for that long, 0.5 GiB of device memory; no clock or power setting is changed; at most once in 2 s). Default: on under WSL2 only, where an NVDEC decode starting on a GPU idled down to P8 could hang until Windows reset it, which ends the engine process. 0: never. 1: also elsewhere. Read at the first decode |
+| `QJET_ATTN_PREFILL_TC=0` | Prefill attention on CUDA cores (static) |
+| `QJET_GDN_CHUNK=0` / `1` | GDN in prefill: 0 = sequential (static); 1 = the chunk prep writes W and U (P5-2, read per call). Default 2: the prep writes only (I + L)^-1 and the chunk kernel forms delta itself (P5-14, prefill +1.9% at 19K) |
+| `QJET_AB_TC=1` | Prefill in_proj_a / b (T > 8): one block per 32 tokens over all of K (before P5-16, read per call). Default: K split in 4 over a cluster, partial sums added in order (prompts of 128 / 512 tokens +7.4 / +6.4%) |
+| `QJET_AB_NORM=0` | Prefill: the input RMSNorm writes its fp32 rows for in_proj_a / b (before P5-17, read per call). Default: it writes only 1 / rms per token and in_proj_a / b normalizes the residual itself (bit-identical; 19K +0.5%) |
 | `Q27_LM_HEAD_A4X2=0` | The NVFP4 `lm_head` with one-term NVFP4 activations (W4A4), as the published reference recordings of NVIDIA's checkpoint. Default 1: two terms (W4A4x2, `skinny_a4x2.cu`: the quantization of the activations plus that of what it left): same weights and memory, the same speed within measurement noise, as good as BF16 activations on that head (PQ-21). No effect on a checkpoint with an FP8 `lm_head` |
 | `Q27_ACT_A4X2=1` / `2` (or `all` / `decode`; empty, `0` or `off`: one term) | Quality mode: two-term NVFP4 activations (W4A4x2: the quantization of the activation plus that of what it left, one global scale) into every NVFP4 layer GEMM, not only the `lm_head`. The weights stay as they are; the activations are where most of the distance to the BF16 original comes from. `1`: every GEMM. Prefill runs each GEMM twice (and the MLP without the fused gate \| up kernel): about -45% at 19K and -39% at 73K tokens. Decode and verify-sized GEMMs (up to 64 rows: one sequence's verify and batched steps) run the two terms as one GEMM of twice the rows, reading the weights once, that sums each token's two terms: -1.3% without a draft, -3 to -4% with DSpine (steps +5 to 11%, partly won back by a longer acceptance); 1 / 4 / 8 concurrent requests (DSpine, `bench_concurrent.py` reason) -1% / -5 to -8% / -13%. `2`: only the decode / verify-sized GEMMs (64 rows or fewer); prefill as by default. On the golden prompts against the BF16 original (`golden compare` with the original first, `gdnfp4`, NVFP4 KV), KL 0.0570 -> 0.0321 with `1` (top-1 87.9 -> 90.9%); on 128 decoded positions per prompt 0.0558 -> 0.0326 (`1`) / 0.0360 (`2`). Same KV capacity (about 30 MB more activations). Speculative and plain greedy decoding stay identical. Read at startup of the engine: the stats page's [Start settings](#start-settings) (`act_a4x2`) change it with a restart of the engine |
 | `Q27_MLP_FUSED=0` | Prefill MLP: gate \| up as a BF16-output GEMM, then SiLU and NVFP4 quantization in a separate kernel. Default 1: one GEMM (`gemm_mma.cu`) whose epilogue writes silu(gate) * up as the down GEMM's NVFP4 activations (prefill +2% at 19K / 73K, P5-12) |
@@ -609,5 +613,5 @@ All default to the faster setting. Except those marked static, they can be switc
 | `Q27_SPEC_PATHS=K` | Paths of tree verification (default 1 = a chain; 2 / 4 accept more but take longer and break even) |
 | `Q27_LOOKUP=1` | Lookup drafting (off: no gain with the 8-row chain) |
 | `Q27_SPEC_PIPELINE=0` | Enqueue a speculative step after reading the previous result (default 1: before) |
-| `Q27_SKINNY_WAVES` / `Q27_SKINNY_FIT` / `Q27_SKINNY_L2_CHUNKS` / `Q27_ATTN_WAVES` / `Q27_ATTN_MIN_KEYS` / `Q27_ATTN_PREFETCH` / `Q27_ATTN_TC_SPLITS` | Tuning |
-| `Q27_LIB` / `Q27_TRACE` | Another build of the engine library: a file (`libq27.so`, used for every model) or a build directory, where the library of the checkpoint's architecture is picked by its `config.json` `model_type` (`qwen3_5`: `libq27.so`; the default directory is `/build/engine`, on Windows `engine/build`) / where a `-DQ27_TRACE` build writes its timeline |
+| `QJET_SKINNY_WAVES` / `QJET_SKINNY_FIT` / `QJET_SKINNY_L2_CHUNKS` / `QJET_ATTN_WAVES` / `QJET_ATTN_MIN_KEYS` / `QJET_ATTN_PREFETCH` / `QJET_ATTN_TC_SPLITS` | Tuning |
+| `QJET_LIB` / `Q27_TRACE` | Another build of the engine library: a file (`libq27.so`, used for every model) or a build directory, where the library of the checkpoint's architecture is picked by its `config.json` `model_type` (`qwen3_5`: `libq27.so`; the default directory is `/build/engine`, on Windows `engine/build`) / where a `-DQ27_TRACE` build writes its timeline |

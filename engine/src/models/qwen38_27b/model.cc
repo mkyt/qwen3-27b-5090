@@ -154,7 +154,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   size_t o_sws = act_.add("skinny workspace", kSkinnyWsBytes);
   size_t o_aws = act_.add("attention workspace", kAttnDecodeWsBytes);
   // NVFP4 KV (P7-8): the prefill attention reads the context rounded to E4M3 from here: V only (1 KiB / token)
-  // for mode 3 (the default), K and V for Q27_ATTN_FP8=2 at start.
+  // for mode 3 (the default), K and V for QJET_ATTN_FP8=2 at start.
   size_t o_fst = 0;
   // K FP8 + V NVFP4 (PK-7): V only, always (its prefill reads K from the cache).
   if ((opt.kv_type == KvType::NVFP4 || opt.kv_type == KvType::FP8_NVFP4) && attention_prefill_stage_on()) {
@@ -1069,8 +1069,8 @@ void Model::gdn(int i, int T) {
   mark("gdn prep");
   gdn_prep<M27>(qkv, ld, conv, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, s_);
   mark("gdn recurrent");
-  // Chunks of 64 positions on tensor cores (Q27_GDN_CHUNK=0: token by token); workspace behind z.
-  static const bool chunked = !getenv("Q27_GDN_CHUNK") || atoi(getenv("Q27_GDN_CHUNK")) != 0;
+  // Chunks of 64 positions on tensor cores (QJET_GDN_CHUNK=0: token by token); workspace behind z.
+  static const bool chunked = !qjet_env("QJET_GDN_CHUNK") || atoi(qjet_env("QJET_GDN_CHUNK")) != 0;
   if (chunked)
     gdn_chunked<M27>(q_, k_, v_, g_, beta_, T, pos_, ssm, o_, big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim, s_);
   else

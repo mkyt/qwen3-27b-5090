@@ -47,7 +47,7 @@ inline cudaStream_t ts() {
   return s;
 }
 
-// Q27T_REPEAT=n (read per call): after the normal launch, also capture n launches into a CUDA graph
+// QJET_TEST_REPEAT=n (read per call): after the normal launch, also capture n launches into a CUDA graph
 // and time its replay (no host launch overhead; consecutive launches overlap through PDL as in the
 // engine); the average per launch is kept for q27t_last_us.
 template <class F>
@@ -58,7 +58,7 @@ inline int kernel(F&& f) {
     Q27_CUDA(cudaDeviceSynchronize());
     f();
     Q27_CUDA(cudaStreamSynchronize(ts()));
-    const char* e = getenv("Q27T_REPEAT");
+    const char* e = qjet_env("QJET_TEST_REPEAT", "Q27T_REPEAT");
     const int rep = e ? atoi(e) : 0;
     if (rep > 0) {
       cudaGraph_t g;

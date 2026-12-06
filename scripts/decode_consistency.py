@@ -2,7 +2,7 @@
 
 Runs a short English and a Japanese chat prompt (thinking off, 200 greedy tokens) once per setting,
 each in a fresh process: the CUDA graph + PDL default, eager (Q27_NO_GRAPH=1), graph without PDL
-(Q27_NO_PDL=1), and eager without PDL. A difference means a race or a stale-state bug in the decode
+(QJET_NO_PDL=1), and eager without PDL. A difference means a race or a stale-state bug in the decode
 path, not numerics (the settings run the same kernels in the same order).
 
     docker compose --profile dev run --rm dev python scripts/decode_consistency.py
@@ -16,8 +16,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROMPTS = {"en": "Write a short story about a lighthouse keeper.", "ja": "日本の四季について説明してください。"}
-SETTINGS = {"graph+pdl": {}, "eager": {"Q27_NO_GRAPH": "1"}, "graph": {"Q27_NO_PDL": "1"},
-            "eager-nopdl": {"Q27_NO_GRAPH": "1", "Q27_NO_PDL": "1"}}
+SETTINGS = {"graph+pdl": {}, "eager": {"Q27_NO_GRAPH": "1"}, "graph": {"QJET_NO_PDL": "1"},
+            "eager-nopdl": {"Q27_NO_GRAPH": "1", "QJET_NO_PDL": "1"}}
 
 
 def generate(tokens):

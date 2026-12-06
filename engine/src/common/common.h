@@ -24,6 +24,11 @@ void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void log(const char* fmt, ...);
 #endif
 
+// Environment switches of the shared code (engine/src/common) are named QJET_*; model-specific ones keep the model's
+// prefix (Qwen3.8-27B: Q27_). qjet_env returns the variable `name` (QJET_<x>), else its old name Q27_<x> (or `legacy`
+// when given) with a one-time deprecation warning on stderr, else nullptr. Thread-safe; the lookup is a getenv or two.
+const char* qjet_env(const char* name, const char* legacy = nullptr);
+
 #define Q27_CUDA(call)                                                                        \
   do {                                                                                        \
     cudaError_t err_ = (call);                                                                \

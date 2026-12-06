@@ -1,6 +1,6 @@
 """What POST /admin/engine/plan answers, without a server: for a Hugging Face cache the running server does not use, or
 with no server running (the tray app's settings window). HF_HOME says the cache, and the variables the settings as the
-server would start with them. Q27_PLAN_REQUEST has the same JSON as the POST ({"settings": {...}}), and optionally
+server would start with them. QJET_PLAN_REQUEST has the same JSON as the POST ({"settings": {...}}), and optionally
 "device": [free, total] bytes (default: NVML, as the server with no engine). Prints the answer, with "draft" (whether the
 draft of the requested spec, else SPEC (DSpine by default), is in the cache), "drafts" (the same for each draft: dspine,
 dflash2) and "links" (paths.unreadable_repos), or {"error": ...}. Needs no GPU and allocates nothing.
@@ -15,6 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "reference"), str(ROOT / "engine/python"), str(ROOT / "frontend")]
 
 from launch import Launch, env_settings, set_engine_env  # noqa: E402
+from q27lib import env  # noqa: E402
 from qwen27b import paths  # noqa: E402
 from stats import HUB, Nvml  # noqa: E402
 
@@ -27,7 +28,7 @@ def has_draft(spec):
 
 
 def main():
-    request = json.loads(os.environ.get("Q27_PLAN_REQUEST") or "{}")
+    request = json.loads(env("QJET_PLAN_REQUEST") or "{}")
     set_engine_env(ROOT)
     if not request.get("device"):
         try:

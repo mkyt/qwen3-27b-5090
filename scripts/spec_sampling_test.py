@@ -79,12 +79,12 @@ def main():
     # Verify rows must be computed like decode rows: by default the skinny GEMMs split K differently for M = 1
     # and M > 1, and with W4A4 that shifts the sampled distributions measurably (e.g. P(first token 'The')
     # 0.35 vs 0.41 for the story prompt), which this test would report as a lossy sampler (2026-10-10).
-    os.environ.setdefault("Q27_SKINNY_EXACT", "1")
+    os.environ.setdefault("QJET_SKINNY_EXACT", "1")
     # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
     # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
     # So do the 16-row chains of DSpine with BF16 KV (the tensor-core verify takes up to 8 rows there).
     if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or args.draft == "dspine":
-        os.environ.setdefault("Q27_ATTN_TC", "0")
+        os.environ.setdefault("QJET_ATTN_TC", "0")
 
     from transformers import AutoTokenizer
 

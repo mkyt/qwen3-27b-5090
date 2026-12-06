@@ -96,7 +96,7 @@ void Pool::map_chunk(size_t i) {
 }
 
 bool Pool::commit_vmm() {
-  if (const char* e = getenv("Q27_KV_VMM"); e && !atoi(e)) return false;
+  if (const char* e = qjet_env("QJET_KV_VMM"); e && !atoi(e)) return false;
   const Vmm& v = vmm_api();
   if (!v.ok) return false;
   int dev = 0, supported = 0;
@@ -167,7 +167,7 @@ Budget make_budget() {
   Q27_CUDA(cudaFree(nullptr));  // create the context first so its own allocation is not counted as ours
   Q27_CUDA(cudaMemGetInfo(&free, &total));
   // cudaMemGetInfo does not count other processes' memory (measured on WSL2 and Windows): the server passes what NVML sees.
-  if (const char* e = getenv("Q27_DEVICE_FREE_BYTES"); e && *e) {
+  if (const char* e = qjet_env("QJET_DEVICE_FREE_BYTES"); e && *e) {
     const size_t seen = size_t(strtoull(e, nullptr, 10));
     if (seen + (size_t(256) << 20) < free) log("free VRAM: %.2f GiB by cudaMemGetInfo, %.2f GiB with other programs", free / kGiB, seen / kGiB);
     free = std::min(free, seen);

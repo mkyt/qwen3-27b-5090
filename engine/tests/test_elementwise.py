@@ -241,7 +241,7 @@ def test_norm_linear_bf16_pair_fused_is_bit_identical(monkeypatch):
     wa, wb = (torch.randn(N, K, device=dev) * 0.02).bfloat16(), (torch.randn(N, K, device=dev) * 0.02).bfloat16()
 
     def run(T, fused):
-        monkeypatch.setenv("Q27_AB_NORM", "1" if fused else "0")
+        monkeypatch.setenv("QJET_AB_NORM", "1" if fused else "0")
         h, q = torch.empty(T, K, device=dev), torch.empty(T, K, dtype=torch.uint8, device=dev)
         oa, ob = torch.empty(T, N, device=dev), torch.empty(T, N, device=dev)
         call("q27t_norm_linear_bf16_pair", x[:T].contiguous(), nw, 1e-6, wa, wb, T, h, q, oa, ob)

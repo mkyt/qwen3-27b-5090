@@ -105,7 +105,7 @@ double now_ms() {
 // resets the engine after 2 s (TDR), and the process's CUDA context is lost with it. The same calls on a GPU in P1
 // did not. Creating a CUDA context raises the GPU to P1 for about 6 s (no clock or power setting is touched), so a
 // decode is preceded by one, destroyed at once: about 0.1 s, and 0.5 GiB of device memory for that long. If it
-// cannot be created the decode runs without. Q27_NVDEC_WAKE=0 / 1: never / also outside WSL2.
+// cannot be created the decode runs without. QJET_NVDEC_WAKE=0 / 1: never / also outside WSL2.
 void wake_gpu() {
   struct Api {  // (through the runtime: no link to the driver library, as in memory.cc)
     decltype(&cuCtxCreate) create = nullptr;
@@ -114,7 +114,7 @@ void wake_gpu() {
     decltype(&cuCtxSetCurrent) set_current = nullptr;
   };
   static const bool on = [] {
-    if (const char* e = std::getenv("Q27_NVDEC_WAKE"); e && *e) return std::atoi(e) != 0;
+    if (const char* e = qjet_env("QJET_NVDEC_WAKE"); e && *e) return std::atoi(e) != 0;
 #ifdef _WIN32
     return false;
 #else

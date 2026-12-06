@@ -5,7 +5,7 @@
 namespace q27 {
 
 int load_threads() {
-  const char* e = getenv("Q27_LOAD_THREADS");
+  const char* e = qjet_env("QJET_LOAD_THREADS");
   return std::clamp(e && *e ? atoi(e) : 8, 1, 64);
 }
 

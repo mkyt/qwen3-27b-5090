@@ -9,7 +9,7 @@ more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it f
 revision is pinned (reference/qwen27b/paths.py); a repository's branch or tag (default main) is resolved to its
 commit, recorded under refs/ as huggingface_hub does. Before downloading a repository, its safetensors headers (a few
 hundred KB) go through the engine's own checks (q27_plan, no GPU), so an unsupported checkpoint stops here rather than
-after 20 GB; the check needs the engine library (Q27_LIB), and is skipped without it.
+after 20 GB; the check needs the engine library (QJET_LIB), and is skipped without it.
 
 A GGUF is named as llama.cpp's -hf names it: ORG/NAME[@REVISION]:QUANT (ORG/NAME alone, for a repository of GGUF files:
 Q4_K_M, or its only model file). One file is downloaded, with gdnfp4 (config.json, the tokenizer and the vision tower

@@ -336,7 +336,7 @@ struct DecPartial {
 __device__ __forceinline__ int keys_per_split(int keys, int splits, int min_keys) {
   return max(min_keys, (keys + splits - 1) / splits + 63) & ~63;
 }
-constexpr int kDecPrefetchKeys = 4;  // per warp, prefetched to L2 before the PDL wait (Q27_ATTN_PREFETCH)
+constexpr int kDecPrefetchKeys = 4;  // per warp, prefetched to L2 before the PDL wait (QJET_ATTN_PREFETCH)
 
 template <class M, class KV>
 __global__ void __launch_bounds__(kDecWarps * 32) attention_decode_kernel(const float* q, const int32_t* pos_dev, int T,
@@ -567,7 +567,7 @@ __device__ __forceinline__ void fp8_unit_to_bf16(uint32_t src, uint32_t dst, int
 // Before (P4-13) one CTA ran wait -> convert -> compute per chunk in series, about 1.8 us per chunk.
 // Every token processes its chunks in the same order with the same arithmetic as before.
 constexpr int kTcProdWarps = 4, kTcProd = kTcProdWarps * 32;
-constexpr int kTcGrpWarps = 4;  // warps sharing the last 1 or 2 tiles (a decode's: Q27_ATTN_TC_DEC=0 gives it 1 warp)
+constexpr int kTcGrpWarps = 4;  // warps sharing the last 1 or 2 tiles (a decode's: QJET_ATTN_TC_DEC=0 gives it 1 warp)
 template <class KV>
 constexpr int kTcRaw = kKvFp8<KV> ? 2 : 3;
 template <class KV>
@@ -1009,7 +1009,7 @@ __device__ __forceinline__ void fp4_chunk_to_e4m3(uint32_t src, uint32_t dst, in
 }
 // NVFP4 KV: mode 0 converts the chunk to f16 (exact; f16 MMAs), mode 2 rounds it to E4M3 (sw8 rows) and
 // runs the FP8 MMAs below (about 1.6x faster; the extra rounding is small next to FP4's own).
-// FP8 MMAs (FP8 KV; Q27_ATTN_FP8): mode 1 runs P V in E4M3 (K still converted to BF16), mode 2 also
+// FP8 MMAs (FP8 KV; QJET_ATTN_FP8): mode 1 runs P V in E4M3 (K still converted to BF16), mode 2 also
 // Q K^T. K and V are the cache's E4M3 values as they are; Q is quantized per row (scale amax / 448) and
 // P as 256 p. P V needs V with the keys along k, so each chunk's V is transposed in shared memory into
 // V^T (256 dims x 32 keys) with the keys permuted to the order in which a thread holds P in the S
@@ -1580,7 +1580,7 @@ constexpr int kT8Rows = 16;
 template <class KV>
 constexpr int kT8Ahead = kKvFp8<KV> || kKvMix<KV> ? Q27_X_T8RAW - 2 : Q27_X_T8RAW - 1;  // FP8 K: read from its raw slot
 constexpr int kT8Raw = Q27_X_T8RAW;
-constexpr int kT8Grp = 4;  // compute warps of a single row tile (Q27_ATTN_TC8_GRP=0: 1)
+constexpr int kT8Grp = 4;  // compute warps of a single row tile (QJET_ATTN_TC8_GRP=0: 1)
 // Per converted slot: (NVFP4: K and V in E4M3 rows; K FP8 + V NVFP4: V in E4M3 rows) then V^T.
 template <class M, class KV>
 constexpr int kT8Conv = (kKvFp4<KV> ? 2 * kTcChunk * M::kHeadDim : kKvMix<KV> ? kTcChunk * M::kHeadDim : 0) + kFaVtBytes<M>;
@@ -2024,11 +2024,11 @@ size_t attention_prefill_stage_bytes(int keys, bool v_only) {
   return size_t(fa_stage_pt_bytes(cap) + (v_only ? 1 : 2) * cap * M::kKvHeads * M::kHeadDim);
 }
 bool attention_prefill_stage_on() {
-  const char* e = getenv("Q27_ATTN_FP4_STAGE");
+  const char* e = qjet_env("QJET_ATTN_FP4_STAGE");
   return !e || !*e || atoi(e) != 0;
 }
 int attention_prefill_mode(KvType kv_type, bool staged) {
-  const char* e = getenv("Q27_ATTN_FP8");
+  const char* e = qjet_env("QJET_ATTN_FP8");
   if (e && *e) return atoi(e);
   return kv_type == KvType::NVFP4 && staged && attention_prefill_stage_on() ? 3 : 2;  // (FP8_NVFP4: 2 only)
 }
@@ -2038,8 +2038,8 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
                const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s, void* stage,
                size_t stage_bytes) {
   if (T == 0) return;
-  // Tensor-core flash attention (Q27_ATTN_PREFILL_TC=0: the CUDA-core kernel below).
-  static const bool fa = !getenv("Q27_ATTN_PREFILL_TC") || atoi(getenv("Q27_ATTN_PREFILL_TC")) != 0;
+  // Tensor-core flash attention (QJET_ATTN_PREFILL_TC=0: the CUDA-core kernel below).
+  static const bool fa = !qjet_env("QJET_ATTN_PREFILL_TC") || atoi(qjet_env("QJET_ATTN_PREFILL_TC")) != 0;
   if (fa) {
     static bool init = [] {
       Q27_CUDA(cudaFuncSetAttribute(attention_fa_kernel<M, bf16>, cudaFuncAttributeMaxDynamicSharedMemorySize, kFaSmem<M>));
@@ -2067,7 +2067,7 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
       attention_fa_kernel<M, bf16><<<grid, kFaWarps * 32, kFaSmem<M>, s>>>(
           q, qg, T, pos0, static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), page_table, out, part);
     else if (kv_type == KvType::NVFP4) {
-      // Q27_ATTN_FP8 (attention_prefill_mode; default 3 with a stage, else 2): 3 = Q K^T on the FP4 MMA with K
+      // QJET_ATTN_FP8 (attention_prefill_mode; default 3 with a stage, else 2): 3 = Q K^T on the FP4 MMA with K
       // from the cache, V staged in E4M3; 2 = the values rounded to E4M3 and the FP8 MMAs (staged when the
       // stage holds K and V: the same rows as per CTA); otherwise exact f16 and f16 MMAs.
       const int f8 = attention_prefill_mode(kv_type, stage != nullptr);
@@ -2076,7 +2076,7 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
       const int n = pos0 + T;
       const bool staged = stage && attention_prefill_stage_on() &&
                           stage_bytes >= attention_prefill_stage_bytes<M>(n, f8 == 3);
-      Q27_CHECK(f8 != 3 || staged, "attention: Q27_ATTN_FP8=3 needs the NVFP4 stage");
+      Q27_CHECK(f8 != 3 || staged, "attention: QJET_ATTN_FP8=3 needs the NVFP4 stage");
       if ((f8 == 2 || f8 == 3) && staged) {
         // P7-8: the context rounded to E4M3 once into the stage (mode 3: V only), then the FP8 KV kernel
         // (mode 2, the same rows) or the FP4 Q K^T (mode 3).
@@ -2100,10 +2100,10 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
     } else if (kv_type == KvType::FP8_NVFP4) {
       // K FP8 + V NVFP4 (PK-7): V rounded to E4M3 into the stage once per call (as NVFP4 mode 3), then the FP8 KV
       // kernel (mode 2) with K from the cache.
-      Q27_CHECK(attention_prefill_mode(kv_type, true) == 2, "attention: K FP8 + V NVFP4 KV runs Q27_ATTN_FP8=2 only");
+      Q27_CHECK(attention_prefill_mode(kv_type, true) == 2, "attention: K FP8 + V NVFP4 KV runs QJET_ATTN_FP8=2 only");
       const int n = pos0 + T;
       Q27_CHECK(stage && attention_prefill_stage_on() && stage_bytes >= attention_prefill_stage_bytes<M>(n, true),
-                "attention: K FP8 + V NVFP4 KV needs the V stage (Q27_ATTN_FP4_STAGE=1)");
+                "attention: K FP8 + V NVFP4 KV needs the V stage (QJET_ATTN_FP4_STAGE=1)");
       const auto* kc = static_cast<const uint8_t*>(kv.k);
       const auto* vc = static_cast<const Fp4Kv*>(kv.v);
       const int64_t cap = round_up(n, kPageTokens);
@@ -2113,7 +2113,7 @@ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvT
       attention_fa_kernel<M, MixKv, 2><<<grid, kFaWarps * 32, kFaSmemF8<M>[2], s>>>(
           q, qg, T, pos0, kc, vc, page_table, out, part, st + fa_stage_pt_bytes(cap), reinterpret_cast<const int32_t*>(st));
     } else {
-      // FP8 MMAs (FP8 KV): Q27_ATTN_FP8 = 2 (Q K^T and P V, the default), 1 (P V) or 0 (BF16), read per call.
+      // FP8 MMAs (FP8 KV): QJET_ATTN_FP8 = 2 (Q K^T and P V, the default), 1 (P V) or 0 (BF16), read per call.
       const int f8 = attention_prefill_mode(kv_type, false);
       const auto* kc = static_cast<const uint8_t*>(kv.k);
       const auto* vc = static_cast<const uint8_t*>(kv.v);
@@ -2161,11 +2161,11 @@ namespace q27 {
 // Compute warps of attention_tc8_kernel: one per 16-row tile, a single tile (T <= 2) on kT8Grp.
 template <class M>
 static int tc8_warps(int T) {
-  static const bool grp = !getenv("Q27_ATTN_TC8_GRP") || atoi(getenv("Q27_ATTN_TC8_GRP")) != 0;
+  static const bool grp = !qjet_env("QJET_ATTN_TC8_GRP") || atoi(qjet_env("QJET_ATTN_TC8_GRP")) != 0;
   const int tiles = ceil_div(T * kGqa<M>, kT8Rows);
   return tiles == 1 && grp ? kT8Grp : tiles;
 }
-// Q27_ATTN_TC_F8 (read per launch): unset, empty or 1 = on for FP8 and NVFP4 KV (P7-7: the verify is MMA-bound
+// QJET_ATTN_TC_F8 (read per launch): unset, empty or 1 = on for FP8 and NVFP4 KV (P7-7: the verify is MMA-bound
 // with NVFP4 KV; with FP8 KV, the 16-row verify is one launch instead of two), 0 = off.
 template <class M>
 static bool tc_f8(KvType kv_type) {
@@ -2195,7 +2195,7 @@ static bool tc_f8(KvType kv_type) {
   (void)init;
   if (kv_type == KvType::BF16) return false;
   if (kv_type == KvType::FP8_NVFP4) return true;  // (no attention_tc_kernel for it)
-  const char* e = getenv("Q27_ATTN_TC_F8");
+  const char* e = qjet_env("QJET_ATTN_TC_F8");
   if (!e || !*e) return true;
   return atoi(e) != 0;
 }
@@ -2208,17 +2208,17 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
   Q27_CHECK(T <= kDecodeMaxT, "attention_decode: T must be <= 32");
   if (!g_attn_sms) Q27_CUDA(cudaDeviceGetAttribute(&g_attn_sms, cudaDevAttrMultiProcessorCount, 0));
   // About 2 CTAs per SM; short contexts leave most splits empty (they exit at once).
-  const int waves = getenv("Q27_ATTN_WAVES") ? atoi(getenv("Q27_ATTN_WAVES")) : 2;  // read per launch (configure)
-  const int min_keys = getenv("Q27_ATTN_MIN_KEYS") ? atoi(getenv("Q27_ATTN_MIN_KEYS")) : 64;
-  const int prefetch = getenv("Q27_ATTN_PREFETCH") ? atoi(getenv("Q27_ATTN_PREFETCH")) : kDecPrefetchKeys;
+  const int waves = qjet_env("QJET_ATTN_WAVES") ? atoi(qjet_env("QJET_ATTN_WAVES")) : 2;  // read per launch (configure)
+  const int min_keys = qjet_env("QJET_ATTN_MIN_KEYS") ? atoi(qjet_env("QJET_ATTN_MIN_KEYS")) : 64;
+  const int prefetch = qjet_env("QJET_ATTN_PREFETCH") ? atoi(qjet_env("QJET_ATTN_PREFETCH")) : kDecPrefetchKeys;
   // The split count of a single token for every T (bit-identical rows); short contexts leave most empty.
   // Chains of up to 16 tokens (decode, the chain verify): tensor cores, every chunk read once per 8 tokens.
-  // Q27_ATTN_TC=0: the CUDA-core kernel. The split count is fixed per process (bit-identical rows).
-  const bool tc_on = !getenv("Q27_ATTN_TC") || atoi(getenv("Q27_ATTN_TC")) != 0;
+  // QJET_ATTN_TC=0: the CUDA-core kernel. The split count is fixed per process (bit-identical rows).
+  const bool tc_on = !qjet_env("QJET_ATTN_TC") || atoi(qjet_env("QJET_ATTN_TC")) != 0;
   // (FP8 MMAs with FP8 / NVFP4 KV, tc_f8: chains of up to 16 rows)
-  // (BF16 KV, or FP8 KV with Q27_ATTN_TC_F8=0: 9..16 rows, DSpine's verify, in two launches of attention_tc_kernel)
+  // (BF16 KV, or FP8 KV with QJET_ATTN_TC_F8=0: 9..16 rows, DSpine's verify, in two launches of attention_tc_kernel)
   const bool tc = tc_on && !tree && T <= kT8MaxT;
-  const int tc_splits = getenv("Q27_ATTN_TC_SPLITS") ? atoi(getenv("Q27_ATTN_TC_SPLITS"))
+  const int tc_splits = qjet_env("QJET_ATTN_TC_SPLITS") ? atoi(qjet_env("QJET_ATTN_TC_SPLITS"))
                                                      : std::max(1, g_attn_sms / M::kKvHeads);
   const int splits = std::min(kDecodeMaxSplits,
                               tc ? tc_splits : std::max(1, int(ceil_div(waves * g_attn_sms, M::kKvHeads))));
@@ -2269,7 +2269,7 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
     // Rows t0 .. t0 + n - 1 (at most 8: the launch bounds); more rows take two launches.
     for (int t0 = 0; t0 < T; t0 += kTcMaxT) {
     const int n = std::min(kTcMaxT, T - t0);
-    const bool dec4 = n == 1 && (!getenv("Q27_ATTN_TC_DEC") || atoi(getenv("Q27_ATTN_TC_DEC")) != 0);
+    const bool dec4 = n == 1 && (!qjet_env("QJET_ATTN_TC_DEC") || atoi(qjet_env("QJET_ATTN_TC_DEC")) != 0);
     // Compute warps: one per n8 tile of the 6 n (token, head) columns while there are at most 4 tiles,
     // else 4 + a group of 4 for the last 1 or 2 (n = 6..8); a decode's tile on a group. Then the producers.
     const int ntile = ceil_div(n * kGqa<M>, 8);
@@ -2351,7 +2351,7 @@ void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqL
   if (!g_attn_sms) Q27_CUDA(cudaDeviceGetAttribute(&g_attn_sms, cudaDevAttrMultiProcessorCount, 0));
   const int T = lanes.lr.max_rows();
   Q27_CHECK(T <= kT8MaxT, "attention_decode_lanes: at most 16 rows per lane");
-  const int splits = std::min(kDecodeMaxSplits, getenv("Q27_ATTN_TC_SPLITS") ? atoi(getenv("Q27_ATTN_TC_SPLITS"))
+  const int splits = std::min(kDecodeMaxSplits, qjet_env("QJET_ATTN_TC_SPLITS") ? atoi(qjet_env("QJET_ATTN_TC_SPLITS"))
                                                                               : std::max(1, g_attn_sms / M::kKvHeads));
   const int64_t rows = int64_t(lanes.lr.total()) * M::kHeads;
   DecPartial part;

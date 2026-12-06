@@ -1154,10 +1154,10 @@ void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_b
   Q27_CUDA(cudaGetLastError());
 }
 
-// Tokens up to which skinny_gg takes the dp4a kernel (Q27_GG_VEC_MAX, 0 = never).
+// Tokens up to which skinny_gg takes the dp4a kernel (QJET_GG_VEC_MAX, 0 = never).
 static int vec_max() {
   static const int m = [] {
-    const char* e = getenv("Q27_GG_VEC_MAX");
+    const char* e = qjet_env("QJET_GG_VEC_MAX");
     return e ? std::clamp(atoi(e), 0, kVecMax) : kVecMax;
   }();
   return m;

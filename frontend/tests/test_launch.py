@@ -102,7 +102,7 @@ def test_device_free_now_counts_other_programs():
 
 def planner_or_skip():
     lc = settings()
-    if not pathlib.Path(os.environ.get("Q27_LIB", "/build/engine/libq27.so")).exists():
+    if not pathlib.Path(os.environ.get("QJET_LIB", "/build/engine/libq27.so")).exists():
         pytest.skip("no libq27.so")
     if lc.weights_choices()["gdnfp4"] is not None:
         pytest.skip("the gdnfp4 weights are not downloaded")

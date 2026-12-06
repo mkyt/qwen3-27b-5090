@@ -356,7 +356,7 @@ __global__ void __launch_bounds__(kAbWarps * 32) linear_bf16_pair_tc_kernel(cons
     }
 }
 
-// Prefill version 2 (default; Q27_AB_TC=1: the one above): blocks of 16 kAb2Mt tokens x the 96 outputs x a
+// Prefill version 2 (default; QJET_AB_TC=1: the one above): blocks of 16 kAb2Mt tokens x the 96 outputs x a
 // quarter of K, 6 kAb2Mt warps (16 tokens, one pair of n8 tiles each), kAb2Stages cp.async stages of 64 k.
 // (32 tokens per block: the same time at 2,048 tokens, slower for few.) The 4 blocks of a token
 // tile form a cluster; block 0 adds the 4 partial sums in order from the others' shared memory. One block
@@ -490,7 +490,7 @@ unsigned blocks(int64_t n, int threads = kThreads) { return unsigned((n + thread
 
 // Read at every launch (graph replays run no host code), so that Engine.configure can switch it.
 bool pdl_enabled() {
-  const char* e = getenv("Q27_NO_PDL");
+  const char* e = qjet_env("QJET_NO_PDL");
   return !(e && *e && *e != '0');
 }
 
@@ -695,9 +695,9 @@ void silu_mul_quant_fp4_glu(const bf16* gu, int T, int I, float alpha_gate, floa
 
 bool linear_bf16_pair_norm_ok(int T) {
   if (T <= 8) return false;
-  const char* e = getenv("Q27_AB_TC");
+  const char* e = qjet_env("QJET_AB_TC");
   if (e && *e && atoi(e) == 1) return false;
-  const char* f = getenv("Q27_AB_NORM");
+  const char* f = qjet_env("QJET_AB_NORM");
   return !(f && *f) || atoi(f) != 0;
 }
 
@@ -708,7 +708,7 @@ void linear_bf16_pair(const float* x, const bf16* wa, const bf16* wb, int T, int
   if (T == 0) return;
   if (T > 8) {
     Q27_CHECK(2 * N == kAbN, "linear_bf16_pair: N must be 48 for T > 8");
-    const char* e = getenv("Q27_AB_TC");  // read per call
+    const char* e = qjet_env("QJET_AB_TC");  // read per call
     if (!(e && *e) || atoi(e) != 1) {
       static bool init = [] {
         Q27_CUDA(cudaFuncSetAttribute(linear_bf16_pair_tc2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kAb2Smem));

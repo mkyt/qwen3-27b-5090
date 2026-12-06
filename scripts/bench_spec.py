@@ -7,7 +7,7 @@ The acceptance length is the generated tokens per verify step (the first token c
 
 --check-greedy N: greedy, N tokens per prompt, speculative vs plain decoding; the token sequences must
 be identical with the default settings (the verify rows are bit-identical to decode steps; with
-Q27_SPEC_PATHS > 1 the run sets Q27_ATTN_TC=0: the tree's attention runs on CUDA cores).
+Q27_SPEC_PATHS > 1 the run sets QJET_ATTN_TC=0: the tree's attention runs on CUDA cores).
 
 --ab CFG [CFG ...]: A/B of runtime switches in one process (like ab_decode.py): each config ("-" or
 KEY=VALUE,...) runs greedy speculative decoding of the prompts in turn for --rounds rounds; greedy makes
@@ -126,7 +126,7 @@ def main():
         # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
         # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
         if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
-            os.environ.setdefault("Q27_ATTN_TC", "0")
+            os.environ.setdefault("QJET_ATTN_TC", "0")
     # The tokenizer of the selected weights (a gdnfp4-only install has no NVIDIA snapshot); a directory without one
     # (e.g. from scripts/quantize_proj.py) falls back to the NVIDIA checkpoint's.
     model = engine_target(args.weights)

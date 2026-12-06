@@ -9,7 +9,7 @@ boost: +100 on a token the model would not write: greedy decoding (plain and spe
 (it is outside the top 64, so this is the whole-vocabulary path).
 
 spec: greedy with the bias, speculative (spec_begin / spec_step; pipelined, parked and unparked, which drops the step
-launched ahead) must output exactly the tokens of plain decoding (Q27_SKINNY_EXACT=1).
+launched ahead) must output exactly the tokens of plain decoding (QJET_SKINNY_EXACT=1).
 
 sampled: speculative sampling with banned tokens never outputs them, and the draft does not propose them (its
 acceptance stays close to that of the same sampling without the bias).
@@ -53,11 +53,11 @@ def main():
     ap.add_argument("--draft", choices=["dspine", "dflash2"], help="draft model (default $SPEC, else dspine as the server)")
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     args = ap.parse_args()
-    os.environ.setdefault("Q27_SKINNY_EXACT", "1")
+    os.environ.setdefault("QJET_SKINNY_EXACT", "1")
     # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
     # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
     if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
-        os.environ.setdefault("Q27_ATTN_TC", "0")
+        os.environ.setdefault("QJET_ATTN_TC", "0")
     os.environ.setdefault("MAX_SEQS", "4")  # (parking areas, batched steps)
 
     from transformers import AutoTokenizer

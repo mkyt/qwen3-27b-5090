@@ -195,7 +195,7 @@ def test_compose_passes_the_documented_settings():
     docs = (root / "docs/configuration.md").read_text(encoding="utf-8")
     serving = docs[docs.index("\n## Serving"):docs.index("\n### Attention numerics")]
     names = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", "\n".join(re.findall(r"^\| ([^|]+) \|", serving, re.M))))
-    outside = {"HOST", "PORT", "SERVE_TAG", "Q27_DEVICE_FREE_BYTES"}  # (the ports line; the image's tag; the server sets it)
+    outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES"}  # (the ports line; the image's tag; the server sets it)
     assert names > outside
     assert not {n for n in names - outside if not re.search(rf"^\s+{n}: ", compose, re.M)}
 

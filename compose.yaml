@@ -61,7 +61,7 @@ services:
       MIN_KV_TOKENS: ${MIN_KV_TOKENS:-0}           # do not start if the KV pool would hold fewer tokens (0: any size)
       VRAM_BUDGET_GIB: ${VRAM_BUDGET_GIB:-}        # empty: automatic (free memory minus WDDM_MARGIN_GIB); only lowers it
       WDDM_MARGIN_GIB: ${WDDM_MARGIN_GIB:-0.6}     # VRAM kept free for the display driver
-      Q27_LOAD_THREADS: ${Q27_LOAD_THREADS:-8}     # threads reading the weight files ahead of the uploads
+      QJET_LOAD_THREADS: ${QJET_LOAD_THREADS:-${Q27_LOAD_THREADS:-8}}  # threads reading the weight files ahead of the uploads
       STATS_SAMPLE_S: ${STATS_SAMPLE_S:-1}         # seconds between the GPU samples of /ui (0: none)
       API_DUMP_DIR: ${API_DUMP_DIR:-}              # debugging: write every POST body to this directory in the container
       TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}        # web origins whose pages may POST from a browser (besides the server's own)
@@ -98,12 +98,12 @@ services:
       IMAGE_TOKENS: ${IMAGE_TOKENS:-}              # rows of the image table (pinned host, 10 KiB each), reused within a request; empty: 16384 or what PREFILL_CHUNK and IMAGE_MAX_PIXELS need
       VIDEO_MAX_TOKENS: ${VIDEO_MAX_TOKENS:-}      # tokens of a video at most; empty: the checkpoint's 12288
       VIDEO_MAX_FRAMES: ${VIDEO_MAX_FRAMES:-}      # frames sampled from a video at most (and a request's bound); empty: the checkpoint's 768
-      Q27_ATTN_FP8: ${Q27_ATTN_FP8:-}              # prefill attention MMAs: empty = 2 (FP8 KV) / 3 (NVFP4 KV: Q·K on FP4 MMAs, P7-8); 2 Q·K and P·V in FP8, 1 P·V only, 0 BF16
-      Q27_ATTN_FP4_STAGE: ${Q27_ATTN_FP4_STAGE:-1} # NVFP4 KV prefill: V (mode 3) rounded to E4M3 once per call (P7-8; 1 KiB/token; 0 = per CTA, mode 2)
-      Q27_ATTN_TC_F8: ${Q27_ATTN_TC_F8:-}          # decode / verify attention MMAs: empty / 1 = FP8 with FP8 and NVFP4 KV (P7-7), 0 = BF16 / f16
+      QJET_ATTN_FP8: ${QJET_ATTN_FP8:-${Q27_ATTN_FP8:-}}  # prefill attention MMAs: empty = 2 (FP8 KV) / 3 (NVFP4 KV: Q·K on FP4 MMAs, P7-8); 2 Q·K and P·V in FP8, 1 P·V only, 0 BF16
+      QJET_ATTN_FP4_STAGE: ${QJET_ATTN_FP4_STAGE:-${Q27_ATTN_FP4_STAGE:-1}}  # NVFP4 KV prefill: V (mode 3) rounded to E4M3 once per call (P7-8; 1 KiB/token; 0 = per CTA, mode 2)
+      QJET_ATTN_TC_F8: ${QJET_ATTN_TC_F8:-${Q27_ATTN_TC_F8:-}}  # decode / verify attention MMAs: empty / 1 = FP8 with FP8 and NVFP4 KV (P7-7), 0 = BF16 / f16
       Q27_LM_HEAD_A4X2: ${Q27_LM_HEAD_A4X2:-}      # NVFP4 lm_head: empty / 1 = two-term NVFP4 activations (W4A4x2: as good as BF16 activations there, same speed and memory), 0 = one (W4A4)
       Q27_ACT_A4X2: ${Q27_ACT_A4X2:-}              # quality mode: all / 1 = two-term NVFP4 activations into every NVFP4 layer (closer to BF16, prefill about -40%, decode -1 to -4%), decode / 2 = decode / verify only (prefill unchanged); empty / off / 0 = one term (also the stats page's Start settings)
-      Q27_NVDEC_WAKE: ${Q27_NVDEC_WAKE:-}          # video decoding: empty = on WSL2, wake the idle GPU before a decode (NVDEC can hang from P8 there); 0 never, 1 always
+      QJET_NVDEC_WAKE: ${QJET_NVDEC_WAKE:-${Q27_NVDEC_WAKE:-}}  # video decoding: empty = on WSL2, wake the idle GPU before a decode (NVDEC can hang from P8 there); 0 never, 1 always
       Q27_MLP_FUSED: ${Q27_MLP_FUSED:-1}           # prefill MLP: 1 = gate | up, silu * up and its NVFP4 quantization in one GEMM (gemm_mma.cu); 0 = BF16 gate | up, then the silu step
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]

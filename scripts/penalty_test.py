@@ -7,7 +7,7 @@ be the same (a near tie, within --tol after the penalties, may go either way and
 penalties must change some of the picks (positions where the plain argmax is a penalized token).
 
 spec: greedy with penalties, speculative (spec_begin / spec_step; pipelined, parked and unparked, which drops the
-step launched ahead) must output exactly the tokens of plain decoding (with Q27_SKINNY_EXACT=1 the verify rows are
+step launched ahead) must output exactly the tokens of plain decoding (with QJET_SKINNY_EXACT=1 the verify rows are
 computed as decode rows).
 
     docker compose --profile dev run --rm dev python scripts/penalty_test.py
@@ -39,11 +39,11 @@ def main():
     ap.add_argument("--draft", choices=["dspine", "dflash2"], help="draft model (default $SPEC, else dspine as the server)")
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     args = ap.parse_args()
-    os.environ.setdefault("Q27_SKINNY_EXACT", "1")
+    os.environ.setdefault("QJET_SKINNY_EXACT", "1")
     # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
     # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
     if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
-        os.environ.setdefault("Q27_ATTN_TC", "0")
+        os.environ.setdefault("QJET_ATTN_TC", "0")
     os.environ.setdefault("MAX_SEQS", "2")  # (a parking area)
 
     from transformers import AutoTokenizer

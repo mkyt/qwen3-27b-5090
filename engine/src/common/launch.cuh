@@ -12,7 +12,7 @@
 
 namespace q27 {
 
-bool pdl_enabled();  // Q27_NO_PDL=1 turns the launch attribute off (kernels.cu)
+bool pdl_enabled();  // QJET_NO_PDL=1 turns the launch attribute off (kernels.cu)
 
 #ifdef Q27_TRACE
 // Debug timeline (build with -DQ27_TRACE, see trace_step_end in kernels.cu): thread 0 of every CTA

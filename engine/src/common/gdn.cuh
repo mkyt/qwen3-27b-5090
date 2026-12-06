@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(kGnHeads * 32) gated_norm_kernel(const float* 
 // the state exactly alone). A prefill cut at multiples of 64 therefore gives bit-identical results
 // to an uncut one; a cut elsewhere changes the chunks around it.
 //
-// Default (Q27_GDN_CHUNK=2): gdn_chunk_prep_kernel<true> + gdn_chunk2_kernel (see there); below, the P5-2 pair.
+// Default (QJET_GDN_CHUNK=2): gdn_chunk_prep_kernel<true> + gdn_chunk2_kernel (see there); below, the P5-2 pair.
 // gdn_chunk_prep_kernel, block per (chunk, value head): gamma, the dots k_t.k_s and q_t.k_s (mma, bf16
 // k / q), then thread j solves column j of (I + L) [W | U] = [beta e^gamma K | beta V] in fp32 by
 // forward substitution in registers. U overwrites v; W, M, the decays and (block of the first value
@@ -213,7 +213,7 @@ template <class M>
 constexpr int kCh2Smem = 2 * kCh2Stage<M>;
 
 struct ChunkWs {  // per call of nc chunks
-  bf16 *w, *m, *q, *k;  // [nc][48][64][128] (Q27_GDN_CHUNK=2: A, f16 [nc][48][64][64]), [nc][48][64][64], [nc][16][64][128] x 2
+  bf16 *w, *m, *q, *k;  // [nc][48][64][128] (QJET_GDN_CHUNK=2: A, f16 [nc][48][64][64]), [nc][48][64][64], [nc][16][64][128] x 2
   float* dec;           // [nc][48][kDecN][64]
 };
 template <class M>
@@ -233,7 +233,7 @@ int chunk_count(int T, int pos0) { return (pos0 % kCh + T + kCh - 1) / kCh; }
 __device__ __forceinline__ uint32_t swz256(int row, int unit) { return row * 256 + ((unit ^ (row & 7)) << 4); }
 __device__ __forceinline__ uint32_t swz128(int row, int unit) { return row * 128 + ((unit ^ (row & 7)) << 4); }
 
-// kFold (Q27_GDN_CHUNK=2): no v, and the solve gives A = (I + L)^-1 alone (f16, over ws.w), so that
+// kFold (QJET_GDN_CHUNK=2): no v, and the solve gives A = (I + L)^-1 alone (f16, over ws.w), so that
 // W = A diag(beta e^gamma) K and U = A diag(beta) V are never written: gdn_chunk2_kernel forms
 // delta^T = (diag(beta) V - diag(beta e^gamma) K S)^T A^T itself (-110 MB of traffic per 2,048 tokens).
 template <class M, bool kFold>
@@ -599,7 +599,7 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk_kernel(const float
 }
 
 
-// gdn_chunk2_kernel (Q27_GDN_CHUNK=2, the default), the grid of gdn_chunk_kernel, with A from the kFold prep:
+// gdn_chunk2_kernel (QJET_GDN_CHUNK=2, the default), the grid of gdn_chunk_kernel, with A from the kFold prep:
 //   Y^T = S^T K^T,  X^T = V^T diag(beta) - Y^T diag(beta e^gamma),  delta^T = X^T A^T,
 // then O^T and S^T as in gdn_chunk_kernel. The next chunk's Q, K, A, M and decays load during this one.
 template <class M>
@@ -1357,8 +1357,8 @@ void gdn_chunked(const float* q, const float* k, float* v, const float* g, const
     return true;
   }();
   (void)init;
-  // Q27_GDN_CHUNK (read per call): 2 = A only from the prep (gdn_chunk2_kernel), 1 = W and U from the prep.
-  const char* e = getenv("Q27_GDN_CHUNK");
+  // QJET_GDN_CHUNK (read per call): 2 = A only from the prep (gdn_chunk2_kernel), 1 = W and U from the prep.
+  const char* e = qjet_env("QJET_GDN_CHUNK");
   const bool fold = !(e && *e) || atoi(e) != 1;
   const int off = pos0 % kCh, nc = chunk_count(T, pos0);
   const ChunkWs w = chunk_ws<M>(ws, nc);

@@ -510,7 +510,7 @@ void attn_prep(const float* qg, int ldq, const float* k, const float* v, int ldk
 // attention_prefill_stage_bytes(pos0 + T, v_only) bytes, the context is rounded to E4M3 there once per call:
 // mode 3 (the default with a stage) stages V and runs Q K^T on the FP4 MMA; mode 2 stages K and V for the
 // FP8 KV kernel (the rows of the per-CTA conversion, which it falls back to with a V-only stage).
-// Q27_ATTN_FP4_STAGE=0 (read per call) converts per CTA (mode 2).
+// QJET_ATTN_FP4_STAGE=0 (read per call) converts per CTA (mode 2).
 template <class M>
 void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvType kv_type,
                const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s,
@@ -520,7 +520,7 @@ size_t attention_prefill_ws_bytes(int T);
 template <class M>
 size_t attention_prefill_stage_bytes(int keys, bool v_only);
 bool attention_prefill_stage_on();
-// Q27_ATTN_FP8 (read per call); unset or empty: 3 for NVFP4 KV with a stage (staged), else 2.
+// QJET_ATTN_FP8 (read per call); unset or empty: 3 for NVFP4 KV with a stage (staged), else 2.
 int attention_prefill_mode(KvType kv_type, bool staged);
 // Same result for T <= kDecodeMaxT new tokens at *pos_dev, split over the keys (flash-decoding). The
 // launch depends only on T, so it can be captured in a CUDA graph. The split count does not depend on
@@ -548,7 +548,7 @@ void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqL
                             KvType kv_type, float* out, void* ws, size_t ws_bytes, cudaStream_t s,
                             uint8_t* q8 = nullptr, float in_scale = 1.f);
 // Whether the lanes of a batched verify may have different rows (the FP8-MMA verify of FP8 / NVFP4 KV; read per call,
-// Q27_ATTN_TC_F8). Otherwise every lane has 8.
+// QJET_ATTN_TC_F8). Otherwise every lane has 8.
 template <class M>
 bool attention_lanes_vary(KvType kv_type);
 // After a speculative step: the KV of the accepted path (rows cpath[0..*ncommit) of the tree, stored at

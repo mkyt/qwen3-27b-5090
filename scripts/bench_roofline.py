@@ -173,10 +173,10 @@ def kernels(args, telemetry):
         torch.cuda.synchronize()
         # q27t wrappers use a private stream and synchronize each call. Their
         # built-in graph timer measures that stream and removes Python launch gaps.
-        os.environ["Q27T_REPEAT"] = "200"
+        os.environ["QJET_TEST_REPEAT"] = "200"
         run()
         iterations = max(100, int(1500 / (lib().q27t_last_us() / 1000)))
-        os.environ["Q27T_REPEAT"] = str(iterations)
+        os.environ["QJET_TEST_REPEAT"] = str(iterations)
         for rep in range(args.reps):
             def measure():
                 run()
@@ -189,7 +189,7 @@ def kernels(args, telemetry):
                        tflops=2 * m * n * k / (ms * 1e9))
             rows.append(row)
             emit(row)
-        del os.environ["Q27T_REPEAT"]
+        del os.environ["QJET_TEST_REPEAT"]
     return rows
 
 

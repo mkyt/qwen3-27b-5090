@@ -437,7 +437,7 @@ int q27t_attn_prep(const float* qg, const float* k, const float* v, const bf16* 
 int q27t_attention(const float* q, const float* qg, int T, int pos0, void* kc, void* vc, int kv_fp8,
                    const int32_t* page_table, float* out, void* ws, size_t ws_bytes) {
   return kernel([&] {
-    // NVFP4 / K FP8 + V NVFP4 KV: a stage of its own, kept and grown (P7-8; Q27_ATTN_FP4_STAGE=0 converts per CTA).
+    // NVFP4 / K FP8 + V NVFP4 KV: a stage of its own, kept and grown (P7-8; QJET_ATTN_FP4_STAGE=0 converts per CTA).
     static void* stage = nullptr;
     static size_t cap = 0;
     const size_t sb = attention_prefill_stage_bytes<dims::M27>(pos0 + T, false);  // (K and V: any mode)

@@ -4,7 +4,7 @@ Each config is a set of Q27_* environment switches ("-" = the defaults); the con
 turn for several rounds (interleaved, so that clock / thermal drift hits all of them alike), each
 round a fresh sequence (prefill of --ctx tokens, then --tokens greedy decode steps). Prints the
 median ms/step per config and the difference to the first one. Compile-time variants need another
-build: point Q27_LIB at it and run the script once per build.
+build: point QJET_LIB at it and run the script once per build.
 
     docker compose --profile dev run --rm dev python scripts/ab_decode.py - Q27_NO_FUSED_ACT=1
     docker compose --profile dev run --rm dev python scripts/ab_decode.py - Q27_SKIP=norm Q27_SKIP=gdn,attn

@@ -146,7 +146,7 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t* r, uint32_t smem) {
 // matrices (rows 0-7 | 8-15) x (bytes 0-15 | 16-31) of a k-step -> a0, a1, a2, a3.
 constexpr int kChunkSteps = 4;
 constexpr int kChunkBytes = 16 * 32 * kChunkSteps;  // 2 KiB per warp and stage
-// Chunks per warp prefetched to L2 before the PDL wait (Q27_SKINNY_L2_CHUNKS, default 8; swept
+// Chunks per warp prefetched to L2 before the PDL wait (QJET_SKINNY_L2_CHUNKS, default 8; swept
 // 0 / 4 / 8 / 16: 0 is ~0.2 ms slower per decode step, the rest equal).
 constexpr int kL2ChunksDefault = 8;
 
@@ -620,20 +620,20 @@ void launch(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const ui
   // same split (2 waves rounded down: best for the verify and batched rows, M = 8 and M = 15 in the in-pipeline
   // A/B of 2026-10-05), so a token's result does not depend on M: verify rows are bit-identical to decode rows
   // and greedy speculative decoding gives the tokens of plain decoding. Plain decode alone (M = 1) was a little
-  // faster with 2 waves rounded up (Q27_SKINNY_M1_UP=1: M = 1 then sums in another order than M > 1).
-  // Q27_SKINNY_EXACT=1: the rounded-up split for every M (also M-independent).
+  // faster with 2 waves rounded up (QJET_SKINNY_M1_UP=1: M = 1 then sums in another order than M > 1).
+  // QJET_SKINNY_EXACT=1: the rounded-up split for every M (also M-independent).
   // (Tunables are read at every launch, see pdl_enabled.)
-  const char* e_exact = getenv("Q27_SKINNY_EXACT");
+  const char* e_exact = qjet_env("QJET_SKINNY_EXACT");
   const bool exact = e_exact && *e_exact && *e_exact != '0';
-  const char* e_m1 = getenv("Q27_SKINNY_M1_UP");
+  const char* e_m1 = qjet_env("QJET_SKINNY_M1_UP");
   const bool m1_up = e_m1 && *e_m1 && *e_m1 != '0';
   const int mclass = exact || (M == 1 && m1_up) ? 0 : 1;
-  const char* e_waves = getenv("Q27_SKINNY_WAVES");
+  const char* e_waves = qjet_env("QJET_SKINNY_WAVES");
   const int waves = e_waves ? atoi(e_waves) : 2;
   const int chunks = p.steps / kChunkSteps;
-  const char* e_fit = getenv("Q27_SKINNY_FIT");
+  const char* e_fit = qjet_env("QJET_SKINNY_FIT");
   const int fit = e_fit ? atoi(e_fit) : mclass > 0;
-  const char* e_l2 = getenv("Q27_SKINNY_L2_CHUNKS");
+  const char* e_l2 = qjet_env("QJET_SKINNY_L2_CHUNKS");
   p.l2_chunks = e_l2 ? atoi(e_l2) : kL2ChunksDefault;
   int want = fit ? waves * g_sms / tiles : int(ceil_div(waves * g_sms, tiles));
   int splits = std::clamp(want, 1, std::max(1, chunks / 2));
@@ -647,9 +647,9 @@ void launch(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const ui
     Q27_CHECK(cnt_bytes + size_t(splits) * M * N * 4 <= ws_bytes, "skinny gemm: workspace too small");
   p.a = a, p.a_sf = a_sf, p.w = w, p.w_sf = w_sf, p.alpha = alpha, p.c = c, p.beta = beta, p.d = d;
   p.wscale = wscale, p.ascale = ascale;
-  // Split-K sums in their own kernel above Q27_SKINNY_EXT_REDUCE_M rows (default 1: every verify and batched
+  // Split-K sums in their own kernel above QJET_SKINNY_EXT_REDUCE_M rows (default 1: every verify and batched
   // step; P7-4. At M = 1 the last CTA is faster: decode 11.47 vs 11.74 ms).
-  const char* e_ext = getenv("Q27_SKINNY_EXT_REDUCE_M");
+  const char* e_ext = qjet_env("QJET_SKINNY_EXT_REDUCE_M");
   // (W4A4x2: decided by the tokens, x2, as for a one-term call of x2 rows; with one split and more than one token
   // the partials go through the reduce kernel, which sums the two terms of a token)
   p.x2 = x2, p.a2row = a2row;

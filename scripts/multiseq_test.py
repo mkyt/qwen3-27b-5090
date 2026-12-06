@@ -125,8 +125,8 @@ def main():
 
         # Preemption: park a sequence mid-generation, suspend it to the cache, resume it from its tokens.
         # The resumed sequence runs its last token alone (M = 1) where the uninterrupted one had it in a
-        # verify block (M = 8): the skinny GEMMs only agree bit for bit with Q27_SKINNY_EXACT.
-        eng.configure(Q27_SKINNY_EXACT=1)
+        # verify block (M = 8): the skinny GEMMs only agree bit for bit with QJET_SKINNY_EXACT.
+        eng.configure(QJET_SKINNY_EXACT=1)
         ids, spec, k = cases[0]
         refs[0] = solo(ids, spec, k, args.gen)[:args.gen]
         half = args.gen // 2
@@ -141,7 +141,7 @@ def main():
         while len(out) + len(more) < args.gen:
             more += eng.spec_step()
         check("suspended sequence continues with the same tokens", (out + more)[:args.gen], refs[0])
-        eng.configure(Q27_SKINNY_EXACT=None)
+        eng.configure(QJET_SKINNY_EXACT=None)
 
     if "swaptime" in args.part:
         # Switching cost without a step in flight (the scheduler ends a turn with spec_step(ahead=False)).

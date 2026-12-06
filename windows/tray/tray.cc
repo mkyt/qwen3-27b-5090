@@ -1354,7 +1354,7 @@ std::string python_output(const std::wstring& script, const std::wstring& args, 
     std::vector<std::string> notes;
     auto env = server_env(&notes);
     env[L"HF_HOME"] = folder;
-    if (!request.empty()) env[L"Q27_PLAN_REQUEST"] = widen(request);
+    if (!request.empty()) env[L"QJET_PLAN_REQUEST"] = widen(request);
     std::wstring block = env_block(env);
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     HANDLE read_end, write_end;
