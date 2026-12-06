@@ -375,7 +375,7 @@ with), with an FP8 KV cache (`ref-gpu-kvfp8`, the noise floor), the BF16 origina
 
 ## Tests
 
-The `dev` image (dev/Dockerfile: the CUDA toolkit, PyTorch) builds the engine and runs the tests; `dev-cpu` is the same image without the GPU. Every kernel is the engine's own, the prefill GEMMs included (`engine/src/gemm_mma.cu`, on
+The `dev` image (dev/Dockerfile: the CUDA toolkit, PyTorch) builds the engine and runs the tests; `dev-cpu` is the same image without the GPU. Every kernel is the engine's own, the prefill GEMMs included (`engine/src/common/gemm_mma.cu`, on
 `mma.sync` and TMA; they replaced CUTLASS's SM120 kernels with bit-identical results), so the engine has no
 dependency beyond the CUDA toolkit. Unit tests:
 

@@ -1,5 +1,7 @@
 // Gated DeltaNet (linear attention) layers, Phase 1 versions: the delta rule runs token by token
 // (prefill and decode share it). See reference/qwen27b/model.py `gdn_layer` for the definition.
+#pragma once
+
 #include <cooperative_groups.h>
 #include <cuda_fp8.h>
 
@@ -1450,25 +1452,27 @@ void gdn_verify(const float* q, int T, const bf16* A_log, const bf16* dt_bias, f
   Q27_CUDA(cudaGetLastError());
 }
 
-// The models built with these kernels.
-template void gdn_prep<Qwen38_27B>(const float*, int, float*, const bf16*, const float*, const float*, const bf16*,
-                                   const bf16*, int, float*, float*, float*, float*, float*, cudaStream_t);
-template void gdn_recurrent<Qwen38_27B>(const float*, const float*, const float*, const float*, const float*, int,
-                                        float*, float*, cudaStream_t);
-template size_t gdn_chunk_ws_bytes<Qwen38_27B>(int);
-template void gdn_chunked<Qwen38_27B>(const float*, const float*, float*, const float*, const float*, int, int, float*,
-                                      float*, void*, cudaStream_t);
-template void gdn_decode_prep<Qwen38_27B>(const float*, float*, const bf16*, const float*, const bf16*, const bf16*,
-                                          float*, float*, float*, float*, float*, cudaStream_t);
-template void gdn_decode<Qwen38_27B>(const float*, const float*, const float*, const float*, const float*, const bf16*,
-                                     const bf16*, float*, const float*, const bf16*, float, float*, uint8_t*, float,
-                                     cudaStream_t);
-template void gdn_gated_norm<Qwen38_27B>(const float*, const float*, int, const bf16*, int, float, float*, cudaStream_t,
-                                         uint8_t*, float);
-template void gdn_verify_prep<Qwen38_27B>(const float*, int, int, float*, const bf16*, const float*, const bf16*,
-                                          const bf16*, float*, const GdnSpec&, cudaStream_t);
-template void gdn_verify<Qwen38_27B>(const float*, int, const bf16*, const bf16*, float*, const float*, int, const bf16*,
-                                     float, float*, uint8_t*, float, const GdnSpec&, cudaStream_t);
+// Explicit instantiations for a model type M: Q27_INSTANTIATE_GDN(M) inside namespace q27, in the one translation unit
+// of the model's library that includes this file (models/<model>/gdn.cu): it holds definitions.
+#define Q27_INSTANTIATE_GDN(M) \
+template void gdn_prep<M>(const float*, int, float*, const bf16*, const float*, const float*, const bf16*, \
+    const bf16*, int, float*, float*, float*, float*, float*, cudaStream_t); \
+template void gdn_recurrent<M>(const float*, const float*, const float*, const float*, const float*, int, \
+    float*, float*, cudaStream_t); \
+template size_t gdn_chunk_ws_bytes<M>(int); \
+template void gdn_chunked<M>(const float*, const float*, float*, const float*, const float*, int, int, float*, \
+    float*, void*, cudaStream_t); \
+template void gdn_decode_prep<M>(const float*, float*, const bf16*, const float*, const bf16*, const bf16*, \
+    float*, float*, float*, float*, float*, cudaStream_t); \
+template void gdn_decode<M>(const float*, const float*, const float*, const float*, const float*, const bf16*, \
+    const bf16*, float*, const float*, const bf16*, float, float*, uint8_t*, float, cudaStream_t); \
+template void gdn_gated_norm<M>(const float*, const float*, int, const bf16*, int, float, float*, cudaStream_t, \
+    uint8_t*, float); \
+template void gdn_verify_prep<M>(const float*, int, int, float*, const bf16*, const float*, const bf16*, \
+    const bf16*, float*, const GdnSpec&, cudaStream_t); \
+template void gdn_verify<M>(const float*, int, const bf16*, const bf16*, float*, const float*, int, const bf16*, \
+    float, float*, uint8_t*, float, const GdnSpec&, cudaStream_t);
+
 
 #ifdef Q27_GDN_PROBE
 void gdn_probe_read(long long* out) { Q27_CUDA(cudaMemcpyFromSymbol(out, g_gdn_probe, sizeof(g_gdn_probe))); }

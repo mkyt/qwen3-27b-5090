@@ -12,41 +12,11 @@
 #include "kernels.h"
 #include "launch.cuh"
 #include "mma.cuh"
+#include "kernels_dev.cuh"
 #include "q8_1.cuh"
 
 namespace q27 {
 namespace {
-
-constexpr int kThreads = 256;
-
-__device__ float block_sum(float v) {
-  __shared__ float red[32];
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  __syncthreads();  // red may still be read by a previous call
-  if (lane == 0) red[warp] = v;
-  __syncthreads();
-  int nw = blockDim.x / 32;
-  v = lane < nw ? red[lane] : 0.f;
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
-}
-
-__device__ float block_max(float v) {
-  __shared__ float red[32];
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  __syncthreads();  // red may still be read by a previous call
-  if (lane == 0) red[warp] = v;
-  __syncthreads();
-  int nw = blockDim.x / 32;
-  v = lane < nw ? red[lane] : 0.f;
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
-
-// The scale of a row of the dynamic per-token FP8 quantization (QuantOut::kFp8Row) from its absolute maximum.
-__device__ __forceinline__ float fp8_row_scale(float amax) { return amax > 0.f ? amax / 448.f : 1.f; }
 
 __global__ void embed_gather_kernel(const bf16* table, const int32_t* ids, int D, float* out, const bf16* mm,
                                     int vocab) {
@@ -89,117 +59,6 @@ __global__ void rmsnorm_kernel(const float* x, const bf16* w, int D, float eps, 
 }
 
 // Two e2m1 codes in one byte, `even` in the low nibble (round to nearest even, saturating).
-__device__ uint8_t cvt_e2m1x2(float even, float odd) {
-  uint16_t r;
-  asm("{\n .reg .b8 t;\n cvt.rn.satfinite.e2m1x2.f32 t, %1, %2;\n cvt.u16.u8 %0, t;\n}" : "=h"(r) : "f"(odd), "f"(even));
-  return uint8_t(r);
-}
-
-
-// NVFP4 quantization of one 16-element block (row m, k-block kb) of a [M][K] activation.
-__constant__ float kE2m1Values[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-
-__device__ void quant_block16(const float* v, float input_scale, int m, int kb, int K, uint8_t* q, uint8_t* sf) {
-  int kblocks = K / 16;
-  float amax = 0.f;
-#pragma unroll
-  for (int j = 0; j < 16; j++) amax = fmaxf(amax, fabsf(v[j]));
-  float gs = 1.f / input_scale;
-  __nv_fp8_storage_t sfq = __nv_cvt_float_to_fp8(gs * amax / 6.f, __NV_SATFINITE, __NV_E4M3);
-  float sff = float(__half(__nv_cvt_fp8_to_halfraw(sfq, __NV_E4M3)));
-  float inv = sff != 0.f ? gs / sff : 0.f;
-  uint32_t packed[2] = {0, 0};
-#pragma unroll
-  for (int j = 0; j < 8; j++) packed[j / 4] |= uint32_t(cvt_e2m1x2(v[2 * j] * inv, v[2 * j + 1] * inv)) << (8 * (j % 4));
-  *reinterpret_cast<uint2*>(q + int64_t(m) * (K / 2) + kb * 8) = make_uint2(packed[0], packed[1]);
-  sf[sf_offset(m, kb, kblocks)] = sfq;
-}
-
-// The same block in two terms (W4A4x2): the first exactly as quant_block16, then the quantization of what it left
-// (same global scale) as row m + row2 (skinny_a4x2.cu's quant_fp4x2 arithmetic).
-// The values of two e2m1 codes (low nibble: .x), exact in f16 (hardware conversion: a table in constant memory
-// serializes when a warp's codes differ).
-__device__ __forceinline__ float2 e2m1x2_to_float2(uint8_t codes) {
-  uint32_t r;
-  asm("{ .reg .b8 lo;\n  cvt.u8.u16 lo, %1;\n  cvt.rn.f16x2.e2m1x2 %0, lo; }\n" : "=r"(r) : "h"(uint16_t(codes)));
-  return __half22float2(*reinterpret_cast<const __half2*>(&r));
-}
-
-__device__ void quant_block16_x2(const float* in, float input_scale, int m, int kb, int K, uint8_t* q, uint8_t* sf,
-                                 int row2) {
-  const int kblocks = K / 16;
-  const float gs = 1.f / input_scale;
-  // What the first term leaves is v - c * sff / gs: the division by gs (the same for every element) as a multiply
-  // by its reciprocal and one FMA correction (Markstein), the correctly rounded quotient without 16 divisions.
-  const float rgs = __frcp_rn(gs);
-  float v[16];
-#pragma unroll
-  for (int j = 0; j < 16; j++) v[j] = in[j];
-#pragma unroll
-  for (int term = 0; term < 2; term++) {
-    float amax = 0.f;
-#pragma unroll
-    for (int j = 0; j < 16; j++) amax = fmaxf(amax, fabsf(v[j]));
-    const __nv_fp8_storage_t sfq = __nv_cvt_float_to_fp8(gs * amax / 6.f, __NV_SATFINITE, __NV_E4M3);
-    const float sff = float(__half(__nv_cvt_fp8_to_halfraw(sfq, __NV_E4M3)));
-    const float inv = sff != 0.f ? gs / sff : 0.f;
-    uint32_t packed[2] = {0, 0};
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const uint8_t codes = cvt_e2m1x2(v[2 * j] * inv, v[2 * j + 1] * inv);
-      packed[j / 4] |= uint32_t(codes) << (8 * (j % 4));
-      if (term == 0) {
-        const float2 c = e2m1x2_to_float2(codes);
-        const float n0 = c.x * sff, n1 = c.y * sff;  // (exact: e2m1 times e4m3)
-        float q0 = n0 * rgs, q1 = n1 * rgs;
-        q0 = __fmaf_rn(__fmaf_rn(-q0, gs, n0), rgs, q0);
-        q1 = __fmaf_rn(__fmaf_rn(-q1, gs, n1), rgs, q1);
-        v[2 * j] -= q0;
-        v[2 * j + 1] -= q1;
-      }
-    }
-    const int64_t row = m + (term ? row2 : 0);
-    *reinterpret_cast<uint2*>(q + row * (K / 2) + kb * 8) = make_uint2(packed[0], packed[1]);
-    sf[sf_offset(row, kb, kblocks)] = sfq;
-  }
-}
-
-__device__ __forceinline__ void load16(const bf16* p, float* v) {
-  const uint4* src = reinterpret_cast<const uint4*>(p);
-#pragma unroll
-  for (int j = 0; j < 2; j++) {
-    const uint4 t = src[j];
-    const uint32_t w[4] = {t.x, t.y, t.z, t.w};
-#pragma unroll
-    for (int k = 0; k < 4; k++) {
-      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
-      v[8 * j + 2 * k] = f.x, v[8 * j + 2 * k + 1] = f.y;
-    }
-  }
-}
-
-__device__ __forceinline__ void load16(const float* p, float* v) {
-  const float4* src = reinterpret_cast<const float4*>(p);
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    float4 t = src[j];
-    v[4 * j] = t.x, v[4 * j + 1] = t.y, v[4 * j + 2] = t.z, v[4 * j + 3] = t.w;
-  }
-}
-
-__device__ __forceinline__ uint8_t to_fp8(float x, float s) {
-  return __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3);
-}
-
-// 16 values as e4m3(v / s) into 16 bytes at q (16-byte aligned).
-__device__ __forceinline__ void store_fp8x16(const float* v, float s, uint8_t* q) {
-  uint32_t packed[4] = {0, 0, 0, 0};
-#pragma unroll
-  for (int j = 0; j < 16; j++) packed[j / 4] |= uint32_t(to_fp8(v[j], s)) << (8 * (j % 4));
-  *reinterpret_cast<uint4*>(q) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-}
-
-// One thread per 16-element block.
 template <bool kX2 = false>
 __global__ void quant_fp4_kernel(const float* x, int M, int K, float input_scale, uint8_t* q, uint8_t* sf, int row2) {
   int kblocks = K / 16;
@@ -258,68 +117,6 @@ __global__ void quant_fp4_weight_kernel(const bf16* w, int M, int K, float globa
   for (int j = 0; j < 8; j++) packed[j / 4] |= uint32_t(cvt_e2m1x2(v[2 * j] * inv, v[2 * j + 1] * inv)) << (8 * (j % 4));
   *reinterpret_cast<uint2*>(q + int64_t(m) * (K / 2) + kb * 8) = make_uint2(packed[0], packed[1]);
   sf[sf_offset(m, kb, kblocks)] = __nv_fp8_storage_t(best);
-}
-
-// Block per token, one thread per 16 elements of the hidden state: zero-centered RMSNorm, then
-// optionally the fp32 result and the quantized activation for the next GEMM. kRows: QuantOut::kFp8Row (its own
-// instantiation: the block-wide maximum stays out of the other kinds' code).
-template <class M, bool kRows, bool kX2 = false>
-__global__ void rmsnorm_quant_kernel(const float* x, const bf16* w, float eps, float* out, QuantOut qo, bf16* cap,
-                                     int cap_ld, float* rstd) {
-  pdl_trigger();
-  constexpr int D = M::kHidden;
-  const int t = blockIdx.x, kb = threadIdx.x;
-  uint4 wraw[2];  // the weights (16 bf16) are loaded before the PDL wait
-  wraw[0] = __ldg(reinterpret_cast<const uint4*>(w + kb * 16));
-  wraw[1] = __ldg(reinterpret_cast<const uint4*>(w + kb * 16 + 8));
-  const bf16* wv = reinterpret_cast<const bf16*>(wraw);
-  pdl_wait();
-  float v[16];
-  load16(x + int64_t(t) * D + kb * 16, v);
-  if (cap) {
-    uint32_t packed[8];
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      __nv_bfloat162 b2 = __floats2bfloat162_rn(v[2 * j], v[2 * j + 1]);
-      packed[j] = *reinterpret_cast<uint32_t*>(&b2);
-    }
-    uint4* o = reinterpret_cast<uint4*>(cap + int64_t(t) * cap_ld + kb * 16);
-    o[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-    o[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
-  }
-  float ss = 0.f;
-#pragma unroll
-  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
-  float r = rsqrtf(block_sum(ss) / D + eps);
-  if (rstd && kb == 0) rstd[t] = r;
-#pragma unroll
-  for (int j = 0; j < 16; j++) v[j] = v[j] * r * (1.f + __bfloat162float(wv[j]));
-  if (out) {
-    float4* o = reinterpret_cast<float4*>(out + int64_t(t) * D + kb * 16);
-#pragma unroll
-    for (int j = 0; j < 4; j++) o[j] = make_float4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
-  }
-  if constexpr (kRows) {
-    float am = 0.f;
-#pragma unroll
-    for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(v[j]));
-    const float rs = fp8_row_scale(block_max(am));
-    if (kb == 0) qo.scale[t] = rs;
-    store_fp8x16(v, rs, qo.q + int64_t(t) * D + kb * 16);
-  } else if (qo.kind == QuantOut::kFp4) {
-    if constexpr (kX2)
-      quant_block16_x2(v, qo.in_scale, t, kb, D, qo.q, qo.sf, qo.row2);
-    else
-      quant_block16(v, qo.in_scale, t, kb, D, qo.q, qo.sf);
-  } else if (qo.kind == QuantOut::kQ8_1) {
-    quant_q8_1_16(v, reinterpret_cast<int8_t*>(qo.q) + int64_t(t) * D + kb * 16,
-                  reinterpret_cast<float2*>(qo.scale) + int64_t(t) * (D / kQ8Block) + kb / 2, kb % 2 == 0);
-  } else if (qo.kind == QuantOut::kFp8) {
-    uint32_t packed[4] = {0, 0, 0, 0};
-#pragma unroll
-    for (int j = 0; j < 16; j++) packed[j / 4] |= uint32_t(to_fp8(v[j], qo.in_scale)) << (8 * (j % 4));
-    *reinterpret_cast<uint4*>(qo.q + int64_t(t) * D + kb * 16) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-  }
 }
 
 // q8_1 of x (kSilu: of silu(x) * up), one thread per 16 elements (pairs of lanes per block of 32). kVtiled: the
@@ -857,23 +654,6 @@ void linear_bf16(const float* x, const bf16* w, int T, int N, int K, float* out,
   linear_bf16_kernel<<<blocks(int64_t(T) * N * 32), kThreads, 0, s>>>(x, w, T, N, K, out);
   Q27_CUDA(cudaGetLastError());
 }
-
-template <class M>
-void rmsnorm_quant(const float* x, const bf16* w, int T, float eps, float* out, QuantOut q, cudaStream_t s, bf16* cap,
-                   int cap_ld, float* rstd) {
-  if (T == 0) return;
-  if (q.kind == QuantOut::kFp8Row)
-    launch_pdl(rmsnorm_quant_kernel<M, true>, dim3(T), dim3(M::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld, rstd);
-  else if (q.kind == QuantOut::kFp4 && q.row2 > 0)
-    launch_pdl(rmsnorm_quant_kernel<M, false, true>, dim3(T), dim3(M::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld,
-               rstd);
-  else
-    launch_pdl(rmsnorm_quant_kernel<M, false>, dim3(T), dim3(M::kHidden / 16), 0, s, x, w, eps, out, q, cap, cap_ld, rstd);
-  Q27_CUDA(cudaGetLastError());
-}
-template void rmsnorm_quant<Qwen38_27B>(const float*, const bf16*, int, float, float*, QuantOut, cudaStream_t, bf16*,
-                                        int,
-                                        float*);
 
 void silu_mul_quant_fp4(const float* gate, const float* up, int64_t ld, int T, int I, float input_scale, uint8_t* q,
                         uint8_t* sf, cudaStream_t s) {

@@ -27,33 +27,53 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
-# One shared library with a C ABI: used by the Python frontend and by the kernel tests (ctypes).
-add_library(q27 SHARED
-  src/json.cc
-  src/safetensors.cc
-  src/prefetch.cc
-  src/memory.cc
-  src/weights.cc
-  src/kernels.cu
-  src/gemm_mma.cu
-  src/skinny.cu
-  src/skinny_a4x2.cu
-  src/gguf.cu
-  src/gdn.cu
-  src/attention.cu
-  src/sampling.cu
-  src/draft.cu
-  src/draft.cc
-  src/vision.cu
-  src/video_mp4.cc
-  src/video_mkv.cc
+# Phase M: the code shared by every model (src/common) is an object library; each model (architecture) is a shared
+# library with a C ABI of its own (src/models/<model>), used by the Python frontend (which picks the library by the
+# checkpoint's config.json model_type, engine/python/q27lib.py) and by the kernel tests (ctypes). The shared kernels
+# that take a model type as a template argument are headers (src/common/*.cuh), instantiated by each model's library.
+# Include paths keep the layers apart: common sees only common; a model sees common and itself.
+add_library(qjet_common OBJECT
+  src/common/common.cc
+  src/common/json.cc
+  src/common/safetensors.cc
+  src/common/prefetch.cc
+  src/common/memory.cc
+  src/common/kernels.cu
+  src/common/gemm_mma.cu
+  src/common/skinny.cu
+  src/common/skinny_a4x2.cu
+  src/common/gguf.cu
+  src/common/sampling.cu
+  src/common/video_mp4.cc
+  src/common/video_mkv.cc
   src/third_party/libwebm/mkvparser/mkvparser.cc
-  src/video_nvdec.cu
-  src/model.cc
-  src/capi.cc
+  src/common/video_nvdec.cu
+  src/common/capi.cc
 )
-target_include_directories(q27 PRIVATE src src/third_party/libwebm)
-target_link_libraries(q27 PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
-if(MSVC)
-  target_link_options(q27 PRIVATE "/NODEFAULTLIB:lib${Q27_UCRT}" "/DEFAULTLIB:${Q27_UCRT}")
-endif()
+target_include_directories(qjet_common PRIVATE src/common src/third_party src/third_party/libwebm)
+target_link_libraries(qjet_common PRIVATE CUDA::cudart)
+
+# qjet_add_model(<target> <output name> <model directory> <sources...>): a model's library, the common objects linked
+# in.
+function(qjet_add_model target output dir)
+  add_library(${target} SHARED ${ARGN} $<TARGET_OBJECTS:qjet_common>)
+  set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output})
+  target_include_directories(${target} PRIVATE src/models/${dir} src/common)
+  target_link_libraries(${target} PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+  if(MSVC)
+    target_link_options(${target} PRIVATE "/NODEFAULTLIB:lib${Q27_UCRT}" "/DEFAULTLIB:${Q27_UCRT}")
+  endif()
+endfunction()
+
+# Qwen3.8-27B (config.json model_type qwen3_5): libq27.so / q27.dll.
+qjet_add_model(q27 q27 qwen38_27b
+  src/models/qwen38_27b/weights.cc
+  src/models/qwen38_27b/norm.cu
+  src/models/qwen38_27b/gdn.cu
+  src/models/qwen38_27b/attention.cu
+  src/models/qwen38_27b/draft.cu
+  src/models/qwen38_27b/draft.cc
+  src/models/qwen38_27b/vision.cu
+  src/models/qwen38_27b/model.cc
+  src/models/qwen38_27b/capi.cc
+)

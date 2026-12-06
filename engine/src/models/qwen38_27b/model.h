@@ -11,6 +11,7 @@
 #include "kernels.h"
 #include "memory.h"
 #include "prefix_cache.h"
+#include "qwen38_27b.h"
 #include "safetensors.h"
 #include "vision.h"
 #include "weights.h"

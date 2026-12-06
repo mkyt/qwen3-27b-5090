@@ -21,7 +21,7 @@
 #include <type_traits>
 
 #include "common.h"
-#include "third_party/nvcodec/dynlink_nvcuvid.h"
+#include "nvcodec/dynlink_nvcuvid.h"
 #include "video.h"
 
 #ifdef _WIN32

@@ -10,7 +10,7 @@
 #include <limits>
 #include <memory>
 
-#include "third_party/libwebm/mkvparser/mkvparser.h"
+#include "libwebm/mkvparser/mkvparser.h"
 #include "video.h"
 
 namespace q27 {

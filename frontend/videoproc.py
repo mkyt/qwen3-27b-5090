@@ -7,7 +7,7 @@ The language model sees each pair of frames (the temporal patch) as an image of 
 its time: `<{t:.1f} seconds><|vision_start|><|video_pad|> x gh * gw / 4<|vision_end|>`, inside the template's own
 vision_start / vision_end (the processor's prompt has both).
 
-The engine library reads and decodes the videos (engine/src/video_*.cc, *.cu): MP4 / MOV (fragmented too) or
+The engine library reads and decodes the videos (engine/src/common/video_*.cc, *.cu): MP4 / MOV (fragmented too) or
 Matroska / WebM with H.264, HEVC, AV1 or VP9, decoded on NVDEC, converted to RGB and resized on the GPU (PIL's
 bicubic, the same bytes as imageproc.resize). The plan (the frames to take, the size, the grid, the times) needs
 only the container's header (probe, no GPU), which the server reads; the engine process decodes (frames) only the

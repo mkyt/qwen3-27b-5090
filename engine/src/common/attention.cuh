@@ -1,5 +1,7 @@
 // Full-attention layers, Phase 1 versions: q/k norm + partial RoPE + paged KV write, and a plain
 // flash-attention style kernel on CUDA cores (fp32 math, online softmax), no split-KV.
+#pragma once
+
 #include <algorithm>
 #include <cstdlib>
 #include <type_traits>
@@ -2437,23 +2439,24 @@ void kv_commit(KvLayer* layers_dev, int nlayers, KvType kv_type, const int32_t* 
   Q27_CUDA(cudaGetLastError());
 }
 
-// The models built with these kernels.
-template void attn_prep<Qwen38_27B>(const float*, int, const float*, const float*, int, const bf16*, const bf16*, int,
-                                    const int32_t*, KvLayer, KvType, const int32_t*, float*, cudaStream_t,
-                                    const SpecTree*, RopePos);
-template void attention<Qwen38_27B>(const float*, const float*, int, int, KvLayer, KvType, const int32_t*, float*, void*,
-                                    size_t, cudaStream_t, void*, size_t);
-template size_t attention_prefill_ws_bytes<Qwen38_27B>(int);
-template size_t attention_prefill_stage_bytes<Qwen38_27B>(int, bool);
-template void attention_decode<Qwen38_27B>(const float*, const float*, int, int, const int32_t*, KvLayer, KvType,
-                                           const int32_t*, float*, void*, size_t, cudaStream_t, uint8_t*, float,
-                                           const SpecTree*);
-template void attn_prep_lanes<Qwen38_27B>(const float*, int, const float*, const float*, int, const bf16*, const bf16*,
-                                          const SeqLanes&, KvLayer, KvType, float*, cudaStream_t);
-template void attention_decode_lanes<Qwen38_27B>(const float*, const float*, int, const SeqLanes&, KvLayer, KvType,
-                                                 float*, void*, size_t, cudaStream_t, uint8_t*, float);
-template bool attention_lanes_vary<Qwen38_27B>(KvType);
-template void kv_commit<Qwen38_27B>(KvLayer*, int, KvType, const int32_t*, const int32_t*, const int32_t*,
-                                    const int32_t*, cudaStream_t);
+// Explicit instantiations for a model type M: Q27_INSTANTIATE_ATTENTION(M) inside namespace q27, in the one translation unit
+// of the model's library that includes this file (models/<model>/attention.cu): it holds definitions.
+#define Q27_INSTANTIATE_ATTENTION(M) \
+template void attn_prep<M>(const float*, int, const float*, const float*, int, const bf16*, const bf16*, int, \
+    const int32_t*, KvLayer, KvType, const int32_t*, float*, cudaStream_t, const SpecTree*, RopePos); \
+template void attention<M>(const float*, const float*, int, int, KvLayer, KvType, const int32_t*, float*, void*, \
+    size_t, cudaStream_t, void*, size_t); \
+template size_t attention_prefill_ws_bytes<M>(int); \
+template size_t attention_prefill_stage_bytes<M>(int, bool); \
+template void attention_decode<M>(const float*, const float*, int, int, const int32_t*, KvLayer, KvType, \
+    const int32_t*, float*, void*, size_t, cudaStream_t, uint8_t*, float, const SpecTree*); \
+template void attn_prep_lanes<M>(const float*, int, const float*, const float*, int, const bf16*, const bf16*, \
+    const SeqLanes&, KvLayer, KvType, float*, cudaStream_t); \
+template void attention_decode_lanes<M>(const float*, const float*, int, const SeqLanes&, KvLayer, KvType, \
+    float*, void*, size_t, cudaStream_t, uint8_t*, float); \
+template bool attention_lanes_vary<M>(KvType); \
+template void kv_commit<M>(KvLayer*, int, KvType, const int32_t*, const int32_t*, const int32_t*, \
+    const int32_t*, cudaStream_t);
+
 
 }  // namespace q27

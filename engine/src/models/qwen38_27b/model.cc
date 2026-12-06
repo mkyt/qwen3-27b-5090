@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdarg>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -18,17 +17,6 @@ namespace q27 {
 
 using namespace dims;
 using namespace std::string_literals;
-
-void fail(const std::string& msg) { throw std::runtime_error(msg); }
-
-void log(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  fprintf(stderr, "[q27] ");
-  vfprintf(stderr, fmt, ap);
-  fprintf(stderr, "\n");
-  va_end(ap);
-}
 
 Model::Model(const Options& opt) : opt_(opt) {
   Q27_CHECK(opt.prefill_chunk > 0 && opt.prefill_chunk % 128 == 0, "prefill_chunk must be a multiple of 128");
@@ -81,7 +69,7 @@ Model::Model(const Options& opt) : opt_(opt) {
 
   // Sequence state (a verify block writes up to 8 positions past the committed length).
   max_pages_ = int(ceil_div(opt.max_tokens + kSpecBlock, kPageTokens));
-  kv_page_bytes_ = kv_slice_page_bytes(opt.kv_type);
+  kv_page_bytes_ = kv_slice_page_bytes<M27>(opt.kv_type);
   kv_slices_ = kAttnLayers * kv_slices_per_layer(opt.kv_type);
   // Pages per KV block: a block's slice spans 2 MiB at least (Q27_KV_BLOCK: another size, for A/B).
   kv_block_ = int(ceil_div(size_t(2) << 20, kv_page_bytes_));
@@ -280,7 +268,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   kv_base_ = kv_.at<char>(o_kv);
   for (int l = 0; l < kAttnLayers; l++)
     if (kv_slices_per_layer(opt.kv_type) == 1)
-      kv_layers_.push_back({kv_page(0, l), kv_page(0, l) + kv_v_offset(opt.kv_type)});
+      kv_layers_.push_back({kv_page(0, l), kv_page(0, l) + kv_v_offset<M27>(opt.kv_type)});
     else
       kv_layers_.push_back({kv_page(0, 2 * l), kv_page(0, 2 * l + 1)});
   parked_.resize(opt.park_slots);
@@ -2011,7 +1999,7 @@ void Model::debug_kv(int layer, int pos, int n, void* out) {
   Q27_CUDA(cudaMemcpy(pt.data(), page_table_, pt.size() * 4, cudaMemcpyDeviceToHost));
   char* o = static_cast<char*>(out);
   for (int kv = 0; kv < 2; kv++) {
-    const size_t row = size_t(kKvHeads) * kv_row_bytes(opt_.kv_type, kv == 0);  // the 4 heads of a token
+    const size_t row = size_t(kKvHeads) * kv_row_bytes<M27>(opt_.kv_type, kv == 0);  // the 4 heads of a token
     for (int i = 0; i < n; i++) {
       const int p = pos + i;
       const char* base = static_cast<const char*>(kv ? kv_layers_[layer].v : kv_layers_[layer].k);

@@ -14,20 +14,29 @@ using bf16 = __nv_bfloat16;
 
 // FP8_NVFP4 (PK-7): K in FP8 (E4M3) and V in NVFP4.
 enum class KvType : int { BF16 = 0, FP8 = 1, NVFP4 = 2, FP8_NVFP4 = 3 };
-// Bytes of the cache per (token, KV head) of K (k = true) or V: BF16 / FP8 values, or NVFP4 (128 bytes of e2m1 +
-// 16 e4m3 scales).
+// The KV cache's layout follows the model type M (head_dim M::kHeadDim, M::kKvHeads heads per token; the attention
+// kernels' kKvRowBytes / kKvPageStride): pages of kPageTokens tokens.
+// Bytes of the cache per (token, KV head) of K (k = true) or V: BF16 / FP8 values, or NVFP4 (head_dim / 2 bytes of
+// e2m1 + head_dim / 16 e4m3 scales).
+template <class M>
 constexpr size_t kv_row_bytes(KvType t, bool k = true) {
   if (t == KvType::FP8_NVFP4) t = k ? KvType::FP8 : KvType::NVFP4;
-  return t == KvType::BF16 ? 512 : t == KvType::FP8 ? 256 : 128 + 16;  // (head_dim 256)
+  return t == KvType::BF16 ? 2 * M::kHeadDim : t == KvType::FP8 ? M::kHeadDim : M::kHeadDim / 2 + M::kHeadDim / 16;
 }
 // The KV pool's slices per attention layer: K and V apart (2), or (FP8_NVFP4: the planes' rows differ) a page's K
-// rows then its V rows in one slice (1). kv_slice_page_bytes: one page (64 tokens x 4 KV heads) of a slice;
+// rows then its V rows in one slice (1). kv_slice_page_bytes: one page (kPageTokens tokens x M::kKvHeads) of a slice;
 // kv_v_offset: where V starts in a page of the slice of K (FP8_NVFP4), or 0 (V has its own slice).
 constexpr int kv_slices_per_layer(KvType t) { return t == KvType::FP8_NVFP4 ? 1 : 2; }
+constexpr int kPageTokens = 64;  // tokens of a KV page
+template <class M>
 constexpr size_t kv_slice_page_bytes(KvType t) {
-  return size_t(64 * 4) * (t == KvType::FP8_NVFP4 ? kv_row_bytes(t, true) + kv_row_bytes(t, false) : kv_row_bytes(t));
+  return size_t(kPageTokens * M::kKvHeads) *
+         (t == KvType::FP8_NVFP4 ? kv_row_bytes<M>(t, true) + kv_row_bytes<M>(t, false) : kv_row_bytes<M>(t));
 }
-constexpr size_t kv_v_offset(KvType t) { return t == KvType::FP8_NVFP4 ? size_t(64 * 4) * kv_row_bytes(t, true) : 0; }
+template <class M>
+constexpr size_t kv_v_offset(KvType t) {
+  return t == KvType::FP8_NVFP4 ? size_t(kPageTokens * M::kKvHeads) * kv_row_bytes<M>(t, true) : 0;
+}
 
 // Batched speculative steps (P6-10): up to kMaxLanes sequences ("lanes") run one step together. Each lane verifies
 // its own block of 2..16 rows (DFlash2: 8): the compute row buffers hold the lanes' rows packed, lane z in
@@ -475,10 +484,9 @@ void gdn_verify(const float* q, int T, const bf16* A_log, const bf16* dt_bias, f
 // ---------------------------------------------------------------- attention (attention.cu)
 
 struct KvLayer {
-  void* k;  // [pages][64][4][256] of bf16 or e4m3 (FP8_NVFP4: pages kv_slice_page_bytes apart, V at k + kv_v_offset)
+  void* k;  // [pages][64][M::kKvHeads][M::kHeadDim] of bf16 or e4m3 (FP8_NVFP4: pages kv_slice_page_bytes apart, V at k + kv_v_offset)
   void* v;
 };
-constexpr int kPageTokens = 64;
 
 // For T new tokens at positions pos0..pos0+T-1 (pos0 = *pos_dev): q_norm + RoPE on q (from qg [T][24][512], first half
 // of each head, rows ldq floats apart), k_norm + RoPE on k [T][4][256], then K/V (rows of k / v ldkv apart) are

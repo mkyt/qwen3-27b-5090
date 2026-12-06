@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate engine/src/gg_grids.cuh and reference/qwen27b/ggml_grids.py, the codebooks of ggml's i-quants, from
+"""Generate engine/src/common/gg_grids.cuh and reference/qwen27b/ggml_grids.py, the codebooks of ggml's i-quants, from
 llama.cpp's ggml/src/ggml-common.h and its LICENSE (MIT, kept in both files):
 
     python3 tools/gen_gg_grids.py ggml-common.h LICENSE .
@@ -32,7 +32,7 @@ for name, (bits, vals) in tabs.items():
         out.append("    " + ", ".join(f"0x{w:08x}" for w in words[i:i + 8]) + ",")
     out.append("};")
 out += ["", "}  // namespace q27", ""]
-(root / "engine/src/gg_grids.cuh").write_text("\n".join(out))
+(root / "engine/src/common/gg_grids.cuh").write_text("\n".join(out))
 py = ['"""The codebooks of ggml\'s i-quants, generated from llama.cpp\'s ggml/src/ggml-common.h (tag b12650): grid',
       "entries as integers (64-bit: 8 bytes, 32-bit: 4 bytes, little-endian values). iq1s_grid_gpu: 8 nibbles (grid + 1).",
       "", lic, '"""', ""]

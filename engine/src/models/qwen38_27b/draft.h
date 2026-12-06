@@ -16,6 +16,7 @@
 
 #include "kernels.h"
 #include "memory.h"
+#include "qwen38_27b.h"
 #include "safetensors.h"
 #include "spec.h"
 

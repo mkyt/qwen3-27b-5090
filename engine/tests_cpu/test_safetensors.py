@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
+SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "common"
 
 
 @pytest.fixture(scope="session")

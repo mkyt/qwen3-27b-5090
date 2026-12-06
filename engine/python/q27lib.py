@@ -1,13 +1,44 @@
-"""ctypes binding of libq27.so (q27.dll on Windows): the engine (Engine) and the kernel wrappers used by the tests (call)."""
+"""ctypes binding of the engine libraries (libq27.so / q27.dll: Qwen3.8-27B): the engine (Engine) and the kernel wrappers
+used by the tests (call)."""
 
 import array
 import ctypes
+import json
 import os
 
+# One engine library per model architecture (Phase M), picked by the checkpoint's config.json model_type.
+MODEL_LIBS = {"qwen3_5": "q27"}  # Qwen3.8-27B
+DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json
 # Windows: the CMake build in engine/build (cmake -S engine -B engine/build); Linux: the dev image's /build.
-_DEFAULT_LIB = (os.path.join(os.path.dirname(__file__), "../build/q27.dll") if os.name == "nt"
-                else "/build/engine/libq27.so")
-LIB_PATH = os.environ.get("Q27_LIB", _DEFAULT_LIB)
+_DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name == "nt" else "/build/engine")
+
+
+def _file_name(name):
+    return f"{name}.dll" if os.name == "nt" else f"lib{name}.so"
+
+
+def model_type(model_dir):
+    """config.json's model_type of a model directory (None without one)."""
+    try:
+        with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+            return json.load(f).get("model_type")
+    except (OSError, ValueError):
+        return None
+
+
+def library_path(model_dir=None):
+    """The engine library for a model directory (None: the default model). Q27_LIB names the library file for every
+    model, or a directory that holds the models' libraries."""
+    mt = (model_type(model_dir) if model_dir else None) or DEFAULT_MODEL_TYPE
+    if mt not in MODEL_LIBS:
+        raise RuntimeError(f"{model_dir}: no engine library for model_type {mt!r} (supported: {', '.join(MODEL_LIBS)})")
+    env = os.environ.get("Q27_LIB")
+    if env and not os.path.isdir(env):
+        return env
+    return os.path.join(env or _DEFAULT_DIR, _file_name(MODEL_LIBS[mt]))
+
+
+LIB_PATH = None  # the library loaded (lib())
 # Draft vocabulary of the DFlash2 candidates (tools/draft_vocab.py); Q27_DRAFT_VOCAB=none: the full vocabulary.
 DRAFT_VOCAB = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/vocab-128k.txt")
 
@@ -139,16 +170,22 @@ SIGNATURES = {
 _lib = None
 
 
-def lib():
-    global _lib
-    if _lib is None:
-        _lib = ctypes.CDLL(LIB_PATH)
-        for name, (args, res) in SIGNATURES.items():
-            try:
-                fn = getattr(_lib, name)
-            except AttributeError:  # an older build (Q27_LIB) without this entry point
-                continue
-            fn.argtypes, fn.restype = args, res
+def lib(model_dir=None):
+    """The engine library, loaded on the first call: the one for model_dir (library_path). One library per process:
+    a later model_dir that needs another one raises."""
+    global _lib, LIB_PATH
+    if _lib is not None:
+        if model_dir and library_path(model_dir) != LIB_PATH:
+            raise RuntimeError(f"{model_dir} needs {library_path(model_dir)}, but {LIB_PATH} is loaded")
+        return _lib
+    LIB_PATH = library_path(model_dir)
+    _lib = ctypes.CDLL(LIB_PATH)
+    for name, (args, res) in SIGNATURES.items():
+        try:
+            fn = getattr(_lib, name)
+        except AttributeError:  # an older build (Q27_LIB) without this entry point
+            continue
+        fn.argtypes, fn.restype = args, res
     return _lib
 
 
@@ -197,7 +234,7 @@ class Engine:
         if os.environ.get("Q27_DRAFT_VOCAB") == "none":
             os.environ["Q27_DRAFT_VOCAB"] = ""
         kv = self.KV_TYPES[kv_dtype] if kv_dtype else int(bool(kv_fp8))
-        self.h = getattr(lib(), fn)(str(model_dir).encode(), max_tokens, prefill_chunk, kv,
+        self.h = getattr(lib(model_dir), fn)(str(model_dir).encode(), max_tokens, prefill_chunk, kv,
                                     str(draft).encode() if draft else None, *extra)
         if not self.h:
             raise RuntimeError(f"{fn}: {lib().q27_last_error().decode()}")
