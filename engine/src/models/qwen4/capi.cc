@@ -12,8 +12,8 @@ using namespace q27::capi;
 
 extern "C" {
 
-// model_dir: the model GGUF (or its directory); kv_type: 0 (f16 KV, the only one so far); draft_dir: the MTP GGUF
-// (or its directory), null / empty: none.
+// model_dir: the model GGUF (or its directory); kv_type: 0 (f16 KV, the only one so far); draft_dir: the drafters,
+// comma-separated (the MTP GGUF or its directory, a DFlash 2 drafter's directory), null / empty: none.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   Qwen4Model* m = nullptr;
   guard([&] {
@@ -82,7 +82,17 @@ int q27_mtp_draft(void* m, int next, int D, int32_t* drafts) {
   return guard([&] { static_cast<Qwen4Model*>(m)->mtp_draft(next, D, drafts); });
 }
 
-int q27_has_draft(void* m) { return static_cast<Qwen4Model*>(m)->has_mtp() ? 1 : 0; }
+// DFlash 2 drafts (Qwen4Model::dflash_draft): the 7 greedy tokens after `anchor` (the token after the last committed
+// one).
+int q27_dflash_draft(void* m, int anchor, int32_t* drafts) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->dflash_draft(anchor, drafts); });
+}
+
+// The drafters loaded: bit 0 the MTP, bit 1 DFlash 2.
+int q27_has_draft(void* m) {
+  auto* model = static_cast<Qwen4Model*>(m);
+  return (model->has_mtp() ? 1 : 0) | (model->has_dflash() ? 2 : 0);
+}
 
 // Tests: the residual streams after layer `layer` (kLayers: the lm_head's input) for n tokens (Qwen4Model::forward_hidden).
 int q27t_qwen4_hidden(void* m, const int32_t* ids, int n, int layer, float* out) {

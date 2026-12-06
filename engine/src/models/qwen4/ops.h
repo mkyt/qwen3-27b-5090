@@ -143,4 +143,30 @@ void gather_q8_1(const int8_t* q, const float2* ds, const int32_t* map, int n, i
 void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float* w, const float* sh, const float* sg,
                     int sgld, const float* lo, int ld, int T, cudaStream_t s);
 
+// ---- DFlash 2 drafter (Qwen4DFlash2; rows [T][2048], T a multiple of the block of 8 for the convolutions)
+// The 2-tap dynamic convolution: v[n] = c0 h[n] + c1 h[n - 1] (no second term on a block's first row), c_tap[d] =
+// base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v).
+void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
+             cudaStream_t s);
+// Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
+// the values at voff into the ring cells of positions *pos_d + pos_add + t.
+void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
+           const int* pos_d, int pos_add, int T, float* q, float* ring_k, float* ring_v, cudaStream_t s);
+// Causal sliding-window attention of the T (<= 8) rows at positions *pos_d + t over the ring: out [T][16][128]
+// (ws: df_attn_ws_floats(), the key splits' partials).
+void df_attn(const float* q, const float* ring_k, const float* ring_v, const int* pos_d, int T, float* out, float* ws,
+             cudaStream_t s);
+size_t df_attn_ws_floats();
+// The 16 largest values of each row of logits [rows][V] (descending, ties: the lower index) -> vals / ids [rows][16].
+// ws: df_top16_ws_floats(rows).
+void df_top16(const float* logits, int rows, int V, float* vals, int32_t* ids, float* ws, cudaStream_t s);
+size_t df_top16_ws_floats(int rows);
+// out [T][6144] = silu(gu[t][:6144]) * gu[t][6144:].
+void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
+// The candidate selector, greedy: the lattice [7][16][16] of the 7 positions' top-16 candidates (cand_v their
+// logits (log-probs or logits: a row's constant does not change its walk), cand_i their ids, hp [7][256] the hidden
+// projection), then the walk -> out [7].
+void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
+               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s);
+
 }  // namespace q27::qw4

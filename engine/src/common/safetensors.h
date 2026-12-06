@@ -46,6 +46,8 @@ class SafeTensors {
   // Advises the OS to drop a read range from the page cache (Linux; a no-op elsewhere): for data copied into memory
   // the process keeps (e.g. a pinned table), so that it does not take the RAM twice.
   void drop_cache(const std::string& name, int64_t begin, int64_t len) const;
+  // The same for every tensor (after a load that keeps its own copies).
+  void drop_cache_all() const;
 
  private:
   std::string dir_;

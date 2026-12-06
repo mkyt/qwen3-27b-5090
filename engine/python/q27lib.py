@@ -153,6 +153,7 @@ SIGNATURES = {
     "q27_verify": ([P, P, I, I, P, P], I),
     "q27_commit": ([P, I], I),
     "q27_mtp_draft": ([P, I, I, P], I),
+    "q27_dflash_draft": ([P, I, P], I),
     "q27_forward_sample": ([P, P, I, F, I, F, F, F, F, F, I, P, I, I], I),
     "q27_bias_set": ([P, P, P, I, I], I),
     "q27_logprobs": ([P, I, P, P, P, P], I),
@@ -346,6 +347,13 @@ class Engine:
         """MTP drafts (libqwen4 with an MTP GGUF): the d greedy tokens after next_token."""
         out = array.array("i", bytes(4 * d))
         self._check(lib().q27_mtp_draft(self.h, next_token, d, out.buffer_info()[0]), "q27_mtp_draft")
+        return list(out)
+
+    def dflash_draft(self, anchor):
+        """DFlash 2 drafts (libqwen4 with a DFlash 2 drafter): the 7 greedy tokens after anchor (the token after the
+        last committed one)."""
+        out = array.array("i", bytes(4 * 7))
+        self._check(lib().q27_dflash_draft(self.h, anchor, out.buffer_info()[0]), "q27_dflash_draft")
         return list(out)
 
     def configure(self, **env):

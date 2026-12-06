@@ -350,4 +350,8 @@ void SafeTensors::drop_cache(const std::string& name, int64_t begin, int64_t len
   drop_cached(t.fd, t.offset + begin, len);
 }
 
+void SafeTensors::drop_cache_all() const {
+  for (const auto& [name, t] : tensors_) drop_cached(t.fd, t.offset, t.nbytes);
+}
+
 }  // namespace q27

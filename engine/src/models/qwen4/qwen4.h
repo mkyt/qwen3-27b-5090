@@ -59,4 +59,31 @@ struct Qwen4_35B_A3B {
   static constexpr int64_t kPleVocabBase = 10000000;
 };
 
+// RadixArk's DFlash 2 drafter for Qwen4-35B-A3B (DFlash2DraftModel; the loader checks its config.json against these).
+struct Qwen4DFlash2 {
+  static constexpr int kHidden = 2048;      // = the target's
+  static constexpr int kLayers = 5;
+  static constexpr int kHeads = 16;
+  static constexpr int kKvHeads = 2;
+  static constexpr int kHeadDim = 128;
+  static constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;  // 2560: q | k | v
+  static constexpr int kKv = 2 * kKvHeads * kHeadDim;              // 512: k | v
+  static constexpr int kInter = 6144;
+  static constexpr int kBlock = 8;          // the anchor and 7 drafts
+  static constexpr int kDraft = kBlock - 1;
+  static constexpr int kWindow = 2048;      // a query at position q sees keys at q - 2047 .. q (causal)
+  static constexpr int kRing = kWindow + 64;  // the K / V ring's cells (position % kRing)
+  static constexpr int kConvGroup = 16;     // channels per coefficient of the 2-tap dynamic convolutions
+  static constexpr int kGroups = kHidden / kConvGroup;  // 128
+  static constexpr int kCoef = 4 * kGroups; // kernel_projection's outputs: [side][tap][group]
+  static constexpr int kSelK = 16;          // candidates per draft position
+  static constexpr int kSelRank = 256;
+  static constexpr int kMaskId = 248077;
+  static constexpr int kTargets = 5;
+  static constexpr int kTargetLayers[kTargets] = {19, 23, 27, 31, 35};  // read as layer + 1's attention input
+  static constexpr int kCtxIn = kTargets * kHidden;  // 10240: fc's input
+  static constexpr float kRopeTheta = 1e7f;
+  static constexpr float kEps = 1e-6f;
+};
+
 }  // namespace q27

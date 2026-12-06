@@ -83,6 +83,7 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/ops.cu
   src/models/qwen4/gdn.cu
   src/models/qwen4/model.cc
+  src/models/qwen4/dflash.cc
   src/models/qwen4/capi.cc
 )
 

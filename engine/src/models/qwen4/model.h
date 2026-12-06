@@ -24,8 +24,9 @@ class Qwen4Model {
   using M = Qwen4_35B_A3B;
   // gguf: the model GGUF (the first file of unsloth's two) or a directory holding it; the n-gram table is the second
   // file next to it (QWEN4_PLE_TABLE names another one). prefill_chunk: tokens per forward call at most.
-  // mtp: the GGUF of the MTP block (or a directory holding one; empty: no MTP drafting).
-  Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& mtp = "");
+  // drafts: the drafters, comma-separated (empty: none): the GGUF of the MTP block (or a directory holding one), the
+  // directory of a DFlash 2 drafter (config.json + model.safetensors).
+  Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& drafts = "");
   ~Qwen4Model();
   Qwen4Model(const Qwen4Model&) = delete;
   Qwen4Model& operator=(const Qwen4Model&) = delete;
@@ -67,6 +68,17 @@ class Qwen4Model {
   bool has_mtp() const { return mtp_; }
   void mtp_draft(int32_t next, int D, int32_t* drafts);
 
+  // DFlash 2 drafting (dflash.cc; RadixArk's Qwen4-35B-A3B-Dflash2): a 5-layer block drafter whose context is the
+  // hidden states of target layers 19 / 23 / 27 / 31 / 35, each taken as the next layer's attention input (x_ after
+  // its hc_pre, as Basalt reads them): fc -> hidden_norm -> each layer's k / v into its ring of the last 2048
+  // positions. Every forward writes its rows' context (a prompt chunk its last 2048 rows), a verify keeps its rows'
+  // hidden states and commit(n) writes the first n. dflash_draft(anchor): the block [anchor, mask x 7] at pos() ..
+  // pos() + 7 through the drafter (causal sliding-window attention over the ring and the block), the main lm_head's
+  // top-16 candidates of rows 1..7 (the draft vocabulary's rows when QWEN4_MTP_VOCAB is set) and the selector's
+  // greedy walk -> drafts[7].
+  bool has_dflash() const { return dflash_; }
+  void dflash_draft(int32_t anchor, int32_t* drafts);
+
  private:
   struct Layer {
     const float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;
@@ -95,6 +107,8 @@ class Qwen4Model {
   void load(const std::string& model_path, const std::string& table_path);
   void load_layer(const SafeTensors& f, int i, Layer& L);
   void load_mtp(const std::string& path);
+  void load_dflash(const std::string& dir);
+  void load_draft_vocab();
   void tile_host(const uint8_t* src, int64_t rows, int64_t cols, int64_t rb, GgType type, LinearGg& l);
   void* dalloc(size_t bytes);
   template <class T>
@@ -127,6 +141,8 @@ class Qwen4Model {
   void mtp_flush(int32_t next);  // fills the kept rows (eager), `next` the token after the last one
   void mtp_draft_body(int T, int D);
   void commit_body(int n);
+  // Runs body once eagerly, then (the next call with the key) captured into a CUDA graph of m and replayed.
+  void graph_run(std::map<int, cudaGraphExec_t>& m, int key, const std::function<void()>& body);
   void drop_pending();  // an uncommitted verify block is dropped (pos_d_ back to pos_)
   bool graphs_off() const;
   float* conv_st(int gi, int c) { return conv_all_[c] + size_t(gi) * kConvSt; }
@@ -164,8 +180,8 @@ class Qwen4Model {
   State mtp_st_;
   LinearGg mtp_we_, mtp_wh_;  // eh_proj's two column halves [2048][2048]: the embedding's, the hidden streams'
   LinearGg mtp_head_down_, mtp_head_up_;
-  LinearGg mtp_lm_;              // the draft vocabulary's rows of the lm_head (QWEN4_MTP_VOCAB; out 0: the full lm_head)
-  int32_t* mtp_vocab_d_ = nullptr;  // [mtp_lm_.out]: the token id of each row
+  LinearGg vocab_lm_;              // the draft vocabulary's rows of the lm_head (QWEN4_MTP_VOCAB; out 0: the full lm_head)
+  int32_t* vocab_ids_d_ = nullptr;  // [vocab_lm_.out]: the token id of each row
   std::string model_file_;
   const float *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr, *mtp_head_norm_ = nullptr;
   float* mtp_hin_ = nullptr;     // [max(chunk_, kSpecMax)][8192]: the kept rows' main hidden streams
@@ -176,6 +192,39 @@ class Qwen4Model {
   int* mtp_pos_d_ = nullptr;
   int mtp_cell_ = 0, mtp_rows_ = 0;  // the kept rows: first cell, count
   std::map<int, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D)
+  // DFlash 2
+  using DF = Qwen4DFlash2;
+  struct DfLayer {
+    const float *in_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+    const float *attn_base = nullptr, *mlp_base = nullptr;  // [2][2][2048]
+    const bf16 *attn_kproj = nullptr, *mlp_kproj = nullptr;  // [512][2048] (BF16 as stored)
+    LinearGg qkv, o, gate_up, down;  // Q8_0 (rounded at load): [2560][2048], [2048][2048], [12288][2048], [2048][6144]
+  };
+  bool dflash_ = false;
+  DfLayer df_l_[DF::kLayers];
+  LinearGg df_fc_, df_ctx_kv_;          // Q8_0: [2048][10240], [5 x 512][2048] (the layers' k | v)
+  const bf16* df_hproj_ = nullptr;      // [256][2048]
+  const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;                       // codebooks [vocab][256]
+  const float *df_hnorm_ = nullptr, *df_norm_ = nullptr;
+  int df_tap_[M::kLayers + 1] = {};  // layer i's attention input is context feature df_tap_[i] (-1: none)
+  int df_rows_ = 0;                  // rows of the context buffers: max(kSpecMax, min(chunk_, kWindow))
+  float *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128]
+  float *df_taps_ = nullptr;  // [df_rows_][10240]: the context features of the rows still to write
+  float *df_ctx_ = nullptr, *df_kv_ = nullptr;  // [df_rows_][2048], [df_rows_][2560]
+  int8_t* df_xq_ = nullptr;   // q8_1 activations of the drafter's products ([df_rows_][10240] at most)
+  float2* df_xds_ = nullptr;
+  void df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y);  // q8_1 of x, then y = x . W^T
+  int32_t* df_ids_ = nullptr;  // [8]: the anchor, mask x 7
+  float *df_x_ = nullptr, *df_hn_ = nullptr, *df_hc_ = nullptr, *df_coef_ = nullptr, *df_qkv_ = nullptr, *df_q_ = nullptr,
+        *df_ao_ = nullptr, *df_y_ = nullptr, *df_gu_ = nullptr, *df_act_ = nullptr;  // block rows
+  float *df_hp_ = nullptr, *df_cv_ = nullptr, *df_lat_ = nullptr;
+  int32_t *df_ci_ = nullptr, *df_out_ = nullptr;
+  float* df_ws_ = nullptr;  // the attention's key splits, the top-16's chunks
+  std::map<int, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0)
+  void df_alloc();
+  void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
+  void df_ctx(int n);         // the context of n kept rows (positions *pos_d_ - n ..)
+  void df_draft_body();
   cudaStream_t s_ = nullptr, s2_ = nullptr;  // s2_: independent work beside s_ (fork / join)
   cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
   void fork();
