@@ -25,6 +25,13 @@ GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41
 # (docs/benchmarks.md); WEIGHTS takes any GGUF of the model the way llama.cpp names it (ggufmeta), this one as GGUF_TESTED.
 GGUF_Q4KXL = ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-UD-Q4_K_XL.gguf")
 GGUF_TESTED = f"{GGUF_Q4KXL[0]}@{GGUF_Q4KXL[1]}:UD-Q4_K_XL"
+# Qwen4-35B-A3B (WEIGHTS=qwen4, libqwen4): unsloth's GGUF (the model file; the n-gram table is the second part next
+# to it) and its MTP block, and RadixArk's DFlash 2 drafter. The tokenizer is Qwen3.8-27B's (the same ids), from
+# gdnfp4's directory.
+QWEN4 = ("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c",
+         "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+QWEN4_MTP = (QWEN4[0], QWEN4[1], "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+QWEN4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
 
 
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
@@ -59,7 +66,33 @@ def draft_snapshot(spec: str | None = None) -> pathlib.Path:
     return snapshot(*DRAFTS[spec or os.environ.get("SPEC") or "dspine"])
 
 
-PROFILES = ("gdnfp4", "nvidia", "quasar")
+PROFILES = ("gdnfp4", "nvidia", "quasar", "qwen4")
+
+
+def qwen4_model() -> pathlib.Path:
+    """The Qwen4-35B-A3B GGUF the engine opens (QWEN4_GGUF names another first part of a split GGUF of it)."""
+    if path := os.environ.get("QWEN4_GGUF"):
+        return pathlib.Path(path)
+    try:
+        return gguf_file(*QWEN4)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"{QWEN4[0]}@{QWEN4[1]}/{QWEN4[2]} (and its -00002-of-00002 part) is not downloaded: "
+                                f"hf download {QWEN4[0]} --revision {QWEN4[1]} --include 'UD-Q4_K_XL/*' 'MTP/*' 'mmproj-BF16.gguf'") from None
+
+
+def qwen4_drafts() -> str | None:
+    """The drafters of Qwen4-35B-A3B downloaded, as the engine takes them (comma-separated: the MTP GGUF, the DFlash 2
+    directory), or None."""
+    out = []
+    try:
+        out.append(str(gguf_file(*QWEN4_MTP)))
+    except FileNotFoundError:
+        pass
+    try:
+        out.append(str(snapshot(*QWEN4_DFLASH2)))
+    except FileNotFoundError:
+        pass
+    return ",".join(out) or None
 # Another checkpoint of the model on the Hugging Face Hub, e.g. a fine-tune quantized like NVIDIA's (modelopt) or
 # QUASAR (compressed-tensors): "org/name" (its main branch) or "org/name@revision" (a commit, branch or tag).
 HF_REPO = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
@@ -207,6 +240,8 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
     lm_heads are quantized at load. A GGUF (gguf_path: ORG/NAME[@REVISION]:QUANT or a .gguf file) for the text model,
     read by the engine through Q27_GGUF (set here), with gdnfp4's directory for config.json, the tokenizer and the
     vision tower."""
+    if weights == "qwen4":  # (the tokenizer and generation_config.json: Qwen3.8-27B's, the same; the model: qwen4_model)
+        return engine_target("gdnfp4")
     if gguf := gguf_path(weights):  # Phase G: the text model from the GGUF (Q27_GGUF, set here); the rest from gdnfp4
         os.environ["Q27_GGUF"] = str(gguf)
         return engine_target("gdnfp4")

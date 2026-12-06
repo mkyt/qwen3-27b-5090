@@ -48,6 +48,7 @@ add_library(qjet_common OBJECT
   src/common/video_mkv.cc
   src/third_party/libwebm/mkvparser/mkvparser.cc
   src/common/video_nvdec.cu
+  src/common/vision.cu
   src/common/capi.cc
 )
 target_include_directories(qjet_common PRIVATE src/common src/third_party src/third_party/libwebm)
@@ -73,7 +74,6 @@ qjet_add_model(q27 q27 qwen38_27b
   src/models/qwen38_27b/attention.cu
   src/models/qwen38_27b/draft.cu
   src/models/qwen38_27b/draft.cc
-  src/models/qwen38_27b/vision.cu
   src/models/qwen38_27b/model.cc
   src/models/qwen38_27b/capi.cc
 )
@@ -85,6 +85,8 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/model.cc
   src/models/qwen4/dflash.cc
   src/models/qwen4/spec.cc
+  src/models/qwen4/seqs.cc
+  src/models/qwen4/vision.cc
   src/models/qwen4/capi.cc
 )
 

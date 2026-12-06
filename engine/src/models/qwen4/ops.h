@@ -17,6 +17,8 @@ void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int w
               cudaStream_t s);
 // out[i][k] = rows ids[i] of an IQ4_NL table (src: row_bytes apart, may be mapped host memory), K values each.
 void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s);
+// Images: rows t with ids[t] >= V get out[t][:K] = mm[ids[t] - V][:K] (BF16, a UVA pointer to pinned host memory).
+void mm_rows(const bf16* mm, const int32_t* ids, int n, int V, int K, float* out, cudaStream_t s);
 // y[t][n] = x[t][k] . w[n][k] in fp32 for BF16 / F32 weights, x rows ldx apart (a multiple of 4), K a multiple of 16.
 // ws: the K splits' partials (ws_bytes bound the splits; 0: no split). The result depends on (T, N, K, ws_bytes).
 void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, float* ws,
@@ -103,28 +105,40 @@ void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T
                   cudaStream_t s);
 
 // ---- sparse attention (pos: the first token's position, on the device: the launches do not depend on it)
+// The KV, the indexer's keys and pooled groups are paged: pt (device) is the sequence's page table, entry i the pool
+// page of positions kPageTokens i .. kPageTokens i + kPageTokens - 1 (cells of the per-layer arrays; null: cell =
+// position).
+constexpr int kPageTokens = 64;
+// M-RoPE (images): the rotary position of sequence position p is (t, h, w) = tab[p] for p < lim[0], else p + lim[1]
+// on all three axes (text: tab null, lim null: p). Frequency i of the 32 takes h when i % 3 == 1 (i < 33), w when
+// i % 3 == 2 (i < 30), else t (mrope_section [11, 11, 10], interleaved). Device pointers (read per launch).
+struct Mrope {
+  const int* tab = nullptr;  // [L][3]
+  const int* lim = nullptr;  // [2]: positions below lim[0] read tab; lim[1]: the delta of the later ones
+};
 // out[t][h][:] = RMSNorm(x[t][h][:D]) * w, then RoPE (NeoX halves of the first 64 dims) at position pos0 + t.
 // x rows ldx apart, heads hstride apart.
 void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, int T, const int* pos,
-               float eps, float* out, cudaStream_t s);
+               float eps, float* out, cudaStream_t s, Mrope mr = {});
 // K, V (k [T][2][256] normalized, v rows ldv apart) -> f16 caches [L][2][256] at pos0.
 void kv_store(const float* k, const float* v, int ldv, int T, const int* pos, __half* kc, __half* vc,
-              cudaStream_t s);
+              cudaStream_t s, const int* pt = nullptr);
 // The indexer's raw keys k [T][128] -> raw [L][128] at pos0; then the groups that became complete, g in
 // [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w).
 void idx_store(const float* k, int T, const int* pos, float* raw, const float* w, float eps, float* pooled,
-               cudaStream_t s);
+               cudaStream_t s, Mrope mr = {}, const int* pt = nullptr);
 // Selection of the groups token t (position pos0 + t) attends: all its complete groups when they are at most 512,
 // else the 512 best by sum_h relu(q[t][h] . pooled[g]). sel [T][512] ascending, nsel [T]. L: max_tokens.
 // ws: qsa_select_ws_bytes(T, L).
 void qsa_select(const float* q, const float* pooled, int T, const int* pos, int L, int32_t* sel, int32_t* nsel,
-                float* ws, cudaStream_t s);
+                float* ws, cudaStream_t s, const int* pt = nullptr);
 size_t qsa_select_ws_bytes(int T, int L);
 // out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
 // sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart). The result as q8_1 (qo [T][4096],
 // ds [T][128]).
 void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
-                   const int32_t* nsel, int T, const int* pos, int8_t* qo, float2* ds, float* ws, cudaStream_t s);
+                   const int32_t* nsel, int T, const int* pos, int8_t* qo, float2* ds, float* ws, cudaStream_t s,
+                   const int* pt = nullptr);
 size_t qsa_attention_ws_bytes(int T);  // ws of qsa_attention for up to T tokens (the splits' partials)
 
 // ---- MoE
@@ -173,11 +187,29 @@ void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, cons
 
 // ---- speculative sampling
 // Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'), point-mass proposals: row r's
-// target distribution is the sampler's over its sorted top-K logits tv / ti [D + 1][K] (temperature > 0, min_p,
-// top-p); draft r is accepted with probability p_r(draft r), else the token comes from p_r without it and the step
-// ends; after D accepts the bonus token comes from p_D. out[0] = tokens n, out[1..n] the tokens. Uniforms: counter-based
+// target distribution is the sampler's over the first K entries of its sorted top logits tv / ti (rows ld apart, ld >=
+// K; temperature > 0, min_p, top-p); draft r is accepted with probability p_r(draft r), else the token comes from p_r
+// without it and the step ends; after D accepts the bonus token comes from p_D. temperature <= 0: greedy (row r's first
+// entry; draft r is accepted when it is that token). out[0] = tokens n, out[1..n] the tokens. Uniforms: counter-based
 // on (seed, step).
-void spec_chain_accept(const float* tv, const int32_t* ti, int K, const int32_t* drafts, int D, float temperature,
-                       float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out, cudaStream_t s);
+void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
+                       float temperature, float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out,
+                       cudaStream_t s);
+// Logit bias (OpenAI logit_bias) of k rows of logits [k][V]: + vals[i] at ids[i] (i < n), and min_tokens: the
+// end-of-sequence ids eos[0..neos) get -inf in row r when its token's position first_pos + r is below eos_before.
+void bias_rows(float* logits, int V, int k, const int32_t* ids, const float* vals, int n, const int32_t* eos, int neos,
+               int eos_before, int first_pos, cudaStream_t s);
+// Presence / frequency penalties of a chain block's k rows of sorted top-64 lists tv / ti (ld = 64 apart): an entry's
+// value -= presence * (c > 0) + frequency * c, c = counts[id] + its count among chain[1..r] (the drafts row r follows);
+// each row is sorted again (descending, ties by the earlier entry).
+void penalize_chain(float* tv, int32_t* ti, int k, const uint32_t* counts, const int32_t* chain, float presence,
+                    float frequency, cudaStream_t s);
+// counts[out[1 + i]] += delta for i < out[0] (a step's tokens, spec_chain_accept's out).
+void chain_count(uint32_t* counts, const int32_t* out, int delta, cudaStream_t s);
+// Logprobs of a step's tokens (out as spec_chain_accept's): token j came from row j of logits [k][V], whose raw
+// log-softmax top entries are li / ll (rows 20 apart, `top` of them asked for, at least 1 computed): dst->lp[j] its own
+// log-prob, dst->top_* the first `top` entries.
+void chain_logprobs(const float* logits, int V, const int32_t* li, const float* ll, int top, const int32_t* out,
+                    Logprobs* dst, cudaStream_t s);
 
 }  // namespace q27::qw4

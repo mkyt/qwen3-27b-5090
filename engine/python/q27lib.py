@@ -137,6 +137,7 @@ SIGNATURES = {
     "q27_video_memory": ([P, I64, I, I, I, I, P], I),
     "q27_mm_embeds": ([P, I, P], I),
     "q27_mm_put": ([P, I, P], I),
+    "q27_mm_dim": ([P], I),
     "q27_debug_kv": ([P, I, I, I, P], I),
     "q27_debug_ssm": ([P, I, P], I),
     "q27t_skinny_bf16": ([I, I, I, P, P, P, P, SZ], I),
@@ -288,6 +289,8 @@ class Engine:
         if draft and "QWEN4_MTP_VOCAB" not in os.environ and os.path.exists(MTP_VOCAB):
             os.environ["QWEN4_MTP_VOCAB"] = os.path.abspath(MTP_VOCAB)
         kv = self.KV_TYPES[kv_dtype] if kv_dtype else int(bool(kv_fp8))
+        if not hasattr(lib(model_dir), fn):  # (Qwen4: no memory plan)
+            raise RuntimeError(f"{fn}: not in {LIB_PATH}")
         self.h = getattr(lib(model_dir), fn)(str(model_dir).encode(), max_tokens, prefill_chunk, kv,
                                     str(draft).encode() if draft else None, *extra)
         if not self.h:
@@ -429,6 +432,11 @@ class Engine:
                                        vals.buffer_info()[0] if vals else None, len(ids), eos_before), "q27_bias_set")
 
     @property
+    def has_masks(self):
+        """Whether the library has grammar masks (structured output)."""
+        return hasattr(lib(), "q27_mask_rows")
+
+    @property
     def has_draft(self):
         return bool(lib().q27_has_draft(self.h))
 
@@ -465,7 +473,7 @@ class Engine:
         then the drafted ones). Write mask rows 0.. (the grammar after each row's tokens), then spec_step verifies."""
         out = (ctypes.c_int32 * 16)()
         self._check(lib().q27_spec_draft(self.h, out), "q27_spec_draft")
-        return list(out[:self.spec_block])
+        return [t for t in out[:self.spec_block] if t >= 0]  # (Qwen4: -1 past a step drafted shorter)
 
     def spec_set_masked(self, area=None):
         """Grammar masks for a decoding sequence (None: the running one, else a parking area) from its next step on,
@@ -633,6 +641,11 @@ class Engine:
     def has_vision(self):
         return bool(lib().q27_has_vision(self.h))
 
+    @property
+    def mm_dim(self):
+        """Width of an image embedding row (the language model's hidden size)."""
+        return lib().q27_mm_dim(self.h) if hasattr(lib(), "q27_mm_dim") else 5120
+
     def mm_set(self, spans):
         """Images of this request (after reset / prefix_begin): spans [(start, gh, gw)] with the merged grid."""
         flat = array.array("i", [v for sp in spans for v in sp] or [0])
@@ -665,15 +678,15 @@ class Engine:
                     "q27_mm_encode_frames")
 
     def mm_embeds(self, i, rows):
-        """Embeddings of image i as a uint16 (BF16 bits) numpy array [rows, 5120]."""
+        """Embeddings of image i as a uint16 (BF16 bits) numpy array [rows, hidden] (5120; Qwen4 2048)."""
         import numpy as np
 
-        out = np.empty((rows, 5120), dtype=np.uint16)
+        out = np.empty((rows, self.mm_dim), dtype=np.uint16)
         self._check(lib().q27_mm_embeds(self.h, i, out.ctypes.data), "q27_mm_embeds")
         return out
 
     def mm_put(self, i, embeds):
-        """Replaces the embeddings of image i (uint16 BF16 bits [rows, 5120]; tests with another vision tower)."""
+        """Replaces the embeddings of image i (uint16 BF16 bits [rows, mm_dim]; tests with another vision tower)."""
         import numpy as np
 
         e = np.ascontiguousarray(np.asarray(embeds, dtype=np.uint16))

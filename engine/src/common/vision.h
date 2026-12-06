@@ -1,4 +1,5 @@
-// Vision tower of Qwen3.8-27B (P4-12): images' patches -> one 5120-dim embedding per merged token.
+// Vision tower of Qwen3.8-27B (P4-12) and Qwen4-35B-A3B (the same tower; the merger's output is the language model's
+// hidden size, 5120 or 2048: VisionWeights::fc2.out): images' patches -> one embedding per merged token.
 // Numerics as reference/qwen27b/vision.py: BF16 weights and GEMM operands, fp32 residual stream, LayerNorm
 // and softmax in fp32.
 #pragma once
@@ -13,7 +14,7 @@ constexpr int kHeads = 16;
 constexpr int kHeadDim = 72;
 constexpr int kDepth = 27;
 constexpr int kInter = 4304;
-constexpr int kOut = 5120;                        // the language model's hidden size
+constexpr int kOutMax = 5120;                     // the language model's hidden size, at most (fc2.out)
 constexpr int kPatchDim = 3 * 2 * 16 * 16;        // channels x temporal patch x 16 x 16
 constexpr int kMerge = 2;                         // 2x2 patches per output token
 constexpr int kMergedDim = kHidden * kMerge * kMerge;  // 4608
@@ -75,7 +76,7 @@ void vision_pixels(const VisionPixels& px, int gh, int gw, bf16* out, void* tmp,
 
 // Encodes n images of the same gh x gw patch grid (both even) in one pass: px[0..n-1] (an image each, or a
 // video's frame pairs). Attention stays within each image, position embeddings and RoPE repeat per image.
-// Writes [n][gh * gw / 4][5120] BF16 to out (device memory or a UVA pointer to pinned host memory); the
+// Writes [n][gh * gw / 4][fc2.out] BF16 to out (device memory or a UVA pointer to pinned host memory); the
 // workspace must hold n * gh * gw patches. Synchronous with respect to the host memory of px.
 void vision_encode(const VisionWeights& w, const VisionPixels* px, int n, int gh, int gw, bf16* out, void* ws,
                    size_t ws_bytes, cudaStream_t s);

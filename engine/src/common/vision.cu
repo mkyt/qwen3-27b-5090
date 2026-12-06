@@ -45,7 +45,7 @@ constexpr int kStages = kDepth + 3;
 constexpr size_t kBlockStageBytes =
     align256(size_t(kThreeH) * kHidden * 2) + align256(size_t(kHidden) * kHidden * 2) + 2 * align256(size_t(kInter) * kHidden * 2);
 constexpr size_t kStageBytes = std::max({align256(size_t(kHidden) * kPatchDim * 2), kBlockStageBytes,
-                                         align256(size_t(kMergedDim) * kMergedDim * 2), align256(size_t(kOut) * kMergedDim * 2)});
+                                         align256(size_t(kMergedDim) * kMergedDim * 2), align256(size_t(kOutMax) * kMergedDim * 2)});
 
 Ws carve(void* base, int P, VisionMode mode) {
   Ws w{};
@@ -546,6 +546,8 @@ void vision_encode(const VisionWeights& W, const VisionPixels* pixels, int n, in
   // Merger: LayerNorm per patch, 4 patches (one 2x2 block) per row of 4608 -> fc1 -> GELU (erf) -> fc2.
   layernorm_kernel<<<P, 128, 0, s>>>(w.x, W.norm_w, W.norm_b, w.ln);
   const bf16 *mfc1_w = st.get(kDepth + 1, 0), *mfc2_w = st.get(kDepth + 2, 0);
+  const int kOut = W.fc2.out;
+  Q27_CHECK(kOut > 0 && kOut <= kOutMax, "vision: bad merger output size");
   for (int r0 = 0; r0 < P; r0 += kRows) {
     const int m = std::min(kRows, P - r0) / (kMerge * kMerge);
     gemm_bf16(m, kMergedDim, kMergedDim, w.ln + int64_t(r0) * kHidden, mfc1_w, 1.f, nullptr, 0.f, w.tmp, s);

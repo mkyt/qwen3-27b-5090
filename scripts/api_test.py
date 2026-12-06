@@ -498,7 +498,7 @@ def main():
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
     m = json.loads(models)["data"][0]
-    check("/v1/models", st == 200 and m["id"] == "qwen3.8-27b" and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
+    check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
         {"openai": openai_tests, "anthropic": anthropic_tests, "tool_choice": tool_choice_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)

@@ -615,7 +615,7 @@ void Weights::plan_vision(const SafeTensors& ckpt, Pool& dev, Pool& host, Vision
   const Json& v = ckpt.config()["vision_config"];
   Q27_CHECK(v["hidden_size"].as_int() == vdims::kHidden && v["num_heads"].as_int() == vdims::kHeads &&
                 v["depth"].as_int() == vdims::kDepth && v["intermediate_size"].as_int() == vdims::kInter &&
-                v["out_hidden_size"].as_int() == vdims::kOut && v["patch_size"].as_int() == vdims::kPatchPixels &&
+                v["out_hidden_size"].as_int() == 5120 && v["patch_size"].as_int() == vdims::kPatchPixels &&
                 v["spatial_merge_size"].as_int() == vdims::kMerge &&
                 v["num_position_embeddings"].as_int() == vdims::kPosSide * vdims::kPosSide,
             "vision_config does not match the vision tower this runtime is built for");

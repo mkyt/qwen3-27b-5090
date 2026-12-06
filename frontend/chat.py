@@ -358,21 +358,33 @@ def normalize_messages(messages):
 
 REASONING_EFFORT = {"low": "low", "minimal": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
                     "max": "xhigh"}
+# Qwen4-35B-A3B's template takes xhigh, high, low and off (the system line "Reasoning effort is set to ..."); off is
+# enable_thinking=false (the template refuses off with enable_thinking=true).
+QWEN4_EFFORT = {"low": "low", "minimal": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh",
+                "off": "off"}
 
 
-def template_kwargs(body, thinking_default=True):
-    """chat_template_kwargs of a request (OpenAI: `chat_template_kwargs`, `reasoning_effort`)."""
+def _thinking(kw, thinking_default, efforts):
+    if efforts is QWEN4_EFFORT and kw.get("reasoning_effort") == "off":
+        del kw["reasoning_effort"]
+        kw.setdefault("enable_thinking", False)
+    kw.setdefault("enable_thinking", thinking_default)
+    return kw
+
+
+def template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
+    """chat_template_kwargs of a request (OpenAI: `chat_template_kwargs`, `reasoning_effort`); efforts: the model's
+    reasoning_effort values (REASONING_EFFORT, QWEN4_EFFORT)."""
     kw = dict(body.get("chat_template_kwargs") or {})
     effort = body.get("reasoning_effort")
     if isinstance(effort, str) and "reasoning_effort" not in kw and "enable_thinking" not in kw:
         if effort == "none":
             kw["enable_thinking"] = False
-        elif effort in REASONING_EFFORT:
-            kw["reasoning_effort"] = REASONING_EFFORT[effort]
+        elif effort in efforts:
+            kw["reasoning_effort"] = efforts[effort]
     if "reasoning_effort" in kw:
-        kw["reasoning_effort"] = REASONING_EFFORT.get(kw["reasoning_effort"], kw["reasoning_effort"])
-    kw.setdefault("enable_thinking", thinking_default)
-    return kw
+        kw["reasoning_effort"] = efforts.get(kw["reasoning_effort"], kw["reasoning_effort"])
+    return _thinking(kw, thinking_default, efforts)
 
 
 # ---------------------------------------------------------------- Anthropic Messages API
@@ -531,18 +543,19 @@ def anthropic_messages(body):
     return msgs, anthropic_tools(body.get("tools"))
 
 
-def anthropic_template_kwargs(body, thinking_default=True):
+def anthropic_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
     """`thinking` (enabled / adaptive / disabled) as enable_thinking; `chat_template_kwargs` wins."""
     kw = {}
     th = body.get("thinking")
     if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive", "disabled"):
         kw["enable_thinking"] = th["type"] != "disabled"
     effort = (body.get("output_config") or {}).get("effort") if isinstance(body.get("output_config"), dict) else None
-    if isinstance(effort, str) and effort in REASONING_EFFORT:
-        kw["reasoning_effort"] = REASONING_EFFORT[effort]
+    # (Qwen4: an effort with thinking disabled conflicts in the template)
+    qwen4_off = efforts is QWEN4_EFFORT and kw.get("enable_thinking") is False
+    if isinstance(effort, str) and effort in efforts and not qwen4_off:
+        kw["reasoning_effort"] = efforts[effort]
     kw.update(body.get("chat_template_kwargs") or {})
-    kw.setdefault("enable_thinking", thinking_default)
-    return kw
+    return _thinking(kw, thinking_default, efforts)
 
 
 STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use", "stop_sequence": "stop_sequence"}
@@ -683,13 +696,12 @@ def responses_messages(body):
     return msgs, tools, namespaces, custom
 
 
-def responses_template_kwargs(body, thinking_default=True):
+def responses_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
     kw = dict(body.get("chat_template_kwargs") or {})
     effort = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
     if isinstance(effort, str) and "enable_thinking" not in kw and "reasoning_effort" not in kw:
         if effort == "none":
             kw["enable_thinking"] = False
-        elif effort in REASONING_EFFORT:
-            kw["reasoning_effort"] = REASONING_EFFORT[effort]
-    kw.setdefault("enable_thinking", thinking_default)
-    return kw
+        elif effort in efforts:
+            kw["reasoning_effort"] = efforts[effort]
+    return _thinking(kw, thinking_default, efforts)

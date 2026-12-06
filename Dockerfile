@@ -21,8 +21,9 @@ ARG BUILD_JOBS=
 # The build directory stays in the BuildKit cache, so a change to one source recompiles only that file.
 RUN --mount=type=cache,target=/build \
     cmake -S /src/engine -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null \
- && cmake --build /build --target q27 ${BUILD_JOBS:+-j $BUILD_JOBS} \
- && install -D /build/libq27.so /opt/q27/libq27.so
+ && cmake --build /build --target q27 qwen4 ${BUILD_JOBS:+-j $BUILD_JOBS} \
+ && install -D /build/libq27.so /opt/q27/libq27.so \
+ && install -D /build/libqwen4.so /opt/q27/libqwen4.so
 
 # Python and the packages, without uv itself in the image. --no-deps: requirements.txt lists every package the server
 # imports (tokenizers' huggingface_hub, with httpx, hf_xet and others, is never used: the server reads tokenizer.json).
@@ -60,11 +61,11 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     LD_LIBRARY_PATH=/opt/q27 \
     PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    QJET_LIB=/opt/q27/libq27.so \
+    QJET_LIB=/opt/q27 \
     HF_HOME=/hf \
     HF_HUB_OFFLINE=1 \
     HOME=/tmp
-COPY --from=build /opt/q27/libq27.so /opt/q27/libq27.so
+COPY --from=build /opt/q27/libq27.so /opt/q27/libqwen4.so /opt/q27/
 WORKDIR /work
 COPY LICENSE ./
 # (the notices of the code compiled into libq27.so: libwebm's mkvparser, BSD; NVIDIA's NVDEC headers, MIT)

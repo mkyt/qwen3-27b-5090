@@ -85,6 +85,17 @@ __global__ void rms_rows_vec_kernel(const float* x, int64_t ld, const float* w, 
 __constant__ int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 // Thread per (row, block of 32).
+// Block per row.
+__global__ void mm_rows_kernel(const bf16* mm, const int32_t* ids, int V, int K, float* out) {
+  pdl_trigger();
+  pdl_wait();
+  const int id = ids[blockIdx.x];
+  if (id < V) return;
+  const bf16* src = mm + int64_t(id - V) * K;
+  float* o = out + int64_t(blockIdx.x) * K;
+  for (int c = threadIdx.x; c < K; c += blockDim.x) o[c] = __bfloat162float(src[c]);
+}
+
 __global__ void iq4nl_rows_kernel(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K,
                                   float* out) {
   pdl_trigger();
@@ -766,19 +777,27 @@ __device__ __forceinline__ float rope_inv(int i) {
   return 1.f / powf(M::kRopeTheta, float(2 * i) / float(M::kRotaryDim));
 }
 
+// The rotary position of frequency i at sequence position p (Mrope).
+__device__ __forceinline__ int mrope_pos(const Mrope& mr, int p, int i) {
+  if (!mr.lim) return p;
+  if (p >= mr.lim[0]) return p + mr.lim[1];
+  const int axis = (i % 3 == 1 && i < 33) ? 1 : (i % 3 == 2 && i < 30) ? 2 : 0;
+  return mr.tab[3 * p + axis];
+}
+
 // x [D] in shared memory, normalized: rotate its first kRotaryDim dims at position pos (thread d writes out[d]).
-__device__ __forceinline__ float rope_at(const float* xs, int d, int pos) {
+__device__ __forceinline__ float rope_at(const float* xs, int d, int pos, const Mrope& mr = {}) {
   constexpr int R = M::kRotaryDim, H = R / 2;
   if (d >= R) return xs[d];
   const int i = d % H;
-  const float f = float(pos) * rope_inv(i);
+  const float f = float(mrope_pos(mr, pos, i)) * rope_inv(i);
   const float c = cosf(f), s = sinf(f);
   return d < H ? xs[d] * c - xs[d + H] * s : xs[d] * c + xs[d - H] * s;
 }
 
 // Block per (t, head), D threads.
 __global__ void norm_rope_kernel(const float* x, int64_t ldx, int hstride, int H, int D, const float* w,
-                                 const int* posp, float eps, float* out) {
+                                 const int* posp, float eps, float* out, Mrope mr) {
   pdl_trigger();
   pdl_wait();
   const int pos0 = *posp;
@@ -788,39 +807,50 @@ __global__ void norm_rope_kernel(const float* x, int64_t ldx, int hstride, int H
   const float inv = rsqrtf(block_sum(v * v) / D + eps);
   xs[d] = v * inv * w[d];
   __syncthreads();
-  out[(int64_t(t) * H + h) * D + d] = rope_at(xs, d, pos0 + t);
+  out[(int64_t(t) * H + h) * D + d] = rope_at(xs, d, pos0 + t, mr);
+}
+
+// The paged KV (pt: the sequence's page table, kPageTokens cells a page; null: cell = position): the cell of a
+// position, the pooled row of a group (a page holds whole groups).
+__device__ __forceinline__ int64_t pcell(const int* pt, int c) {
+  return pt ? (int64_t(pt[c / kPageTokens]) * kPageTokens) | (c % kPageTokens) : c;
+}
+__device__ __forceinline__ int64_t pgroup(const int* pt, int g) {
+  constexpr int GP = kPageTokens / M::kGroup;
+  return pt ? (int64_t(pt[g / GP]) * GP) | (g % GP) : g;
 }
 
 __global__ void kv_store_kernel(const float* k, const float* v, int ldv, int T, const int* posp, __half* kc,
-                                __half* vc) {
+                                __half* vc, const int* pt) {
   pdl_trigger();
   pdl_wait();
   const int pos0 = *posp;
   constexpr int W = M::kKvHeads * M::kHeadDim;
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= int64_t(T) * W) return;
-  const int64_t t = i / W, c = i % W;
-  kc[(pos0 + t) * W + c] = __float2half_rn(k[i]);
-  vc[(pos0 + t) * W + c] = __float2half_rn(v[t * ldv + c]);
+  const int64_t t = i / W, c = i % W, cell = pcell(pt, int(pos0 + t));
+  kc[cell * W + c] = __float2half_rn(k[i]);
+  vc[cell * W + c] = __float2half_rn(v[t * ldv + c]);
 }
 
-__global__ void idx_raw_kernel(const float* k, int T, const int* posp, float* raw) {
+__global__ void idx_raw_kernel(const float* k, int T, const int* posp, float* raw, const int* pt) {
   pdl_trigger();
   pdl_wait();
   const int pos0 = *posp;
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= int64_t(T) * M::kIdxDim) return;
-  raw[int64_t(pos0) * M::kIdxDim + i] = k[i];
+  raw[pcell(pt, pos0 + int(i / M::kIdxDim)) * M::kIdxDim + i % M::kIdxDim] = k[i];
 }
 
 // Block per possibly new group (T / 4 + 1 blocks: those past the complete ones return), kIdxDim threads.
-__global__ void idx_pool_kernel(const float* raw, int T, const int* posp, const float* w, float eps, float* pooled) {
+__global__ void idx_pool_kernel(const float* raw, int T, const int* posp, const float* w, float eps, float* pooled,
+                                Mrope mr, const int* pt) {
   pdl_trigger();
   pdl_wait();
   __shared__ float xs[M::kIdxDim];
   const int pos0 = *posp, g = pos0 / M::kGroup + blockIdx.x, d = threadIdx.x;
   if (g >= (pos0 + T) / M::kGroup) return;
-  const float* r = raw + int64_t(g) * M::kGroup * M::kIdxDim + d;
+  const float* r = raw + pcell(pt, g * M::kGroup) * M::kIdxDim + d;  // (a group's cells are consecutive)
   float s = 0.f;
 #pragma unroll
   for (int i = 0; i < M::kGroup; i++) s += r[i * M::kIdxDim];
@@ -828,7 +858,7 @@ __global__ void idx_pool_kernel(const float* raw, int T, const int* posp, const 
   const float inv = rsqrtf(block_sum(m * m) / M::kIdxDim + eps);
   xs[d] = m * inv * w[d];
   __syncthreads();
-  pooled[int64_t(g) * M::kIdxDim + d] = rope_at(xs, d, g * M::kGroup);
+  pooled[pgroup(pt, g) * M::kIdxDim + d] = rope_at(xs, d, g * M::kGroup, mr);
 }
 
 __device__ __forceinline__ uint32_t order_key(float s) {
@@ -859,7 +889,7 @@ __device__ int block_scan(int v, int* total) {
 // Grid (groups / 64, T): warp w of a CTA scores groups 64 x + 8 w .. + 7 of token t (those it has complete):
 // order_key(sum_h relu(q[t][h] . pooled[g]) / sqrt(D)) -> keys row t (ws + t * stride).
 __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const float* pooled, const int* posp, float* ws,
-                                                        int64_t stride) {
+                                                        int64_t stride, const int* pt) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kIdxDim;
@@ -873,7 +903,7 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const fl
   uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(t) * stride);
 #pragma unroll 2
   for (int g = g0; g < min(n, g0 + 8); g++) {
-    const float4 k4 = *reinterpret_cast<const float4*>(pooled + int64_t(g) * D + lane * 4);
+    const float4 k4 = *reinterpret_cast<const float4*>(pooled + pgroup(pt, g) * D + lane * 4);
     float score = 0.f;
 #pragma unroll
     for (int h = 0; h < M::kIdxHeads; h++) {
@@ -888,7 +918,8 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const fl
 // the pooled keys [g][128]: tiles of 32 tokens x 4 heads by 64 groups; a thread's 8 rows are 2 tokens' 4 heads, so
 // it sums the heads' relu itself. Keys of row t0 + i go to ws + i * stride (groups the token has complete only).
 __global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, const float* pooled, int t0, int T,
-                                                             const int* posp, float* ws, int64_t stride) {
+                                                             const int* posp, float* ws, int64_t stride,
+                                                             const int* pt) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kIdxDim, H = M::kIdxHeads;
@@ -904,7 +935,7 @@ __global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, con
   const int R = T * H;
   const float* xp0 = q + int64_t(t0 * H + min(r0 + lr, R - 1)) * D + lc;
   const float* xp1 = q + int64_t(t0 * H + min(r0 + lr + 64, R - 1)) * D + lc;
-  const float* kp = pooled + int64_t(min(g0 + lr, nmax - 1)) * D + lc;
+  const float* kp = pooled + pgroup(pt, min(g0 + lr, nmax - 1)) * D + lc;
   float4 ra = *reinterpret_cast<const float4*>(xp0), rb = *reinterpret_cast<const float4*>(xp1);
   float4 rw = *reinterpret_cast<const float4*>(kp);
   auto store = [&](int buf) {
@@ -963,7 +994,8 @@ __global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, con
 // Few tokens: the scores (order keys) of the groups computed by many CTAs first (qsa_score_kernel, keys true).
 __global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(const float* q, const float* pooled, int t0,
                                                                  const int* posp, int32_t* sel, int32_t* nsel,
-                                                                 float* ws, int64_t stride, bool keys_in) {
+                                                                 float* ws, int64_t stride, bool keys_in,
+                                                                 const int* pt) {
   pdl_trigger();
   pdl_wait();
   const int pos0 = *posp;
@@ -982,7 +1014,7 @@ __global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(const float* q,
   uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(blockIdx.x) * stride);
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   for (int g = keys_in ? n : warp; g < n; g += kSelThreads / 32) {
-    const float4 k4 = *reinterpret_cast<const float4*>(pooled + int64_t(g) * D + lane * 4);
+    const float4 k4 = *reinterpret_cast<const float4*>(pooled + pgroup(pt, g) * D + lane * 4);
     float score = 0.f;
 #pragma unroll
     for (int h = 0; h < M::kIdxHeads; h++) {
@@ -1051,7 +1083,7 @@ constexpr int kKRow = M::kHeadDim + 8;  // K tile row in halves (padded: lanes r
 
 __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, const __half* kc, const __half* vc,
                                                              const int32_t* sel, const int32_t* nsel,
-                                                             const int* posp, int splits, float* part) {
+                                                             const int* posp, int splits, float* part, const int* pt) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kHeadDim, W = M::kKvHeads * D, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
@@ -1072,7 +1104,7 @@ __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, con
     __syncthreads();  // (the previous tile is read; qs written)
     if (threadIdx.x < kAttnTile) {
       const int i = i0 + threadIdx.x;
-      cid[threadIdx.x] = i >= c1 ? -1 : i < nsc ? st[i / G] * G + i % G : n * G + (i - nsc);
+      cid[threadIdx.x] = i >= c1 ? -1 : int(pcell(pt, i < nsc ? st[i / G] * G + i % G : n * G + (i - nsc)));
     }
     __syncthreads();
     for (int i = threadIdx.x; i < 2 * kAttnTile * (D / 8); i += 256) {
@@ -1136,7 +1168,7 @@ constexpr int kMmaSmem = 2 * kMmaTile * kMmaRow * 2;
 
 __global__ void __launch_bounds__(128, 3) qsa_attn_mma_kernel(const float* q, const __half* kc, const __half* vc,
                                                               const int32_t* sel, const int32_t* nsel,
-                                                              const int* posp, float* part) {
+                                                              const int* posp, float* part, const int* pt) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kHeadDim, W = M::kKvHeads * D, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
@@ -1150,7 +1182,9 @@ __global__ void __launch_bounds__(128, 3) qsa_attn_mma_kernel(const float* q, co
   const int ns = nsel[t], nsc = ns * G, nc = nsc + (p + 1 - n * G);
   const int32_t* st = sel + int64_t(t) * M::kSelGroups;
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem));
-  auto cell = [&](int ci) { return ci >= nc ? p : ci < nsc ? st[ci / G] * G + ci % G : n * G + (ci - nsc); };
+  auto cell = [&](int ci) {
+    return pcell(pt, ci >= nc ? p : ci < nsc ? st[ci / G] * G + ci % G : n * G + (ci - nsc));
+  };
   auto issue_v = [&](int tile) {
     const int i0 = tile * kMmaTile;
     for (int i = threadIdx.x; i < kMmaTile * (D / 8); i += 128) {
@@ -1480,6 +1514,11 @@ void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n
   Q27_CUDA(cudaGetLastError());
 }
 
+void mm_rows(const bf16* mm, const int32_t* ids, int n, int V, int K, float* out, cudaStream_t s) {
+  launch_pdl(mm_rows_kernel, dim3(n), dim3(256), 0, s, mm, ids, V, K, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, float* ws,
                   size_t ws_bytes, cudaStream_t s) {
   linear_launch<bf16>(x, ldx, w, T, N, K, y, ws, ws_bytes, s);
@@ -1623,23 +1662,24 @@ void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T
 }
 
 void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, int T, const int* pos,
-               float eps, float* out, cudaStream_t s) {
+               float eps, float* out, cudaStream_t s, Mrope mr) {
   Q27_CHECK(D % 32 == 0 && D <= 256 && D >= M::kRotaryDim, "norm_rope: D");
-  launch_pdl(norm_rope_kernel, dim3(T, H), dim3(D), 0, s, x, ldx, hstride, H, D, w, pos, eps, out);
+  launch_pdl(norm_rope_kernel, dim3(T, H), dim3(D), 0, s, x, ldx, hstride, H, D, w, pos, eps, out, mr);
   Q27_CUDA(cudaGetLastError());
 }
 
 void kv_store(const float* k, const float* v, int ldv, int T, const int* pos, __half* kc, __half* vc,
-              cudaStream_t s) {
-  launch_pdl(kv_store_kernel, dim3(blocks(int64_t(T) * M::kKvHeads * M::kHeadDim, 256)), dim3(256), 0, s, k, v, ldv, T, pos, kc, vc);
+              cudaStream_t s, const int* pt) {
+  launch_pdl(kv_store_kernel, dim3(blocks(int64_t(T) * M::kKvHeads * M::kHeadDim, 256)), dim3(256), 0, s, k, v, ldv, T, pos, kc, vc,
+             pt);
   Q27_CUDA(cudaGetLastError());
 }
 
 void idx_store(const float* k, int T, const int* pos, float* raw, const float* w, float eps, float* pooled,
-               cudaStream_t s) {
-  launch_pdl(idx_raw_kernel, dim3(blocks(int64_t(T) * M::kIdxDim, 256)), dim3(256), 0, s, k, T, pos, raw);
+               cudaStream_t s, Mrope mr, const int* pt) {
+  launch_pdl(idx_raw_kernel, dim3(blocks(int64_t(T) * M::kIdxDim, 256)), dim3(256), 0, s, k, T, pos, raw, pt);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(idx_pool_kernel, dim3(T / M::kGroup + 1), dim3(M::kIdxDim), 0, s, raw, T, pos, w, eps, pooled);
+  launch_pdl(idx_pool_kernel, dim3(T / M::kGroup + 1), dim3(M::kIdxDim), 0, s, raw, T, pos, w, eps, pooled, mr, pt);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1653,41 +1693,42 @@ size_t qsa_select_ws_bytes(int T, int L) {
 }
 
 void qsa_select(const float* q, const float* pooled, int T, const int* pos, int L, int32_t* sel, int32_t* nsel,
-                float* ws, cudaStream_t s) {
+                float* ws, cudaStream_t s, const int* pt) {
   if (T == 0) return;
   const int64_t stride = L / M::kGroup + 1;  // floats per row (the groups of the longest row, and one)
   const int rows = int(std::max<int64_t>(1, std::min<int64_t>(T, int64_t(kSelWsBytes) / (stride * 4))));
   if (T <= kAttnSplitMax && T <= rows) {  // few tokens: the scores by many CTAs, then the selections
     launch_pdl(qsa_score_kernel, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(T)), dim3(256), 0, s, q, pooled, pos,
-               ws, stride);
-    launch_pdl(qsa_select_kernel, dim3(T), dim3(kSelThreads), 0, s, q, pooled, 0, pos, sel, nsel, ws, stride, true);
+               ws, stride, pt);
+    launch_pdl(qsa_select_kernel, dim3(T), dim3(kSelThreads), 0, s, q, pooled, 0, pos, sel, nsel, ws, stride, true, pt);
     return;
   }
   for (int t0 = 0; t0 < T; t0 += rows) {  // many tokens: the scores as a GEMM (qsa_score_many_kernel), then selections
     const int n = std::min(rows, T - t0);
     launch_pdl(qsa_score_many_kernel, dim3(unsigned((L / M::kGroup + kLinBN - 1) / kLinBN),
                                            unsigned((n * M::kIdxHeads + kLinBM - 1) / kLinBM)),
-               dim3(256), 0, s, q, pooled, t0, n, pos, ws, stride);
+               dim3(256), 0, s, q, pooled, t0, n, pos, ws, stride, pt);
     Q27_CUDA(cudaGetLastError());
-    launch_pdl(qsa_select_kernel, dim3(n), dim3(kSelThreads), 0, s, q, pooled, t0, pos, sel, nsel, ws, stride, true);
+    launch_pdl(qsa_select_kernel, dim3(n), dim3(kSelThreads), 0, s, q, pooled, t0, pos, sel, nsel, ws, stride, true, pt);
     Q27_CUDA(cudaGetLastError());
   }
 }
 
 void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
-                   const int32_t* nsel, int T, const int* pos, int8_t* qo, float2* ds, float* ws, cudaStream_t s) {
+                   const int32_t* nsel, int T, const int* pos, int8_t* qo, float2* ds, float* ws, cudaStream_t s,
+                   const int* pt) {
   if (T == 0) return;
   const int splits = T <= kAttnSplitMax ? kAttnSplits : 1;
   if (splits > 1) {
     launch_pdl(qsa_attn_split_kernel, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, pos, splits,
-               ws);
+               ws, pt);
   } else {
     static const bool set = [] {
       Q27_CUDA(cudaFuncSetAttribute(qsa_attn_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmem));
       return true;
     }();
     (void)set;
-    launch_pdl(qsa_attn_mma_kernel, dim3(T, M::kKvHeads), dim3(128), kMmaSmem, s, q, kc, vc, sel, nsel, pos, ws);
+    launch_pdl(qsa_attn_mma_kernel, dim3(T, M::kKvHeads), dim3(128), kMmaSmem, s, q, kc, vc, sel, nsel, pos, ws, pt);
   }
   Q27_CUDA(cudaGetLastError());
   launch_pdl(qsa_attn_combine_kernel, dim3(T, M::kHeads), dim3(M::kHeadDim), 0, s, ws, splits, qg, ldg, qo, ds);
@@ -2143,14 +2184,21 @@ __device__ int chain_dist(const float* v, int K, float temperature, float top_p,
   return n;
 }
 
-__global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, const int32_t* drafts, int D,
-                                         float temperature, float top_p, float min_p, uint64_t seed, uint64_t step,
-                                         int32_t* out) {
+__global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
+                                         int D, float temperature, float top_p, float min_p, uint64_t seed,
+                                         uint64_t step, int32_t* out) {
   if (threadIdx.x != 0) return;
+  if (temperature <= 0.f) {  // greedy: the rows' first entries while they are the drafts
+    int r = 0;
+    while (r < D && ti[r * ld] == drafts[r]) out[1 + r] = drafts[r], r++;
+    out[1 + r] = ti[r * ld];
+    out[0] = r + 1;
+    return;
+  }
   float p[64];
   for (int r = 0;; r++) {
-    const float* v = tv + r * K;
-    const int32_t* id = ti + r * K;
+    const float* v = tv + r * ld;
+    const int32_t* id = ti + r * ld;
     float mass;
     const int m = chain_dist(v, K, temperature, top_p, min_p, p, mass);
     if (r < D) {
@@ -2181,10 +2229,86 @@ __global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int
 
 }  // namespace
 
-void spec_chain_accept(const float* tv, const int32_t* ti, int K, const int32_t* drafts, int D, float temperature,
-                       float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out, cudaStream_t s) {
-  Q27_CHECK(K >= 1 && K <= 64 && D >= 0 && D < 16 && temperature > 0.f, "spec_chain_accept: K 1..64, D 0..15");
-  spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, drafts, D, temperature, top_p, min_p, seed, step, out);
+void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
+                       float temperature, float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out,
+                       cudaStream_t s) {
+  Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 16, "spec_chain_accept: K 1..64, D 0..15");
+  spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, step, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+namespace {
+
+__global__ void bias_rows_kernel(float* logits, int V, const int32_t* ids, const float* vals, int n,
+                                 const int32_t* eos, int neos, int eos_before, int first_pos) {
+  const int r = blockIdx.x;
+  float* row = logits + size_t(r) * V;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) row[ids[i]] += vals[i];
+  __syncthreads();
+  if (threadIdx.x < neos && first_pos + r < eos_before) row[eos[threadIdx.x]] = -INFINITY;
+}
+
+// One block of 64 threads per row: thread i's entry gets its penalty, then goes to its rank.
+__global__ void penalize_chain_kernel(float* tv, int32_t* ti, const uint32_t* counts, const int32_t* chain,
+                                      float presence, float frequency) {
+  const int r = blockIdx.x, i = threadIdx.x;
+  __shared__ float v[64];
+  __shared__ int32_t id[64];
+  const int32_t t = ti[r * 64 + i];
+  int c = int(counts[t]);
+  for (int j = 1; j <= r; j++) c += chain[j] == t;
+  v[i] = tv[r * 64 + i] - (presence * (c > 0) + frequency * float(c));
+  id[i] = t;
+  __syncthreads();
+  int rank = 0;
+  for (int j = 0; j < 64; j++) rank += v[j] > v[i] || (v[j] == v[i] && j < i);
+  tv[r * 64 + rank] = v[i];
+  ti[r * 64 + rank] = id[i];
+}
+
+__global__ void chain_count_kernel(uint32_t* counts, const int32_t* out, int delta) {
+  if (threadIdx.x != 0) return;
+  for (int i = 0; i < out[0]; i++) counts[out[1 + i]] += uint32_t(delta);
+}
+
+__global__ void chain_logprobs_kernel(const float* logits, int V, const int32_t* li, const float* ll, int top,
+                                      const int32_t* out, Logprobs* dst) {
+  const int j = threadIdx.x, n = out[0];
+  if (j == 0) dst->n = n, dst->top = top;
+  if (j >= n) return;
+  const float* row = logits + size_t(j) * V;
+  const float lse = row[li[j * kMaxTopLogprobs]] - ll[j * kMaxTopLogprobs];  // (logit - log-prob of the top entry)
+  dst->lp[j] = row[out[1 + j]] - lse;
+  for (int e = 0; e < top; e++) {
+    dst->top_id[j][e] = li[j * kMaxTopLogprobs + e];
+    dst->top_lp[j][e] = ll[j * kMaxTopLogprobs + e];
+  }
+}
+
+}  // namespace
+
+void bias_rows(float* logits, int V, int k, const int32_t* ids, const float* vals, int n, const int32_t* eos, int neos,
+               int eos_before, int first_pos, cudaStream_t s) {
+  Q27_CHECK(k >= 1 && neos <= 32, "bias_rows: out of range");
+  bias_rows_kernel<<<k, 128, 0, s>>>(logits, V, ids, vals, n, eos, neos, eos_before, first_pos);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void penalize_chain(float* tv, int32_t* ti, int k, const uint32_t* counts, const int32_t* chain, float presence,
+                    float frequency, cudaStream_t s) {
+  penalize_chain_kernel<<<k, 64, 0, s>>>(tv, ti, counts, chain, presence, frequency);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void chain_count(uint32_t* counts, const int32_t* out, int delta, cudaStream_t s) {
+  chain_count_kernel<<<1, 32, 0, s>>>(counts, out, delta);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void chain_logprobs(const float* logits, int V, const int32_t* li, const float* ll, int top, const int32_t* out,
+                    Logprobs* dst, cudaStream_t s) {
+  Q27_CHECK(top >= 0 && top <= kMaxTopLogprobs, "chain_logprobs: top 0..20");
+  chain_logprobs_kernel<<<1, kLogprobTokens, 0, s>>>(logits, V, li, ll, top, out, dst);
   Q27_CUDA(cudaGetLastError());
 }
 

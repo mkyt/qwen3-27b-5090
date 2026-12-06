@@ -8,6 +8,7 @@
 
 #include "common.h"
 #include "model.h"
+#include "spec.h"  // (common: topk_rows)
 
 namespace q27 {
 
@@ -41,71 +42,126 @@ void Qwen4Model::spec_default_drafter() {
 
 namespace {
 
-// The first token of a sampled sequence (host): the sampler's distribution over the sorted top-K log-probs v (as
-// qw4::spec_chain_accept on the device), u in [0, 1).
-int32_t sample_list(const float* v, const int32_t* id, int K, float temperature, float top_p, float min_p, double u) {
-  double p[64], total = 0;
-  for (int i = 0; i < K; i++) total += p[i] = std::exp((v[i] - v[0]) / temperature);
-  if (min_p > 0.f) {
-    int m = 1;
-    while (m < K && p[m] >= min_p) m++;
-    if (m < K) {
-      K = m, total = 0;
-      for (int i = 0; i < K; i++) total += p[i];
-    }
-  }
-  int n = K;
-  double cum = 0;
-  for (int i = 0; i < K; i++) {
-    cum += p[i] / total;
-    if (cum >= top_p) {
-      n = i + 1;
-      break;
-    }
-  }
-  double mass = 0;
-  for (int i = 0; i < n; i++) mass += p[i];
-  double c = 0, x = u * mass;
-  for (int i = 0; i < n; i++) {
-    c += p[i];
-    if (x < c) return id[i];
-  }
-  return id[n - 1];
-}
-
-double host_uniform(uint64_t seed, uint64_t idx) {  // (splitmix64)
-  uint64_t z = seed + (idx + 1) * 0x9E3779B97F4A7C15ull;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-  z ^= z >> 31;
-  return double(z >> 11) * (1.0 / 9007199254740992.0);
-}
+bool is_eos(int32_t t) { return t == Qwen4Model::kEos[0] || t == Qwen4Model::kEos[1]; }
 
 }  // namespace
 
-int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, float temperature, int top_k, float top_p, float min_p,
-                               uint64_t seed, int max_new) {
-  Q27_CHECK(n >= 1, "spec_begin: an empty prompt");
-  Q27_CHECK(top_p > 0.f && top_p <= 1.f && min_p >= 0.f && min_p < 1.f, "spec_begin: top_p in (0, 1], min_p in [0, 1)");
-  drop_pending();
-  spec_k_ = 0;
-  mtp_keep_ = spec_kind_ == kMtp;
-  spec_temp_ = temperature > 0.f ? temperature : 0.f;
-  spec_topk_ = top_k <= 0 || top_k > 64 ? 64 : top_k;
+void Qwen4Model::smp_set(const Sampling& smp) {
+  Q27_CHECK(smp.top_p > 0.f && smp.top_p <= 1.f && smp.min_p >= 0.f && smp.min_p < 1.f,
+            "sampling: top_p in (0, 1], min_p in [0, 1)");
+  Q27_CHECK(smp.logprobs <= kMaxTopLogprobs, "sampling: at most 20 top logprobs");
+  Q27_CHECK(smp.until < M::kVocab, "sampling: until out of the vocabulary");
+  smp_ = smp;
+  if (smp_.logprobs < 0) smp_.logprobs = -1;
+  spec_temp_ = smp.temperature > 0.f ? smp.temperature : 0.f;
+  spec_topk_ = smp.top_k <= 0 || smp.top_k > 64 ? 64 : smp.top_k;
   if (spec_topk_ == 1) spec_temp_ = 0.f;  // (top-1: greedy)
-  spec_topp_ = top_p, spec_minp_ = min_p, spec_seed_ = seed, spec_ctr_ = 0;
+  spec_topp_ = smp.top_p, spec_minp_ = smp.min_p, spec_seed_ = smp.seed, spec_ctr_ = 0;
+}
+
+// Launched after k rows of logits (a verify block, or a prompt's last row as row 0). The top-k lists (with penalties:
+// the top 64, penalized and sorted again, the first K of them used) in top_l_ / top_i_, the logprobs' raw lists behind
+// them (rows kMaxTopLogprobs apart).
+void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_pos) {
+  constexpr int V = M::kVocab;
+  if (smp_.biased && (bias_n_ > 0 || bias_eos_before_ > 0))
+    qw4::bias_rows(logits_, V, k, bias_ids_d_, bias_vals_d_, bias_n_, eos_d_, 2, bias_eos_before_, first_pos, s_);
+  if (smp_.masked) {  // (after the bias, as the 27B engine: a banned token stays banned whatever its bias)
+    Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(k) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
+    mask_logits(logits_, V, mask_dev_, kMaskWords, LaneRows::one(k), 1u, s_);
+  }
   const int K = spec_temp_ > 0.f ? spec_topk_ : 1;
-  int32_t first = -1;
-  forward_topk(ids, n, K, [&](int, const int32_t* ti, const float* tl) {
-    first = K == 1 ? ti[0] : sample_list(tl, ti, K, spec_temp_, spec_topp_, spec_minp_, host_uniform(seed, ~0ull));
-  }, true);
+  int ld = K;
+  if (penalized()) {
+    ld = 64;
+    topk_rows(logits_, k, V, 64, top_l_, top_i_, s_);
+    qw4::penalize_chain(top_l_, top_i_, k, counts_d_, ids_d_, smp_.presence, smp_.frequency, s_);
+  } else {
+    topk_rows(logits_, k, V, K, top_l_, top_i_, s_);
+  }
+  int32_t* li = top_i_ + kSpecMax * 64;
+  float* ll = top_l_ + kSpecMax * 64;
+  if (smp_.logprobs >= 0) logsoftmax_topk(logits_, k, V, kMaxTopLogprobs, li, ll, s_);
+  qw4::spec_chain_accept(top_l_, top_i_, K, ld, drafts, D, spec_temp_, spec_topp_, spec_minp_, spec_seed_,
+                         spec_ctr_++, spec_out_d_, s_);
+  if (penalized()) qw4::chain_count(counts_d_, spec_out_d_, 1, s_);
+  if (smp_.logprobs >= 0) {
+    qw4::chain_logprobs(logits_, V, li, ll, smp_.logprobs, spec_out_d_, lp_d_, s_);
+    Q27_CUDA(cudaMemcpyAsync(lp_h_, lp_d_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
+  }
+  Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(D + 2) * 4, cudaMemcpyDeviceToHost, s_));
+}
+
+void Qwen4Model::sample_read(int m) {
+  if (smp_.logprobs < 0) {
+    lp_last_.n = 0;
+    return;
+  }
+  lp_last_ = *lp_h_;
+  lp_last_.n = std::min(lp_last_.n, m);
+}
+
+// The token after ids[0..n) with the sampling set (smp_set): greedy without penalties, bias or logprobs from the host's
+// top-1 (as forward_topk); else the device's sampler, one token as a verify of 1 (the decode graph's computation)
+// committed, a longer prompt by chunks and the lm_head of its last row.
+int32_t Qwen4Model::sample_next(const int32_t* ids, int n) {
+  if (!smp_dev()) {
+    int32_t first = -1;
+    forward_topk(ids, n, 1, [&](int, const int32_t* ti, const float*) { first = ti[0]; }, true);
+    lp_last_.n = 0;
+    return first;
+  }
+  if (n == 1) {
+    verify_launch(ids, 1, 1, 0, kNoTop);
+    sample_launch(1, nullptr, 0, pos_ + 1);
+    Q27_CUDA(cudaStreamSynchronize(s_));
+    commit(1);
+  } else {
+    int T = 0;
+    for (int c0 = 0; c0 < n; c0 += chunk_) forward(ids + c0, T = std::min(chunk_, n - c0));
+    constexpr int D = M::kHidden;
+    mm(lm_head_, xq_ + size_t(T - 1) * D, xds_ + size_t(T - 1) * D / 32, 1, logits_);
+    sample_launch(1, nullptr, 0, pos_);
+    Q27_CUDA(cudaStreamSynchronize(s_));
+  }
+  Q27_CHECK(io_ti()[0] == 1, "sample: bad sampler result");
+  sample_read(1);
+  return io_ti()[1];
+}
+
+int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new) {
+  Q27_CHECK(n >= 1, "spec_begin: an empty prompt");
+  drop_pending();
+  spec_k_ = 0, spec_dd_ = -1, last_block_ = 0;
+  mtp_keep_ = spec_kind_ == kMtp;
+  smp_set(smp);
+  const int32_t first = sample_next(ids, n);
   spec_last_ = first;
   spec_left_ = max_new > 0 ? max_new - 1 : INT_MAX;
-  if (spec_left_ > 0 && pos_ < max_tokens_) spec_launch();
+  if (!smp_.ignore_eos && is_eos(first)) spec_left_ = 0;
+  if (spec_left_ > 0 && first != smp_.until && pos_ < max_tokens_ && !smp_.masked) launch_ahead();
   return first;
 }
 
-void Qwen4Model::spec_launch() {
+int32_t Qwen4Model::forward_sample(const int32_t* ids, int n, const Sampling& smp) {
+  Q27_CHECK(n >= 1, "forward_sample: no tokens");
+  drop_pending();
+  spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;  // (spec_step needs a spec_begin again)
+  smp_set(smp);
+  return sample_next(ids, n);
+}
+
+// The next step launched before returning; the KV pool out of pages: not launched (the next spec_step launches it
+// and throws KvFull then, the tokens returned now kept).
+void Qwen4Model::launch_ahead() {
+  try {
+    spec_launch();
+  } catch (const KvFull&) {
+    spec_k_ = 0, spec_dd_ = -1;
+  }
+}
+
+void Qwen4Model::spec_draft_launch() {
   int kind = spec_kind_, D = std::min(spec_dmax_, max_tokens_ - pos_ - 1);
   if (kind == kMtp && mtp_rows_ == 0) kind = kNoDraft;  // (after a plain decode step or a switch: nothing to chain on)
   if (kind == kDFlash && pos_ + DF::kBlock > max_tokens_) kind = kNoDraft;
@@ -113,22 +169,57 @@ void Qwen4Model::spec_launch() {
   if (kind == kNoDraft) D = 0;
   if (kind == kMtp) D = mtp_draft_launch(spec_last_, D);
   if (kind == kDFlash) dflash_draft_launch(spec_last_);
-  if (D) Q27_CUDA(cudaMemcpyAsync(io_drafts(), kind == kMtp ? mtp_out_d_ : df_out_, size_t(D) * 4,
-                                  cudaMemcpyDeviceToHost, s_));
-  const int sk = spec_temp_ > 0.f ? spec_topk_ : 0;
-  verify_launch(&spec_last_, D + 1, 1, kind, sk);  // (src = kind: 0 the host's token, 1 / 2 the drafter's)
-  if (sk) {
-    qw4::spec_chain_accept(top_l_, top_i_, sk, kind == kMtp ? mtp_out_d_ : df_out_, D, spec_temp_, spec_topp_,
-                           spec_minp_, spec_seed_, spec_ctr_++, spec_out_d_, s_);
-    Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(D + 2) * 4, cudaMemcpyDeviceToHost, s_));
+  const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
+  if (D) Q27_CUDA(cudaMemcpyAsync(io_drafts(), drafts, size_t(D) * 4, cudaMemcpyDeviceToHost, s_));
+  spec_src_ = kind, spec_dd_ = D;
+}
+
+void Qwen4Model::spec_verify_launch() {
+  const int kind = spec_src_, D = spec_dd_;
+  Q27_CHECK(D >= 0, "spec: the step is not drafted");
+  spec_dd_ = -1;
+  const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
+  if (smp_dev()) {
+    verify_launch(&spec_last_, D + 1, 1, kind, kNoTop);  // (src = kind: 0 the host's token, 1 / 2 the drafter's)
+    sample_launch(D + 1, drafts, D, pos_ + 1);
+  } else {
+    verify_launch(&spec_last_, D + 1, 1, kind, 0);
   }
-  spec_k_ = D + 1, spec_src_ = kind;
+  spec_k_ = D + 1;
+}
+
+void Qwen4Model::spec_draft(int32_t* chain) {
+  Q27_CHECK(spec_last_ >= 0 && smp_.masked, "spec_draft: not a masked sequence (spec_begin with masked)");
+  Q27_CHECK(!spec_k_, "spec_draft: a step in flight");
+  Q27_CHECK(spec_left_ > 0, "spec_draft: max_new tokens already output, or an end-of-sequence id");
+  if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
+  spec_draft_launch();
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  const int B = spec_block();
+  chain[0] = spec_last_;
+  for (int i = 1; i < B; i++) chain[i] = i <= spec_dd_ ? io_drafts()[i - 1] : -1;
+}
+
+void Qwen4Model::spec_set_masked(int a) {
+  if (a >= 0) {  // (a parked sequence: nothing in flight)
+    SeqHost& h = parked(a).h;
+    Q27_CHECK(h.spec_last >= 0, "spec_set_masked: spec_begin first");
+    h.smp.masked = true, h.smp.until = -1;
+    return;
+  }
+  Q27_CHECK(spec_last_ >= 0, "spec_set_masked: spec_begin first");
+  drop_pending();
+  spec_dd_ = -1;
+  smp_.masked = true, smp_.until = -1;  // (the reasoning has ended)
 }
 
 int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   Q27_CHECK(spec_last_ >= 0, "spec_step: spec_begin first");
-  if (!spec_k_) {
-    Q27_CHECK(spec_left_ > 0, "spec_step: max_new tokens already output");
+  if (smp_.masked) {
+    Q27_CHECK(!spec_k_ && spec_dd_ >= 0, "spec_step: a masked sequence's step is drafted first (spec_draft)");
+    spec_verify_launch();
+  } else if (!spec_k_) {
+    Q27_CHECK(spec_left_ > 0, "spec_step: max_new tokens already output, or an end-of-sequence id");
     if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
     spec_launch();
   }
@@ -136,7 +227,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   const int D = spec_k_ - 1;
   spec_k_ = 0;
   int m = 0;
-  if (spec_temp_ > 0.f) {  // (the accept kernel's count and tokens)
+  if (smp_dev()) {  // (the sampler's count and tokens)
     m = io_ti()[0];
     Q27_CHECK(m >= 1 && m <= D + 1, "spec_step: bad accept result");
     memcpy(out, io_ti() + 1, size_t(m) * 4);
@@ -149,11 +240,92 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     m = na + 1;
   }
   m = std::min(m, spec_left_);
+  bool eos = false, until = false;
+  for (int i = 0; i < m; i++) {
+    if ((eos = !smp_.ignore_eos && is_eos(out[i])) || (until = out[i] == smp_.until)) {
+      m = i + 1;
+      break;
+    }
+  }
   commit(m);
+  sample_read(m);
+  last_block_ = D + 1;
   spec_last_ = out[m - 1];
   if (spec_left_ != INT_MAX) spec_left_ -= m;
-  if (ahead && spec_left_ > 0 && pos_ < max_tokens_) spec_launch();
+  if (eos) spec_left_ = 0;
+  if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) launch_ahead();
   return m;
+}
+
+void Qwen4Model::penalty_init(const int32_t* ids, int n) {
+  drop_pending();
+  Q27_CUDA(cudaMemsetAsync(counts_d_, 0, size_t(M::kVocab) * 4, s_));
+  for (int i = 0; i < n; i++) Q27_CHECK(ids[i] >= 0 && ids[i] < M::kVocab, "penalty_init: token id out of range");
+  for (int c0 = 0; c0 < n; c0 += chunk_) {  // (through the pinned h_io_ and ids_d_)
+    const int c = std::min(chunk_, n - c0);
+    memcpy(h_io_, ids + c0, size_t(c) * 4);
+    Q27_CUDA(cudaMemcpyAsync(ids_d_, h_io_, size_t(c) * 4, cudaMemcpyHostToDevice, s_));
+    count_tokens(counts_d_, ids_d_, c, 1, s_);
+    Q27_CUDA(cudaStreamSynchronize(s_));
+  }
+  Q27_CUDA(cudaStreamSynchronize(s_));
+}
+
+void Qwen4Model::bias_set(const int32_t* ids, const float* vals, int n, int eos_before) {
+  Q27_CHECK(n >= 0 && n <= kMaxBias, "bias_set: at most 300 entries");
+  for (int i = 0; i < n; i++) Q27_CHECK(ids[i] >= 0 && ids[i] < M::kVocab, "bias_set: token id out of range");
+  drop_pending();
+  if (n) {
+    Q27_CUDA(cudaMemcpyAsync(bias_ids_d_, ids, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(bias_vals_d_, vals, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaStreamSynchronize(s_));  // (pageable sources: copied before the call returns)
+  }
+  bias_n_ = n, bias_eos_before_ = std::max(0, eos_before);
+}
+
+int Qwen4Model::prefix_begin(const int32_t* ids, int n) {
+  drop_pending();
+  cache_stats_[0]++, cache_stats_[2] += n;
+  const size_t h = hist_.size();
+  mm_clear();  // (mm_set follows when the prompt has images)
+  if (h > 0 && h == size_t(pos_) && h < size_t(n) && std::equal(hist_.begin(), hist_.end(), ids)) {
+    cache_stats_[1]++, cache_stats_[3] += int64_t(h);  // (the sequence held continues: its checkpoint dropped when it
+    spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;       // writes)
+    return int(h);
+  }
+  const int a = ckpt_match(ids, n);
+  if (a >= 0) {
+    area_resume(areas_[a]);
+    cache_stats_[1]++, cache_stats_[3] += pos_;
+  } else {
+    reset();
+  }
+  spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;
+  return pos_;
+}
+
+void Qwen4Model::cache_stats(int64_t* out) const {
+  // lookups, hits, prompt tokens, cached tokens, saved, evicted, checkpoints, free KV pages, pages only checkpoints
+  // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page)
+  const int64_t v[12] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
+                         cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()), ckpt_pages(), pool_pages_, 0, 0};
+  memcpy(out, v, sizeof v);
+}
+
+std::string Qwen4Model::memory_report() const {
+  char buf[256];
+  snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_,
+           dev_bytes_);
+  std::string r = buf;
+  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\tn-gram table (pinned)\t%zu\nslots\t0\t0\n",
+           table_bytes_, table_bytes_);
+  return r + buf;
+}
+
+void Qwen4Model::device_memory(int64_t* out) const {
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(free_at_start_), out[3] = int64_t(dev_bytes_);
 }
 
 }  // namespace q27

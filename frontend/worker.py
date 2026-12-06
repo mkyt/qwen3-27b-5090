@@ -223,6 +223,9 @@ class Scheduler:
         except (TypeError, ValueError, KeyError, OverflowError) as e:
             self.send("error", rid, f"bad request: {e}", 400)
             return
+        if s.grammar is not None and not self.engine.has_masks:
+            self.send("error", rid, "structured output (response_format, a grammar) is not supported with this model", 400)
+            return
         if s.grammar is not None:
             try:
                 s.matcher = self.matcher(s.grammar)

@@ -50,7 +50,7 @@ def test_normalize_messages_parses_arguments():
 
 # ---------------------------------------------------------------- Phase 6: streaming parser, API mapping
 
-from chat import (OutputParser, _convert, anthropic_messages, anthropic_template_kwargs,  # noqa: E402
+from chat import (QWEN4_EFFORT, OutputParser, _convert, anthropic_messages, anthropic_template_kwargs,  # noqa: E402
                   parse_output, template_kwargs)
 
 OUT = ("Let me check the file first.\nThen answer.\n</think>\n\nI'll read it.\n\n<tool_call>\n<function=read_file>\n"
@@ -120,6 +120,13 @@ def test_template_kwargs():
     assert anthropic_template_kwargs({"thinking": {"type": "disabled"}}) == {"enable_thinking": False}
     assert anthropic_template_kwargs({"thinking": {"type": "enabled", "budget_tokens": 1024}}) == {"enable_thinking": True}
     assert anthropic_template_kwargs({}) == {"enable_thinking": True}
+    # Qwen4: high stays high, medium is high, off is thinking disabled
+    q = QWEN4_EFFORT
+    assert template_kwargs({"reasoning_effort": "high"}, efforts=q) == {"reasoning_effort": "high", "enable_thinking": True}
+    assert template_kwargs({"reasoning_effort": "medium"}, efforts=q)["reasoning_effort"] == "high"
+    assert template_kwargs({"chat_template_kwargs": {"reasoning_effort": "off"}}, efforts=q) == {"enable_thinking": False}
+    assert anthropic_template_kwargs({"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}},
+                                     efforts=q) == {"enable_thinking": False}
 
 
 def test_anthropic_messages():

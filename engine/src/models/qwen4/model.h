@@ -14,6 +14,7 @@
 #include "linear.h"
 #include "ops.h"
 #include "qwen4.h"
+#include "vision.h"
 
 namespace q27 {
 
@@ -82,18 +83,94 @@ class Qwen4Model {
   // Speculative decoding in one call per step (spec.cc). spec_begin runs the prompt at pos() (as forward_topk) and
   // returns the first token; each spec_step drafts the D tokens after the last returned one with the drafter of
   // spec_set_drafter, verifies them, keeps the accepted ones and returns them with the target's next token (out[1..D +
-  // 1], returns the count). Greedy (temperature 0) so far: the output is the same as plain decode's. A step syncs
-  // with the host once (the verify's result); with `ahead` the next step (commit, draft, verify) is launched before
-  // spec_step returns, so the caller's time between steps overlaps the device's. max_new > 0: the steps output at
-  // most max_new tokens in all (the first token included). Any other call drops a step launched ahead.
+  // 1], returns the count). Greedy: the output is the same as plain decode's; sampling (Sampling below) is
+  // lossless (rejection sampling of point-mass proposals). A step syncs with the host once (the verify's result); with
+  // `ahead` the next step (commit, draft, verify) is launched before spec_step returns, so the caller's time between
+  // steps overlaps the device's. max_new > 0: the steps output at most max_new tokens in all (the first token
+  // included). A step ends at an end-of-sequence id (kEos; unless ignore_eos), its last token, after which the steps
+  // are over, and at the `until` token, after which nothing is launched ahead. Any other call drops a step launched
+  // ahead.
   enum Drafter { kNoDraft = 0, kMtp = 1, kDFlash = 2 };
-  // kind kNoDraft: plain decode steps (verify of one token); D: 1..3 MTP (more: allowed, long chains rarely pay),
-  // 1..7 DFlash 2. Default: DFlash 2 with D 7 when loaded, else the MTP with D 3; QWEN4_SPEC ("dflash:7", "mtp:2",
-  // "none") overrides it at load.
+  static constexpr int32_t kEos[2] = {248046, 248044};  // generation_config.json: <|im_end|>, <|endoftext|>
+  // The sampling of spec_begin / spec_step and forward_sample: temperature <= 0 greedy; top_k (1..64; others 64),
+  // top_p, min_p; presence / frequency: OpenAI's penalties by the output counts (penalty_init, then the tokens the
+  // calls output), on the sorted top-64 logits of each row; logprobs >= 0: the tokens' logprobs with that many top
+  // entries (logprobs()); biased: the logit bias of bias_set; until >= 0: see above; masked: the grammar masks
+  // (mask_rows; see spec_draft).
+  struct Sampling {
+    float temperature = 0.f;
+    int top_k = 20;
+    float top_p = 1.f, min_p = 0.f, presence = 0.f, frequency = 0.f;
+    uint64_t seed = 0;
+    int logprobs = -1, until = -1;
+    bool biased = false, ignore_eos = false, masked = false;
+  };
   void spec_set_drafter(int kind, int D);
-  int32_t spec_begin(const int32_t* ids, int n, float temperature, int top_k, float top_p, float min_p, uint64_t seed,
-                     int max_new);
+  int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new);
   int spec_step(int32_t* out, bool ahead = true);
+  int spec_block() const { return spec_dmax_ + 1; }   // rows of a step's verify block with the drafter set
+  int last_step_block() const { return last_block_; }  // rows of the block of the step spec_step returned last
+  // Runs ids and samples the token after the last one (smp as spec_begin's; until and ignore_eos unused), without
+  // speculative steps; one token runs as a decode step (a CUDA graph).
+  int32_t forward_sample(const int32_t* ids, int n, const Sampling& smp);
+  // The penalty counts: the sequence's output so far (ids), before its first sampled token.
+  void penalty_init(const int32_t* ids, int n);
+  // The logit bias: n <= kMaxBias (token, value) pairs; eos_before: kEos get -inf for the tokens at positions below it
+  // (min_tokens; 0: none). Used by the calls with smp.biased.
+  void bias_set(const int32_t* ids, const float* vals, int n, int eos_before);
+  // Grammar masks (structured output): kMaskRows bitmasks of kMaskWords words in pinned host memory that the host
+  // writes (bit t % 32 of word t / 32: token t allowed); row kLaneSlot z + i masks verify row i of lane z (z = 0 alone).
+  // forward_sample and spec_begin with smp.masked read row 0. A masked sequence steps in two calls: spec_draft drafts
+  // the step and returns its verify tokens (spec_block of them: the last token, then the drafts), the host writes the
+  // mask of each row (the grammar after the row's tokens), and spec_step verifies and accepts with them (nothing is
+  // launched ahead). spec_set_masked: the running sequence is masked from its next step on (the grammar starts after
+  // the reasoning; until no longer ends a step; a step launched ahead is dropped).
+  static constexpr int kMaskWords = M::kVocab / 32;
+  static constexpr int kMaskRows = kLaneSlot * kMaxLanes;
+  uint32_t* mask_rows() const { return mask_host_; }
+  void spec_draft(int32_t* chain);
+  void spec_set_masked(int area = -1);  // (area >= 0: the sequence parked there)
+  // Logprobs of the tokens the last spec_begin / spec_step / forward_sample returned (n 0: none were asked for).
+  const Logprobs& logprobs() const { return lp_last_; }
+  // Continues the sequence held when it is a prefix of ids (shorter than ids, every token committed), else resumes the
+  // checkpoint (see checkpoint below) of the longest such prefix: returns its length; else resets and returns 0.
+  int prefix_begin(const int32_t* ids, int n);
+  // Images and videos (vision.cc): the vision tower of the mmproj GGUF (QWEN4_MMPROJ, else mmproj*.gguf next to the
+  // model GGUF or in its parent directory), VISION off / bf16 / host / fp8 (as Qwen3.8-27B's), IMAGE_MAX_PIXELS,
+  // IMAGE_TOKENS. The prompt holds each image as a run of gh * gw ids >= kVocab (any values: the frontend derives them
+  // from the image) at positions start .. start + gh * gw - 1, gh x gw the merged grid; mm_set (after reset /
+  // prefix_begin, before the forward calls) gives the request's images, spans [n][3] = (start, gh, gw) ascending. Their
+  // rows take the embeddings from the image table (mm_encode), their n-gram (PLE) and MTP ids the image pad token
+  // (as llama.cpp), their rotary positions M-RoPE's (t, h, w); the positions after the last image are shifted by the
+  // images' delta (max(gh, gw) - gh * gw each). mm_place / mm_encode / mm_embeds / mm_put as Qwen3.8-27B's Model.
+  static constexpr int32_t kImagePad = 248056;
+  bool has_vision() const { return vision_; }
+  void mm_set(const int32_t* spans, int n);
+  void mm_place(int i, int n, int row);
+  void mm_encode(int i, const VisionPixels* pixels, int n = 1);
+  void mm_embeds(int i, bf16* out);
+  void mm_put(int i, const bf16* in);
+  // Several sequences (seqs.cc; MAX_SEQS - 1 parking areas): the running sequence can move to a parking area and
+  // resume later, bit for bit (a step launched ahead, or a masked step drafted, is dropped first). It keeps its KV
+  // pages (the pool is shared: KvFull when it is out of pages); its recurrent and sampling state is copied. seq_park
+  // moves it to a free area (returned; the engine then has no sequence, as after reset); seq_unpark(a) drops the
+  // running sequence and resumes the one in area a; seq_swap(a) exchanges them; seq_drop(a) gives a parked
+  // sequence's pages back.
+  // checkpoint: the running sequence (when every token is committed) is also kept in a free area (a checkpoint, the
+  // pages shared until it writes again; reset hands them to the checkpoint); seq_suspend(a): the sequence parked in a
+  // becomes a checkpoint. prefix_begin resumes the checkpoint of the longest prefix of its prompt (taking it).
+  // Checkpoints are evicted (least recently saved first) when the pool is out of pages or a sequence parks.
+  int park_slots() const { return int(areas_.size()); }
+  int seq_park();
+  void seq_unpark(int a);
+  void seq_swap(int a);
+  void seq_drop(int a);
+  void seq_suspend(int a);
+  void checkpoint();
+  // For the server's stats (the C API's q27_cache_stats / q27_memory_report / q27_device_memory).
+  void cache_stats(int64_t* out) const;
+  std::string memory_report() const;
+  void device_memory(int64_t* out) const;
 
  private:
   struct Layer {
@@ -125,6 +202,11 @@ class Qwen4Model {
   void load_mtp(const std::string& path);
   void load_dflash(const std::string& dir);
   void load_draft_vocab();
+  void load_vision(const std::string& model_gguf);  // (vision.cc; VISION off: nothing)
+  void mm_clear();  // no images (reset, prefix_begin)
+  // forward's chunk ids at pos_ -> ids_d_ (image rows: kImagePad) and, when the chunk has image rows, mm_ids_d_ (their
+  // table rows + kVocab) and the M-RoPE positions of the chunk; returns whether it has image rows.
+  bool upload_ids(const int32_t* ids, int T);
   void tile_host(const uint8_t* src, int64_t rows, int64_t cols, int64_t rb, GgType type, LinearGg& l);
   void* dalloc(size_t bytes);
   template <class T>
@@ -140,6 +222,7 @@ class Qwen4Model {
   const bf16* load_bf16(const SafeTensors& f, const std::string& name, int64_t expect);
   void load_table(const SafeTensors& f);
   void alloc_buffers();
+  void alloc_context();  // (alloc_buffers' last part: the buffers of max_tokens_, fitted to the free memory)
 
   // q8_1 activation x [T][K] (rows ld apart) into the shared buffer, then d [T][l.out] = x . W^T.
   void quant(const float* x, int64_t ld, int T, int K);
@@ -152,13 +235,32 @@ class Qwen4Model {
   bool decode_graph(int32_t id, int k, int32_t* ti, float* tl);
   // src: where the verify block's tokens come from: 0 the host (h_io_), 1 / 2 the token in h_io_[0] and then the MTP's
   // / DFlash 2's drafts (device).
-  // sk > 0: the rows' sorted top-sk logits into top_l_ / top_i_ (the sampler's lists) instead of the top-k log-probs.
+  // sk > 0: the rows' sorted top-sk logits into top_l_ / top_i_ (the sampler's lists) instead of the top-k log-probs;
+  // sk = kNoTop: the logits only (sample_launch follows).
+  static constexpr int kNoTop = 65;
   void verify_body(int k, int topk, int src, int sk = 0);
   void verify_launch(const int32_t* ids, int k, int topk, int src, int sk = 0);  // up to the copy into io_ti / io_tl
   int mtp_draft_launch(int32_t next, int D);  // returns the D drafted (fewer near max_tokens); the drafts in mtp_out_d_
   void dflash_draft_launch(int32_t anchor);   // drafts in df_out_
   void spec_default_drafter();  // DFlash 2 D 7 / MTP D 3 / none, or QWEN4_SPEC
-  void spec_launch();  // a step's draft and verify for spec_last_ (spec_d_ / spec_kind_ of this step)
+  void spec_launch() {  // a step's draft and verify for spec_last_
+    spec_draft_launch();
+    spec_verify_launch();
+  }
+  void launch_ahead();        // spec_launch, not launched when the KV pool is out of pages
+  void spec_draft_launch();   // the draft: its drafter and D in spec_src_ / spec_dd_, the drafts copied to io_drafts()
+  void spec_verify_launch();  // the verify (and the sampler) of the drafted step
+  void smp_set(const Sampling& smp);  // the spec_* sampling settings
+  bool smp_dev() const {  // the step's tokens come from the device's sampler (else the host compares top-1)
+    return spec_temp_ > 0.f || penalized() || smp_.biased || smp_.logprobs >= 0 || smp_.masked;
+  }
+  bool penalized() const { return smp_.presence != 0.f || smp_.frequency != 0.f; }
+  // The sampler after k rows of logits in logits_ (bias, top-k lists, penalties, the accept of the D drafts at
+  // `drafts`, counts, logprobs), results copied to io_ti() (count, tokens) and lp_h_; first_pos: the position of row
+  // 0's token.
+  void sample_launch(int k, const int32_t* drafts, int D, int first_pos);
+  void sample_read(int m);  // the logprobs of the first m tokens of the step read, into lp_last_
+  int32_t sample_next(const int32_t* ids, int n);  // runs ids, the next token by the sampling set
   // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
   // the lm_head and the greedy draft of that row into top_i_[0], its output streams into mtp_hprev_.
   void mtp_run(const float* hin, const int32_t* ids, int T, int row);
@@ -197,13 +299,28 @@ class Qwen4Model {
   // spec_begin / spec_step
   int spec_kind_ = kNoDraft, spec_dmax_ = 0;  // the drafter and its D (spec_set_drafter)
   int spec_k_ = 0;               // the launched step's verify rows (0: none in flight), its drafter
-  int spec_src_ = 0;
+  int spec_src_ = 0, spec_dd_ = -1;  // the drafted step's drafter and D (-1: not drafted)
   int32_t spec_last_ = -1;       // the last token returned (the next step's first verify token)
   int spec_left_ = 0;            // tokens the steps may still output (max_new; INT32_MAX: no limit)
   float spec_temp_ = 0.f, spec_topp_ = 1.f, spec_minp_ = 0.f;  // the sampling of the spec steps
   int spec_topk_ = 64;
   uint64_t spec_seed_ = 0, spec_ctr_ = 0;  // the uniforms: (seed, step counter)
+  Sampling smp_;                    // the rest of the settings (penalties, logprobs, bias, until, ignore_eos)
+  int last_block_ = 0;
   int32_t* spec_out_d_ = nullptr;  // [1 + kSpecMax]: the sampled step's count and tokens
+  uint32_t* counts_d_ = nullptr;   // [kVocab]: the penalty counts
+  int32_t* bias_ids_d_ = nullptr;  // [kMaxBias]: the logit bias
+  float* bias_vals_d_ = nullptr;
+  int32_t* eos_d_ = nullptr;       // [2]: kEos
+  uint32_t* mask_host_ = nullptr;  // pinned [kMaskRows][kMaskWords] (mask_rows)
+  uint32_t* mask_dev_ = nullptr;   // the device copy of a step's rows
+  int bias_n_ = 0, bias_eos_before_ = 0;
+  Logprobs* lp_d_ = nullptr;       // a step's logprobs (device), copied to lp_h_ (pinned), read into lp_last_
+  Logprobs* lp_h_ = nullptr;
+  Logprobs lp_last_{};
+  // Committed tokens by position (prefix_begin); pend_src_: the verify block's source (verify_body's src).
+  std::vector<int32_t> hist_;
+  int pend_src_ = 0;
   bool mtp_keep_ = true;         // forward / commit keep their rows for the MTP (off while spec steps use DFlash 2)
   // The verify block's GDN inputs per GDN layer (replayed by commit): raw conv inputs [gl][kSpecMax][8192],
   // q / k [gl][kSpecMax][16][128], v [gl][kSpecMax][32][128], g / beta [gl][kSpecMax][32].
@@ -260,11 +377,33 @@ class Qwen4Model {
   void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
   void df_ctx(int n);         // the context of n kept rows (positions *pos_d_ - n ..)
   void df_draft_body();
+  // Vision
+  struct MmSpan {
+    int start, gh, gw, row;  // positions start .. start + gh * gw - 1, rows of mm_ from row (-1: none yet)
+    int len() const { return gh * gw; }
+  };
+  bool vision_ = false;
+  VisionWeights vis_w_;
+  int image_max_pixels_ = 4194304, image_tokens_ = 16384;
+  void* vis_ws_ = nullptr;
+  size_t vis_ws_bytes_ = 0;
+  bf16* mm_host_ = nullptr;  // pinned [image_tokens_][kHidden] image embeddings
+  bf16* mm_ = nullptr;       // its device (UVA) pointer
+  std::vector<MmSpan> mm_spans_;
+  int32_t* mm_ids_d_ = nullptr;  // [chunk_]: a chunk's embedding rows (>= kVocab: image table rows)
+  bool mm_chunk_ = false;        // the chunk run() runs has image rows
+  int* mrope_tab_ = nullptr;     // [max_tokens_][3]: M-RoPE positions (written up to the last image's end)
+  int* mrope_lim_ = nullptr;     // [2]: the last image's end, the delta after it
+  int mrope_cap_ = 0;            // mrope_tab_'s positions
+  qw4::Mrope mrope() const { return {mrope_tab_, mrope_lim_}; }
+  std::vector<void*> host_allocs_;  // (pinned: VISION=host weights, the image table)
   cudaStream_t s_ = nullptr, s2_ = nullptr;  // s2_: independent work beside s_ (fork / join)
   cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
   void fork();
   void join();
   std::vector<void*> allocs_;
+  size_t dev_bytes_ = 0, table_bytes_ = 0, free_at_start_ = 0;  // (memory_report, device_memory)
+  int64_t cache_stats_[6] = {};  // prefix_begin: lookups, hits, prompt tokens, tokens reused; checkpoints saved, evicted
   std::vector<Layer> layers_;
   std::vector<State> st_;
   const uint8_t* embed_ = nullptr;  // token_embd, IQ4_NL rows on the device
@@ -276,6 +415,65 @@ class Qwen4Model {
   int64_t table_row_bytes_ = 0;
   qw4::PleIds ple_ids_{};
   int* pos_d_ = nullptr;            // pos_ on the device (the kernels read the position from here)
+  // Parking areas (seqs.cc)
+  struct Region {
+    void* p;
+    size_t bytes;
+  };
+  struct SeqHost {  // a sequence's host state (seq_exchange)
+    int pos = 0;
+    std::vector<int32_t> hist;
+    std::vector<int> pt;
+    std::vector<MmSpan> spans;
+    int mtp_cell = 0, mtp_rows = 0;
+    bool mtp_keep = true;
+    Sampling smp;
+    int32_t spec_last = -1;
+    int spec_left = 0, spec_topk = 64, bias_n = 0, bias_eos_before = 0, last_block = 0;
+    float spec_temp = 0.f, spec_topp = 1.f, spec_minp = 0.f;
+    uint64_t spec_seed = 0, spec_ctr = 0;
+    Logprobs lp_last{};
+  };
+  enum AreaKind { kFree, kParked, kCkpt };
+  struct Area {
+    AreaKind kind = kFree;
+    bool shares = false;  // a checkpoint of the running sequence: its pages are the running sequence's too
+    uint64_t stamp = 0;   // (a checkpoint's: eviction order)
+    char* dev = nullptr;  // area_bytes_: seq_regions' bytes one after the other
+    SeqHost h;
+  };
+  std::vector<Area> areas_;
+  size_t area_bytes_ = 0;
+  int shared_ = -1;  // the area of the checkpoint sharing the running sequence's pages (reset hands them over)
+  uint64_t stamp_ = 0;
+  std::vector<Region> seq_regions() const;
+  void alloc_areas();  // (alloc_context: before the KV is fitted to the free memory)
+  void seq_exchange(SeqHost& h);
+  void seq_quiesce();
+  void seq_upload();
+  Area& parked(int a);
+  void area_copy(Area& A, bool to_area);  // the running sequence's device state -> A (or back)
+  void area_free(Area& A, bool pages);     // (pages: its pages back to the pool)
+  void area_resume(Area& A);
+  void unshare();
+  bool evict_one();
+  int take_area();  // a free area (a checkpoint evicted if needed), -1: none
+  int ckpt_match(const int32_t* ids, int n) const;
+  int ckpt_pages() const;  // pages only checkpoints hold
+  int ckpt_count() const;
+  void mtp_trim();  // the MTP's kept rows of a prompt chunk but its last one run now (at most kSpecMax kept)
+  // The paged KV: the attention layers' (and the MTP's) K / V, indexer keys and pooled groups live in a pool of
+  // pool_pages_ pages of qw4::kPageTokens cells; the running sequence's page table pt_ (a page per kPageTokens
+  // positions, the same page in every layer), mirrored in pt_host_ (pinned) and pt_d_ (device, fixed: the graphs
+  // hold it). ensure_pages(end): the table covers positions < min(end + 2 kSpecMax, max_tokens_) (KvFull when the
+  // pool is out of pages); release_pages: the running sequence's pages back to the pool.
+  void ensure_pages(int end);
+  void release_pages();
+  int pool_pages_ = 0;
+  std::vector<int> free_pages_;  // (a stack)
+  std::vector<int> pt_;
+  int* pt_host_ = nullptr;
+  int* pt_d_ = nullptr;
   int32_t* zeros_ = nullptr;        // [kMoeVecMax] expert ids 0: the shared expert through gg_moe_*
   // pinned: the tokens of a step [max(chunk_, kSpecMax)], then top-k ids [kSpecMax * 64], logp [kSpecMax * 64], the
   // MTP's first cell [1], the position commit sets [1] (its own: the commit graph reads it after commit() returned)

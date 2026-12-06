@@ -14,7 +14,7 @@ import os
 import threading
 
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, PROFILES, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
-                           snapshot, unreadable_repos)
+                           qwen4_drafts, qwen4_model, snapshot, unreadable_repos)
 from tokenizer import fingerprint
 
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "none"), "vision": ("host", "fp8", "bf16", "off"),
@@ -93,7 +93,9 @@ def env_settings():
     env = os.environ.get
     budget = env("VRAM_BUDGET_GIB")
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE", "nvfp4"), "spec": default_spec(),
-            "vision": env("VISION") or "host", "max_seqs": max(1, min(int(env("MAX_SEQS", 8)), MAX_SEQS)),
+            "vision": env("VISION") or "host",
+            # (qwen4: 4 by default; each request beyond the first has a parking area of about 87 MiB taken from the KV)
+            "max_seqs": max(1, min(int(env("MAX_SEQS") or (4 if env("WEIGHTS") == "qwen4" else 8)), MAX_SEQS)),
             "max_tokens": int(env("MAX_TOKENS", MAX_CONTEXT)), "vram_budget_gib": float(budget) if budget else None,
             "act_a4x2": act_a4x2_setting(env("Q27_ACT_A4X2"))}
 
@@ -133,14 +135,18 @@ def model_dir(weights):
 
 
 def template_of(weights):
-    """Where the chat template of weights comes from: the GGUF file of a GGUF (its tokenizer.chat_template), else the
-    model directory."""
+    """Where the chat template of weights comes from: the GGUF file of a GGUF (its tokenizer.chat_template; qwen4: its
+    GGUF's), else the model directory."""
+    if weights == "qwen4":
+        return qwen4_model()
     return gguf_path(weights) or model_dir(weights)
 
 
 def gguf_check(weights):
     """None, or why the server cannot run the GGUF that weights name (not the model, block types the engine does not
     run, another vocabulary); None for weights that are not a GGUF."""
+    if weights == "qwen4":
+        return None if qwen4_model().is_file() else f"{qwen4_model()}: no such file"
     gg = gguf_path(weights)
     return gguf_problem(gg, model_dir(weights)) if gg else None
 
@@ -221,7 +227,7 @@ class Launch:
     def config(self, s):
         """The engine's configuration (worker.run) for settings s; FileNotFoundError when weights are missing."""
         path = model_dir(s["weights"])
-        draft = snapshot(*DRAFTS[s["spec"]]) if s["spec"] in DRAFTS else None
+        draft = snapshot(*DRAFTS[s["spec"]]) if s["spec"] in DRAFTS and s["weights"] != "qwen4" else None
         eos = json.loads((path / "generation_config.json").read_text(encoding="utf-8"))["eos_token_id"]
         eos = eos if isinstance(eos, list) else [eos]
         gg = gguf_path(s["weights"])
@@ -235,8 +241,17 @@ class Launch:
                "Q27_LM_HEAD_CKPT": str(snapshot(*TARGET)) if s["weights"] == "quasar" else LM_HEAD_ENV,
                "Q27_GGUF": str(gg) if gg else GGUF_ENV or None,
                "Q27_ACT_A4X2": s["act_a4x2"]}
-        return dict(self.base, model=str(path), weights=s["weights"], draft=str(draft) if draft else None,
-                    max_tokens=s["max_tokens"], kv_dtype=s["kv_dtype"], max_seqs=s["max_seqs"],
+        model, kv_dtype = str(path), s["kv_dtype"]
+        if s["weights"] == "qwen4":
+            # Qwen4-35B-A3B (libqwen4): the GGUF, f16 KV (KV_DTYPE is not used), MAX_SEQS - 1 parking areas (no batched
+            # steps: the requests take turns), the vision tower of the mmproj GGUF next to it (VISION as Qwen3.8-27B's);
+            # both drafters when spec is not none (DFlash 2 by default, QWEN4_SPEC picks).
+            model, kv_dtype = str(qwen4_model()), "bf16"
+            draft = qwen4_drafts() if s["spec"] != "none" else None
+            env.update(Q27_GGUF=None)
+        return dict(self.base, model=model, weights=s["weights"], draft=str(draft) if draft else None,
+                    max_tokens=s["max_tokens"], kv_dtype=kv_dtype,
+                    max_seqs=s["max_seqs"],
                     eos=eos, env=env, settings=dict(s))
 
     # ------------------------------------------------------------ plans
@@ -249,6 +264,9 @@ class Launch:
         out, jobs = [None] * len(settings_list), {}
         with self.lock:
             for i, s in enumerate(settings_list):
+                if s["weights"] == "qwen4":  # (libqwen4 has no memory planner; the planner process keeps libq27)
+                    out[i] = {"error": "qwen4: no plan from the stats page (start the server with WEIGHTS=qwen4)"}
+                    continue
                 try:
                     cfg = self.config(s)
                 except FileNotFoundError as e:
