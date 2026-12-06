@@ -17,9 +17,32 @@ void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int w
               cudaStream_t s);
 // out[i][k] = rows ids[i] of an IQ4_NL table (src: row_bytes apart, may be mapped host memory), K values each.
 void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s);
-// y[t][n] += x[t][k] . w[n][k] for fp32 activations and BF16 / F32 weights (beta 0: y = ...). x rows ldx apart.
-void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, cudaStream_t s);
-void linear_f32w(const float* x, int64_t ldx, const float* w, int T, int N, int K, float* y, cudaStream_t s);
+// y[t][n] = x[t][k] . w[n][k] in fp32 for BF16 / F32 weights, x rows ldx apart (a multiple of 4), K a multiple of 16.
+// ws: the K splits' partials (ws_bytes bound the splits; 0: no split). The result depends on (T, N, K, ws_bytes).
+void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, float* ws,
+                  size_t ws_bytes, cudaStream_t s);
+void linear_f32w(const float* x, int64_t ldx, const float* w, int T, int N, int K, float* y, float* ws,
+                 size_t ws_bytes, cudaStream_t s);
+
+// Greedy: the top-1 id of logits [V] and its log-prob (logsoftmax_topk's for k = 1). ws: 2048 floats.
+void top1_logsoftmax(const float* logits, int V, int32_t* id, float* logp, float* ws, cudaStream_t s);
+// *pos += T (the device copy of the position).
+void add_pos(int* pos, int T, cudaStream_t s);
+
+// Fused with the q8_1 quantization of their outputs (q [rows][K], ds [rows][K / 32], quant_q8_1's values):
+// rms_rows for D = kHidden (rinv [rows]: the rows' 1 / rms instead of the values), hc_act (q8_1 only,
+// [T][kHcRank]), hc_mix (mixed as well; xn recomputed as h * rinv * w).
+void rms_quant(const float* x, int64_t ld, int rows, const float* w, int wrows, float eps, float* rinv, int8_t* q,
+               float2* ds, cudaStream_t s);
+void act_quant(const float* lo, int ld, int T, int8_t* q, float2* ds, cudaStream_t s);
+// hc_combine (y dense) / hc_combine_moe, then rms_quant of the updated h with the next read's weight w [kHc][kHidden].
+void combine_rms_quant(float* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
+                       int8_t* q, float2* ds, cudaStream_t s);
+void combine_moe_rms_quant(float* h, const float* ey, const int32_t* slot, const float* ew, const float* sh,
+                           const float* sg, int sgld, const float* lo, int ld, int T, const float* w, float eps,
+                           float* rinv, int8_t* q, float2* ds, cudaStream_t s);
+void mix_quant(const float* h, const float* rinv, const float* w, const float* gate, int T, float* mixed, int8_t* q,
+               float2* ds, cudaStream_t s);
 
 // ---- hyper-connections (h: [T][kHc][kHidden])
 void hc_repeat(const float* x, int T, float* h, cudaStream_t s);
@@ -56,39 +79,53 @@ void gdn_conv(const float* qkv, int ld, float* state, const float* w, int T, flo
 // ba rows ld apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
 void gdn_split(const float* conv, const float* ba, int ld, const float* a, const float* dt, int T, float* q, float* k,
                float* v, float* g, float* beta, cudaStream_t s);
-// out[t][h * 128 + d] (tiled head h) = o_h / rms(o_h) * w[d] * sigmoid(z[t][h * 128 + d]); o in grouped order.
-void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, float* out,
+// gdn_conv then gdn_split in one kernel (few tokens: the conv runs over the tokens one after another).
+void gdn_prep(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
+              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
+// out[t][h * 128 + d] (tiled head h) = o_h / rms(o_h) * w[d] * sigmoid(z[t][h * 128 + d]), o in grouped order;
+// written as q8_1 (q [T][4096], ds [T][128]).
+void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, int8_t* q, float2* ds,
                   cudaStream_t s);
 
-// ---- sparse attention
+// ---- sparse attention (pos: the first token's position, on the device: the launches do not depend on it)
 // out[t][h][:] = RMSNorm(x[t][h][:D]) * w, then RoPE (NeoX halves of the first 64 dims) at position pos0 + t.
 // x rows ldx apart, heads hstride apart.
-void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, int T, int pos0, float eps,
-               float* out, cudaStream_t s);
+void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, int T, const int* pos,
+               float eps, float* out, cudaStream_t s);
 // K, V (k [T][2][256] normalized, v rows ldv apart) -> f16 caches [L][2][256] at pos0.
-void kv_store(const float* k, const float* v, int ldv, int T, int pos0, __half* kc, __half* vc, cudaStream_t s);
+void kv_store(const float* k, const float* v, int ldv, int T, const int* pos, __half* kc, __half* vc,
+              cudaStream_t s);
 // The indexer's raw keys k [T][128] -> raw [L][128] at pos0; then the groups that became complete, g in
 // [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w).
-void idx_store(const float* k, int T, int pos0, float* raw, const float* w, float eps, float* pooled,
+void idx_store(const float* k, int T, const int* pos, float* raw, const float* w, float eps, float* pooled,
                cudaStream_t s);
 // Selection of the groups token t (position pos0 + t) attends: all its complete groups when they are at most 512,
-// else the 512 best by sum_h relu(q[t][h] . pooled[g]). sel [T][512] ascending, nsel [T]. ws: T * groups floats.
-void qsa_select(const float* q, const float* pooled, int T, int pos0, int32_t* sel, int32_t* nsel, float* ws,
-                cudaStream_t s);
+// else the 512 best by sum_h relu(q[t][h] . pooled[g]). sel [T][512] ascending, nsel [T]. L: max_tokens.
+// ws: qsa_select_ws_bytes(T, L).
+void qsa_select(const float* q, const float* pooled, int T, const int* pos, int L, int32_t* sel, int32_t* nsel,
+                float* ws, cudaStream_t s);
 size_t qsa_select_ws_bytes(int T, int L);
 // out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
-// sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart).
+// sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart). The result as q8_1 (qo [T][4096],
+// ds [T][128]).
 void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
-                   const int32_t* nsel, int T, int pos0, float* out, cudaStream_t s);
+                   const int32_t* nsel, int T, const int* pos, int8_t* qo, float2* ds, float* ws, cudaStream_t s);
+size_t qsa_attention_ws_bytes(int T);  // ws of qsa_attention for up to T tokens (the splits' partials)
 
 // ---- MoE
-// Router: probs = softmax(logits [T][256]); ids / w [T][8]: the top 8 (descending), w normalized to sum 1.
-void moe_route(const float* logits, int T, int32_t* ids, float* w, cudaStream_t s);
+// Router: probs = softmax(logits [T][256], rows ld apart); ids / w [T][8]: the top 8 (descending), w normalized to
+// sum 1.
+void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s);
+// The assignments (eids [A], token a / topk) grouped by expert on the device: slot [A] their grouped rows, map [A] the
+// token of each grouped row, tiles [max_tiles] the table of gg_moe_grouped (tile_rows rows each).
+void moe_group(const int32_t* eids, int A, int topk, int E, int tile_rows, int max_tiles, int32_t* slot, int32_t* map,
+               int4* tiles, cudaStream_t s);
 // Rows src[map[i]] of a q8_1 activation (codes [K] int8, scales [K / 32] float2) -> dst[i].
 void gather_q8_1(const int8_t* q, const float2* ds, const int32_t* map, int n, int K, int8_t* dq, float2* dds,
                  cudaStream_t s);
-// out[t][n] = sum_j w[t][j] * y[slot[t * 8 + j]][n] + sh[t][n] * sigmoid(sg[t]).
-void moe_combine(const float* y, const int32_t* slot, const float* w, const float* sh, const float* sg, int T,
-                 float* out, cudaStream_t s);
+// hc_combine of the MoE output: h[t][s][n] += 2 sigmoid(lo[t][kHcRank + s] / kHc) * y[t][n] with
+// y[t][n] = sum_j w[t][j] * ey[slot[t * 8 + j]][n] + sh[t][n] * sigmoid(sg[t * sgld]) (slot null: ey[t * 8 + j]).
+void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float* w, const float* sh, const float* sg,
+                    int sgld, const float* lo, int ld, int T, cudaStream_t s);
 
 }  // namespace q27::qw4

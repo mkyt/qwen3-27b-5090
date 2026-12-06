@@ -387,7 +387,28 @@ void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_b
 void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s);
 int gg_splits(int N, int K);
+// Routed experts for few tokens (MoE decode), the expert of assignment a (token a / topk) read from eids[a] on the
+// device: gate / up [E * I][K] (one type) -> hq [A][I] = q8_1(silu(gate . x) * (up . x)) (hds [A][I / 32]); down
+// [E * N][K] -> y [A][N] = down . hq[a]. K split over up to 8 warps of a CTA; I and N multiples of 256, K <= 4096.
+void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a, const float2* ds,
+                    const int32_t* eids, const uint8_t* wg, const uint8_t* wu, int8_t* hq, float2* hds,
+                    cudaStream_t s);
+void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
+                 const uint8_t* w, float* y, cudaStream_t s);
 // GGUF rows [rows][K] as in the file (src_row_bytes apart; src and out may be mapped host memory) decoded to BF16:
+// gemm_gg with K split when its grid has few CTAs (the splits from M's tile count, N and K): ws holds the splits'
+// partials (too small: no split). The result depends on M's tile count (128 rows), unlike gemm_gg's.
+int gg_many_splits(int M, int N, int K);
+void gemm_gg_split(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w,
+                   const float* c, float beta, float* d, float* ws, size_t ws_bytes, cudaStream_t s);
+// Routed experts, many tokens: one launch over every expert's group of rows. a / ds: the assignments' rows grouped by
+// expert [A][K]; tiles: gg_moe_tiles(A, experts) entries {expert, first row, end row, 0} of at most
+// gg_moe_tile_rows() rows each (expert -1: unused), built on the device; w: the experts [experts * N][K]; d [A][N].
+// A (row, output)'s value is gemm_gg's (independent of the grouping).
+int gg_moe_tiles(int A, int experts);
+int gg_moe_tile_rows();
+void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
+                    const uint8_t* w, float* d, cudaStream_t s);
 // s * q - m as ggml dequantizes, rounded.
 void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s);
 // The same for any number of tokens (prefill): 128 x 128 tiles, no K split (a token's outputs do not depend on M

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <vector>
 
 #include "common.h"
 #include "gg_grids.cuh"
@@ -910,24 +911,28 @@ __global__ void gg_dequant_kernel(const uint8_t* src, int rows, int chunks, int6
 // the two scales and an FMA (and another FMA for a K-quant's minimum): ~24 instructions per m16n8k32, at ~50% issue.
 // (Copies alone: ~680 TOPS; the same kernel without copies: 320-370.)
 constexpr int kMRows = 128, kMToks = 128;
+// Tokens per CTA of the routed experts' grouped GEMM (~32 rows per expert at 1024 tokens: 64 and 32 run alike, 128
+// spends most of its products on padding).
+constexpr int kMoeTk = 64;
 constexpr int kWM = 2;                    // warps along the tokens (4 along the rows)
 constexpr int kMWarps = 4 * kWM;
-constexpr int kWT = kMToks / kWM, kNT = kWT / 8;  // a warp's tokens and n8 tiles
 template <GgType kT>
 constexpr int gm_wbytes() { return 2 * kMRows * gg_unit_bytes(kT); }
-constexpr int gm_abytes(int ak) { return kMToks * ak + (ak / 32) * kMToks * 8; }
+constexpr int gm_abytes(int ak, int tk = kMToks) { return tk * ak + (ak / 32) * tk * 8; }
 constexpr int kSmemMax = 99 * 1024;
 constexpr int kScaleBytes = kMRows * 8 * 8;  // the chunk's (row, sub-block) scales: float2 each
 template <GgType kT>
 constexpr int gm_sbytes() { return kMin16<kT> ? 2 * kScaleBytes : kScaleBytes; }  // (Q2_K: a table of minima after)
-template <GgType kT>
-constexpr int gm_ak() { return gm_wbytes<kT>() + gm_sbytes<kT>() + 2 * gm_abytes(128) <= kSmemMax ? 128 : 64; }
-template <GgType kT>
+template <GgType kT, int kTk = kMToks>
+constexpr int gm_ak() { return gm_wbytes<kT>() + gm_sbytes<kT>() + 2 * gm_abytes(128, kTk) <= kSmemMax ? 128 : 64; }
+template <GgType kT, int kTk = kMToks>
 constexpr int gm_as() {
-  return gm_wbytes<kT>() + gm_sbytes<kT>() + 3 * gm_abytes(gm_ak<kT>()) <= kSmemMax ? 3 : 2;
+  return gm_wbytes<kT>() + gm_sbytes<kT>() + 3 * gm_abytes(gm_ak<kT, kTk>(), kTk) <= kSmemMax ? 3 : 2;
 }
-template <GgType kT>
-constexpr int gm_smem() { return gm_wbytes<kT>() + gm_sbytes<kT>() + gm_as<kT>() * gm_abytes(gm_ak<kT>()); }
+template <GgType kT, int kTk = kMToks>
+constexpr int gm_smem() {
+  return gm_wbytes<kT>() + gm_sbytes<kT>() + gm_as<kT, kTk>() * gm_abytes(gm_ak<kT, kTk>(), kTk);
+}
 
 __device__ __forceinline__ void cp_async8(uint32_t smem, const void* g) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem), "l"(g));
@@ -943,18 +948,33 @@ __device__ __forceinline__ int gm_swz(int r, int p) {
   return kAK == 128 ? p ^ (r & 7) : p ^ ((r >> 1) & 3);
 }
 
-template <GgType kT>
-__global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
+// The body of gg_many_kernel; kGrp: the routed experts' grouped GEMM (gg_moe_grouped), where blockIdx.y is an entry of
+// the tile table (expert, first row, end row of its group in a, or expert -1: no tile) and the weights are expert e's;
+// kSplit: K split by blockIdx.z (chunks_per_split chunks each), the partials to part[split][M][N] (gemm_gg_split).
+template <GgType kT, bool kGrp, bool kSplit = false, int kTk = kMToks>
+__device__ __forceinline__ void gg_many_body(const GgParams& p, const int4* tiles, int64_t wstride) {
   constexpr int U = gg_unit_bytes(kT);
   constexpr int kWSlot = kMRows * U;
-  constexpr int kAK = gm_ak<kT>(), kAS = gm_as<kT>(), kR = kChunk / kAK, kSub = kAK / 32;
-  constexpr int kAStage = gm_abytes(kAK), kCodes = kMToks * kAK;
+  constexpr int kAK = gm_ak<kT, kTk>(), kAS = gm_as<kT, kTk>(), kR = kChunk / kAK, kSub = kAK / 32;
+  constexpr int kAStage = gm_abytes(kAK, kTk), kCodes = kTk * kAK;
+  constexpr int kWT = kTk / kWM, kNT = kWT / 8;  // a warp's tokens and n8 tiles
   static_assert(kAS - 1 <= kR, "gg_many_kernel: the weight slot is refilled a chunk ahead");
   extern __shared__ __align__(16) uint8_t smem[];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   const int wn = warp % 4, wm = warp / 4;
-  const int group0 = blockIdx.x * (kMRows / 16), m0 = blockIdx.y * kMToks;
-  const int chunks = p.chunks, kb = p.K / kQ8Block;
+  const int group0 = blockIdx.x * (kMRows / 16);
+  int m0 = blockIdx.y * kTk, M = p.M;
+  const uint8_t* W = p.w;
+  if constexpr (kGrp) {  // (the table is the previous kernel's output)
+    pdl_trigger();
+    pdl_wait();
+    const int4 tl = tiles[blockIdx.y];
+    if (tl.x < 0) return;
+    m0 = tl.y, M = tl.z, W += tl.x * wstride;
+  }
+  const int ctot = p.chunks, kb = p.K / kQ8Block;
+  const int cb = kSplit ? blockIdx.z * p.chunks_per_split : 0;
+  const int chunks = kSplit ? min(ctot - cb, p.chunks_per_split) : ctot;  // this CTA's chunks, from chunk cb
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem));
   const uint32_t aring = sbase + 2 * kWSlot + gm_sbytes<kT>();
   // scale table: entry ((u * 8 + group) * 8 + r % 8) * 2 + r / 8 for row r of a group: rows g and g + 8 are one
@@ -967,29 +987,31 @@ __global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
     for (int i = threadIdx.x; i < 8 * U; i += kMWarps * 32) {  // 8 groups x 16 U bytes
       const int gi = i / U, piece = i % U;
       if ((group0 + gi) * 16 >= p.N) continue;
-      cp_async16(dst + gi * 16 * U + 16 * piece, p.w + (int64_t(group0 + gi) * chunks + c) * 16 * U + 16 * piece);
+      cp_async16(dst + gi * 16 * U + 16 * piece, W + (int64_t(group0 + gi) * ctot + cb + c) * 16 * U + 16 * piece);
     }
   };
   auto issue_a = [&](int h) {
     if (h >= chunks * kR) return;
-    const int64_t k0 = int64_t(h) * kAK;
+    const int64_t k0 = (int64_t(cb) * kR + h) * kAK;
     const uint32_t dst = aring + (h % kAS) * kAStage;
-    for (int i = threadIdx.x; i < kMToks * (kAK / 16); i += kMWarps * 32) {
+    for (int i = threadIdx.x; i < kTk * (kAK / 16); i += kMWarps * 32) {
       const int r = i / (kAK / 16), piece = i % (kAK / 16);
-      const int tok = min(m0 + r, p.M - 1);  // (rows past M: copies of the last token, outputs discarded)
+      const int tok = min(m0 + r, M - 1);  // (rows past M: copies of the last token, outputs discarded)
       cp_async16(dst + r * kAK + 16 * gm_swz<kAK>(r, piece),
                  reinterpret_cast<const uint8_t*>(p.a) + int64_t(tok) * p.K + k0 + 16 * piece);
     }
-    for (int i = threadIdx.x; i < kMToks * kSub; i += kMWarps * 32) {
+    for (int i = threadIdx.x; i < kTk * kSub; i += kMWarps * 32) {
       const int r = i / kSub, j = i % kSub;
-      const int tok = min(m0 + r, p.M - 1);
-      cp_async8(dst + kCodes + (j * kMToks + r) * 8, p.ds + int64_t(tok) * kb + k0 / 32 + j);
+      const int tok = min(m0 + r, M - 1);
+      cp_async8(dst + kCodes + (j * kTk + r) * 8, p.ds + int64_t(tok) * kb + k0 / 32 + j);
     }
   };
 
   issue_w(0);
-  pdl_trigger();
-  pdl_wait();
+  if constexpr (!kGrp) {
+    pdl_trigger();
+    pdl_wait();
+  }
   issue_a(0);
   cp_async_commit();
 #pragma unroll
@@ -1076,7 +1098,7 @@ __global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
 #pragma unroll
         for (int q = 0; q < 2; q++) {
           const int nt = 2 * pp + q;
-          const float4 dd = *reinterpret_cast<const float4*>(dsp + (u * kMToks + wm * kWT + nt * 8 + 2 * t) * 8);
+          const float4 dd = *reinterpret_cast<const float4*>(dsp + (u * kTk + wm * kWT + nt * 8 + 2 * t) * 8);
           const float2 da = make_float2(dd.x, dd.y), db = make_float2(dd.z, dd.w);
 #pragma unroll
           for (int mt = 0; mt < 2; mt++) {
@@ -1123,12 +1145,55 @@ __global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
       for (int j = 0; j < 4; j++) {
         const int row = (group0 + 2 * wn + mt) * 16 + g + 8 * (j / 2);
         const int tok = m0 + wm * kWT + nt * 8 + 2 * t + j % 2;
-        if (row >= p.N || tok >= p.M) continue;
+        if (row >= p.N || tok >= M) continue;
         const int64_t i = int64_t(tok) * p.N + row;
         float v = acc[mt][nt][j];
-        if (p.c) v = fmaf(p.beta, p.c[i], v);
-        p.d[i] = v;
+        if constexpr (kSplit) {
+          p.part[int64_t(blockIdx.z) * M * p.N + i] = v;
+        } else {
+          if (p.c) v = fmaf(p.beta, p.c[i], v);
+          p.d[i] = v;
+        }
       }
+}
+
+template <GgType kT>
+__global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
+  gg_many_body<kT, false>(p, nullptr, 0);
+}
+template <GgType kT>
+__global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_grouped_kernel(GgParams p, const int4* tiles,
+                                                                          int64_t wstride) {
+  gg_many_body<kT, true, false, kMoeTk>(p, tiles, wstride);
+}
+
+template <GgType kT>
+__global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_split_kernel(GgParams p) {
+  gg_many_body<kT, false, true>(p, nullptr, 0);
+}
+
+template <GgType kT>
+void launch_many_split(const GgParams& p, cudaStream_t s) {
+  constexpr int smem = gm_smem<kT>();
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_many_split_kernel<kT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    return true;
+  }();
+  (void)set;
+  const dim3 grid(unsigned((p.N + kMRows - 1) / kMRows), unsigned((p.M + kMToks - 1) / kMToks), unsigned(p.splits));
+  launch_pdl(gg_many_split_kernel<kT>, grid, dim3(kMWarps * 32), smem, s, p);
+}
+
+template <GgType kT>
+void launch_many_grouped(const GgParams& p, const int4* tiles, int max_tiles, int64_t wstride, cudaStream_t s) {
+  constexpr int smem = gm_smem<kT, kMoeTk>();
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_many_grouped_kernel<kT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    return true;
+  }();
+  (void)set;
+  const dim3 grid(unsigned((p.N + kMRows - 1) / kMRows), unsigned(max_tiles));
+  launch_pdl(gg_many_grouped_kernel<kT>, grid, dim3(kMWarps * 32), smem, s, p, tiles, wstride);
 }
 
 template <GgType kT>
@@ -1142,6 +1207,198 @@ void launch_many(const GgParams& p, cudaStream_t s) {
   (void)set;
   const dim3 grid(unsigned((p.N + kMRows - 1) / kMRows), unsigned((p.M + kMToks - 1) / kMToks));
   launch_pdl(gg_many_kernel<kT>, grid, dim3(kMWarps * 32), smem, s, p);
+}
+
+// ---------------------------------------------------------------- routed experts, few tokens (MoE decode)
+//
+// The experts of an assignment (token, slot) are read on the device (eids), so the launch does not depend on the
+// routing (no host round trip; capturable in a CUDA Graph). A warp owns 32 rows of one assignment's expert (a lane per
+// row, as gg_vec_kernel), over the whole K (no split); its lane reads its row's units straight from global memory (16
+// lanes: one tile, contiguous) and the token's q8_1 codes as broadcasts. The fp32 updates per sub-block are
+// gg_vec_kernel's.
+struct GgMoeParams {
+  int K, rows, topk;            // input width, rows per expert (gate / up: I; down: N), assignments per token
+  const int8_t* a;              // gate / up: the tokens [T][K]; down: the assignments' rows [A][K]
+  const float2* ds;
+  const int32_t* eids;          // [A]: the expert of assignment a (token a / topk)
+  const uint8_t *w0, *w1;       // tiled experts [E * rows][K] (gate, up; down: w0 only)
+  int64_t ebytes;               // bytes per expert
+  int8_t* hq;                   // gate / up: silu(gate) * up as q8_1 [A][rows]
+  float2* hds;
+  float* y;                     // down: [A][rows]
+};
+
+template <GgType kT>
+__device__ __forceinline__ float vec_sub(const RowFrag& f, const int8_t* x, float2 da, float acc) {
+  const uint4 x0 = reinterpret_cast<const uint4*>(x)[0], x1 = reinterpret_cast<const uint4*>(x)[1];
+  if constexpr (kPer16<kT>) {
+    int lo = 0, hi = 0;
+    lo = dp4a(f.q[0], x0.x, lo), lo = dp4a(f.q[1], x0.y, lo), lo = dp4a(f.q[2], x0.z, lo), lo = dp4a(f.q[3], x0.w, lo);
+    hi = dp4a(f.q[4], x1.x, hi), hi = dp4a(f.q[5], x1.y, hi), hi = dp4a(f.q[6], x1.z, hi), hi = dp4a(f.q[7], x1.w, hi);
+    acc = fmaf(f.s1 * da.x, float(hi), fmaf(f.s0 * da.x, float(lo), acc));
+    if constexpr (kMin16<kT>) {
+      constexpr uint32_t k1 = 0x01010101u;
+      int sl = 0, sh = 0;
+      sl = dp4a(k1, x0.x, sl), sl = dp4a(k1, x0.y, sl), sl = dp4a(k1, x0.z, sl), sl = dp4a(k1, x0.w, sl);
+      sh = dp4a(k1, x1.x, sh), sh = dp4a(k1, x1.y, sh), sh = dp4a(k1, x1.z, sh), sh = dp4a(k1, x1.w, sh);
+      acc = fmaf(-f.m1 * da.x, float(sh), fmaf(-f.m * da.x, float(sl), acc));
+    }
+  } else {
+    int c = 0;
+    c = dp4a(f.q[0], x0.x, c), c = dp4a(f.q[1], x0.y, c), c = dp4a(f.q[2], x0.z, c), c = dp4a(f.q[3], x0.w, c);
+    c = dp4a(f.q[4], x1.x, c), c = dp4a(f.q[5], x1.y, c), c = dp4a(f.q[6], x1.z, c), c = dp4a(f.q[7], x1.w, c);
+    acc = fmaf(f.s0 * da.x, float(c), acc);
+    if constexpr (kHasMin<kT>) acc = fmaf(-f.m, da.y, acc);
+  }
+  return acc;
+}
+
+// A warp's 32 rows (two tiles of 16) of the kN matrices at base[j] (tile of chunk c at + c * 16 U; the second tile
+// chunks * 16 U after the first), for the chunks c = c0, c0 + step, ... (< chunks): the tiles are copied
+// (cp.async, contiguous 16-byte pieces) into the warp's slot of shared memory, then each lane reads its row's unit
+// (gg_vec_kernel's pattern). The first chunk's copies are issued before stage() (the CTA's activation row).
+template <GgType kT, int kN, class Stage>
+__device__ __forceinline__ void moe_row_dots(const uint8_t* const (&base)[kN], int chunks, uint32_t slot,
+                                             const uint8_t* slot_p, const int8_t* x, const float2* ds, int c0,
+                                             int step, bool live, Stage stage, float (&acc)[kN]) {
+  constexpr int U = gg_unit_bytes(kT);
+  const int lane = threadIdx.x % 32;
+  auto issue = [&](int c) {
+#pragma unroll
+    for (int j = 0; j < kN; j++) {
+      const uint8_t* t0 = base[j] + int64_t(c) * 16 * U;
+      const uint8_t* t1 = t0 + int64_t(chunks) * 16 * U;
+      for (int i = lane; i < 2 * U; i += 32)  // 2 tiles of U 16-byte pieces
+        cp_async16(slot + j * 32 * U + 16 * i, (i < U ? t0 : t1 - 16 * U) + 16 * i);
+    }
+    cp_async_commit();
+  };
+  if (live && c0 < chunks) issue(c0);
+  stage();
+  if (!live) return;
+  const uint8_t* mine = slot_p + (lane / 16) * 16 * U + (lane % 16) * U;
+  for (int c = c0; c < chunks; c += step) {
+    if (c != c0) {
+      __syncwarp();  // (the slot is read)
+      issue(c);
+    }
+    cp_async_wait<0>();
+    __syncwarp();
+    uint32_t w[kN][U / 4];
+#pragma unroll
+    for (int j = 0; j < kN; j++) lds_unit<kT>(w[j], mine + j * 32 * U);
+#pragma unroll
+    for (int u = 0; u < kChunk / 32; u++) {
+      const float2 da = ds[c * 8 + u];
+      const int8_t* xs = x + c * kChunk + 32 * u;
+#pragma unroll
+      for (int j = 0; j < kN; j++) acc[j] = vec_sub<kT>(decode_row<kT>(w[j], u), xs, da, acc[j]);
+    }
+  }
+}
+
+// A CTA of kMoeWarps warps: kMoeWarps / ks row blocks of 32 rows, each split over ks warps along K (ks = the
+// chunks, at most kMoeWarps: a power of 2); the ks partials are summed in warp order through shared memory. The
+// CTA's activation row (one assignment) is staged in shared memory; dynamic shared memory: the warps' tile slots
+// (kN * 32 U bytes each).
+constexpr int kMoeWarps = 8, kMoeMaxK = 4096;
+__host__ __device__ constexpr int moe_ks(int chunks) {
+  return chunks >= 8 ? 8 : chunks >= 4 ? 4 : chunks >= 2 ? 2 : 1;
+}
+struct MoeAct {
+  __align__(16) int8_t x[kMoeMaxK];
+  float2 ds[kMoeMaxK / kQ8Block];
+};
+__device__ __forceinline__ void moe_stage(MoeAct& m, const int8_t* x, const float2* ds, int K) {
+  for (int i = threadIdx.x; i < K / 16; i += blockDim.x)
+    reinterpret_cast<uint4*>(m.x)[i] = reinterpret_cast<const uint4*>(x)[i];
+  for (int i = threadIdx.x; i < K / kQ8Block; i += blockDim.x) m.ds[i] = ds[i];
+  __syncthreads();
+}
+
+// Grid (rows / 32 / (kMoeWarps / ks), A): gate and up of 32 rows, then silu(gate) * up quantized to q8_1 (the 32
+// rows are one q8_1 block; quant_q8_1_16's arithmetic).
+template <GgType kT>
+__global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_gate_up_kernel(GgMoeParams p) {
+  constexpr int U = gg_unit_bytes(kT);
+  __shared__ float red[kMoeWarps][2][32];
+  __shared__ MoeAct act;
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_trigger();
+  pdl_wait();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
+  const int ks = min(moe_ks(chunks), nw), a = blockIdx.y, k = blockIdx.x * (nw / ks) + warp / ks, kw = warp % ks;
+  const bool live = 32 * k < p.rows;
+  const int tok = a / p.topk, e = p.eids[a];
+  float acc[2] = {0.f, 0.f};
+  const int64_t off = int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
+  const uint8_t* const base[2] = {p.w0 + off, p.w1 + off};
+  uint8_t* slot = smem + warp * 2 * 32 * U;
+  moe_row_dots<kT, 2>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
+    moe_stage(act, p.a + int64_t(tok) * p.K, p.ds + int64_t(tok) * (p.K / kQ8Block), p.K);
+  }, acc);
+  red[warp][0][lane] = acc[0], red[warp][1][lane] = acc[1];
+  __syncthreads();
+  if (!live || kw) return;
+  float g = 0.f, u = 0.f;
+  for (int j = 0; j < ks; j++) g += red[warp + j][0][lane], u += red[warp + j][1][lane];
+  const float v = g / (1.f + expf(-g)) * u;
+  float am = fabsf(v);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+  const float d = am / 127.f;
+  const int c = am == 0.f ? 0 : int(roundf(v / d));
+  int sum = c;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  p.hq[int64_t(a) * p.rows + 32 * k + lane] = int8_t(c);
+  if (lane == 0) {
+    const float d16 = __half2float(__float2half_rn(d));
+    p.hds[int64_t(a) * (p.rows / kQ8Block) + k] = make_float2(d16, d16 * float(sum));
+  }
+}
+
+// Grid (rows / 32 / (kMoeWarps / ks), A): y[a] = expert(a) . hq[a].
+template <GgType kT>
+__global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_kernel(GgMoeParams p) {
+  constexpr int U = gg_unit_bytes(kT);
+  __shared__ float red[kMoeWarps][32];
+  __shared__ MoeAct act;
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_trigger();
+  pdl_wait();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
+  const int ks = min(moe_ks(chunks), nw), a = blockIdx.y, k = blockIdx.x * (nw / ks) + warp / ks, kw = warp % ks;
+  const bool live = 32 * k < p.rows;
+  const int e = p.eids[a];
+  float acc[1] = {0.f};
+  const uint8_t* const base[1] = {p.w0 + int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U};
+  uint8_t* slot = smem + warp * 32 * U;
+  moe_row_dots<kT, 1>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
+    moe_stage(act, p.a + int64_t(a) * p.K, p.ds + int64_t(a) * (p.K / kQ8Block), p.K);
+  }, acc);
+  red[warp][lane] = acc[0];
+  __syncthreads();
+  if (!live || kw) return;
+  float y = 0.f;
+  for (int j = 0; j < ks; j++) y += red[warp + j][lane];
+  p.y[int64_t(a) * p.rows + 32 * k + lane] = y;
+}
+
+// CTAs of up to kMoeWarps warps (fewer when the tile slots, slot bytes per warp, do not fit), rows / 32 row blocks.
+template <class K>
+void moe_launch(K kernel, int slot, int A, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
+  constexpr int kDyn = 99 * 1024 - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
+  static thread_local std::vector<const void*> set;  // (kernels whose shared memory limit was raised)
+  if (std::find(set.begin(), set.end(), reinterpret_cast<const void*>(kernel)) == set.end()) {
+    Q27_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDyn));
+    set.push_back(reinterpret_cast<const void*>(kernel));
+  }
+  int nw = kMoeWarps;
+  while (nw > 1 && nw * slot > kDyn) nw /= 2;
+  const int ks = std::min(moe_ks(chunks), nw), per = nw / ks;
+  Q27_CHECK((rows / 32) % per == 0, "gg_moe: rows");
+  launch_pdl(kernel, dim3(unsigned(rows / 32 / per), unsigned(A)), dim3(nw * 32), size_t(nw * slot), s, p);
 }
 
 }  // namespace
@@ -1233,6 +1490,89 @@ void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds
     Q27_GG_TYPES(Q27_GG_MANY)
 #undef Q27_GG_MANY
   }
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a, const float2* ds,
+                    const int32_t* eids, const uint8_t* wg, const uint8_t* wu, int8_t* hq, float2* hds,
+                    cudaStream_t s) {
+  if (A == 0) return;
+  Q27_CHECK(I % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_gate_up: I a multiple of 256, K of 256");
+  GgMoeParams p{};
+  p.K = K, p.rows = I, p.topk = topk, p.a = a, p.ds = ds, p.eids = eids, p.w0 = wg, p.w1 = wu;
+  p.ebytes = gg_tiled_bytes(type, I, K), p.hq = hq, p.hds = hds;
+  switch (type) {
+#define Q27_GG_MOE(T) \
+  case T: moe_launch(gg_moe_gate_up_kernel<T>, 2 * 32 * gg_unit_bytes(T), A, I, K / kChunk, s, p); break;
+    Q27_GG_TYPES(Q27_GG_MOE)
+#undef Q27_GG_MOE
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
+                 const uint8_t* w, float* y, cudaStream_t s) {
+  if (A == 0) return;
+  Q27_CHECK(N % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_down: N a multiple of 256, K of 256");
+  GgMoeParams p{};
+  p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w;
+  p.ebytes = gg_tiled_bytes(type, N, K), p.y = y;
+  switch (type) {
+#define Q27_GG_MOE(T) \
+  case T: moe_launch(gg_moe_down_kernel<T>, 32 * gg_unit_bytes(T), A, N, K / kChunk, s, p); break;
+    Q27_GG_TYPES(Q27_GG_MOE)
+#undef Q27_GG_MOE
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+int gg_moe_tiles(int A, int experts) { return (A + kMoeTk - 1) / kMoeTk + std::min(A, experts); }
+int gg_moe_tile_rows() { return kMoeTk; }
+
+void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
+                    const uint8_t* w, float* d, cudaStream_t s) {
+  if (A == 0) return;
+  Q27_CHECK(N % 16 == 0 && K % kChunk == 0, "gg_moe_grouped: N a multiple of 16, K of 256");
+  GgParams p{};
+  p.M = A, p.N = N, p.K = K, p.chunks = K / kChunk;
+  p.a = a, p.ds = ds, p.w = w, p.d = d;
+  const int64_t wstride = gg_tiled_bytes(type, N, K);
+  switch (type) {
+#define Q27_GG_GRP(T) \
+  case T: launch_many_grouped<T>(p, tiles, gg_moe_tiles(A, experts), wstride, s); break;
+    Q27_GG_TYPES(Q27_GG_GRP)
+#undef Q27_GG_GRP
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+// gemm_gg with K split for grids of few CTAs: splits from (N, K) and M's tile count (gg_many_splits), the partials in
+// ws, reduced in split order (+ beta * c).
+int gg_many_splits(int M, int N, int K) {
+  const int ctas = ((N + kMRows - 1) / kMRows) * ((M + kMToks - 1) / kMToks), chunks = K / kChunk;
+  int sp = 1;
+  while (ctas * sp * 2 <= 170 && chunks / (sp * 2) >= 4) sp *= 2;
+  return sp;
+}
+
+void gemm_gg_split(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w,
+                   const float* c, float beta, float* d, float* ws, size_t ws_bytes, cudaStream_t s) {
+  if (M == 0) return;
+  const int sp = gg_many_splits(M, N, K);
+  if (sp == 1 || size_t(sp) * M * N * 4 > ws_bytes) return gemm_gg(type, M, N, K, a, ds, w, c, beta, d, s);
+  Q27_CHECK(N % 16 == 0 && K % kChunk == 0, "gemm_gg_split: N a multiple of 16, K of 256");
+  GgParams p{};
+  p.M = M, p.N = N, p.K = K, p.chunks = K / kChunk, p.splits = sp, p.chunks_per_split = (p.chunks + sp - 1) / sp;
+  p.a = a, p.ds = ds, p.w = w, p.c = c, p.beta = beta, p.d = d, p.part = ws;
+  switch (type) {
+#define Q27_GG_SPLIT(T) \
+  case T: launch_many_split<T>(p, s); break;
+    Q27_GG_TYPES(Q27_GG_SPLIT)
+#undef Q27_GG_SPLIT
+  }
+  Q27_CUDA(cudaGetLastError());
+  const int64_t n = int64_t(M) * N;
+  launch_pdl(gg_reduce_kernel, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, p);
   Q27_CUDA(cudaGetLastError());
 }
 

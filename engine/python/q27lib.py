@@ -147,6 +147,7 @@ SIGNATURES = {
     "q27_reset": ([P], I),
     "q27_pos": ([P], I),
     "q27_forward_topk": ([P, P, I, I, P, P], I),
+    "q27_forward_last_topk": ([P, P, I, I, P, P], I),
     "q27_forward_sample": ([P, P, I, F, I, F, F, F, F, F, I, P, I, I], I),
     "q27_bias_set": ([P, P, P, I, I], I),
     "q27_logprobs": ([P, I, P, P, P, P], I),
@@ -310,6 +311,14 @@ class Engine:
         self._check(lib().q27_forward_topk(self.h, src.buffer_info()[0], n, k, out_i.buffer_info()[0],
                                            out_l.buffer_info()[0]), "q27_forward_topk")
         return [list(zip(out_i[p * k:(p + 1) * k], out_l[p * k:(p + 1) * k])) for p in range(n)]
+
+    def forward_last_topk(self, ids, k=20):
+        """Runs ids; returns (token, logprob) of the k most likely tokens after the last one (libqwen4 only)."""
+        src = array.array("i", ids)
+        out_i, out_l = array.array("i", bytes(4 * k)), array.array("f", bytes(4 * k))
+        self._check(lib().q27_forward_last_topk(self.h, src.buffer_info()[0], len(ids), k, out_i.buffer_info()[0],
+                                                out_l.buffer_info()[0]), "q27_forward_last_topk")
+        return list(zip(out_i, out_l))
 
     def configure(self, **env):
         """Sets / clears (None) Q27_* environment switches and makes the engine re-read them (drops the

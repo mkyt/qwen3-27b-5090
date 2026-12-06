@@ -16,7 +16,7 @@ struct Qwen4_35B_A3B {
   static constexpr int kHc = 4;             // hyper-connection streams: the residual is kHc x kHidden
   static constexpr int kHcRank = 256;       // low rank of the gated residual
   static constexpr int kHcDown = kHcRank + kHc;  // down (256) | inject (4) rows of hc_*_down_inject
-  static constexpr int kHcDownPad = 272;    // ... padded to a multiple of 16 for the GGUF GEMMs
+  static constexpr int kHcDownPad = 288;    // ... padded to a multiple of 32 (the dp4a GEMV of the GGUF GEMMs)
   // Sparse attention (QSA)
   static constexpr int kHeads = 16;
   static constexpr int kKvHeads = 2;

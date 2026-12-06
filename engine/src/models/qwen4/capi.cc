@@ -45,6 +45,27 @@ int q27_forward_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids
   });
 }
 
+// The same for the last of the n positions only: out_ids / out_logp [k] (Qwen4 only).
+int q27_forward_last_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids, float* out_logp) {
+  return guard([&] {
+    static_cast<Qwen4Model*>(m)->forward_topk(
+        ids, n, k,
+        [&](int, const int32_t* ti, const float* tl) {
+          memcpy(out_ids, ti, size_t(k) * 4);
+          memcpy(out_logp, tl, size_t(k) * 4);
+        },
+        true);
+  });
+}
+
+// Prompt chunks before q27_forward_topk (*done: tokens run, see Qwen4Model::prefill).
+int q27_prefill(void* m, const int32_t* ids, int n, int budget, int spec, int* done) {
+  return guard([&] {
+    Q27_CHECK(!spec, "qwen4: no draft model");
+    *done = static_cast<Qwen4Model*>(m)->prefill(ids, n, budget);
+  });
+}
+
 // Tests: the residual streams after layer `layer` (kLayers: the lm_head's input) for n tokens (Qwen4Model::forward_hidden).
 int q27t_qwen4_hidden(void* m, const int32_t* ids, int n, int layer, float* out) {
   return guard([&] { static_cast<Qwen4Model*>(m)->forward_hidden(ids, n, layer, out); });
