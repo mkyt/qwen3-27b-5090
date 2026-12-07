@@ -297,7 +297,8 @@ def alone(eng, prompt, kw, n, ahead=False, limit=True):
 
 
 def release(eng, where, pool):
-    """Unparks one parked sequence, drops the others, resets: every page is back."""
+    """Unparks one parked sequence, drops the others, resets: every page is back (free, or held only by prefix cache
+    checkpoints, which an earlier suite such as ckpt may leave)."""
     if where:
         eng.seq_unpark(where.pop(next(iter(where))))
     for a in list(where.values()):
@@ -305,7 +306,8 @@ def release(eng, where, pool):
     where.clear()
     eng.reset()
     st = eng.cache_stats()
-    check(st["free_pages"] == pool, f"pages back ({st['free_pages']} / {pool})")
+    check(st["free_pages"] + st["checkpoint_only_pages"] == pool,
+          f"pages back (free {st['free_pages']} + checkpoints' {st['checkpoint_only_pages']} / {pool})")
 
 
 def suite_park(eng, n):
