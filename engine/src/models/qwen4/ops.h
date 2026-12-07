@@ -88,15 +88,13 @@ void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_ou
                 const float* hist, float* hist_out, cudaStream_t s);
 
 // ---- GDN (key heads 16, value heads 32; the GGUF's value heads in tiled order: head j * 16 + g reads key head g)
-// conv[t][c] = silu(sum_i w[c][i] x[t + i - 3]) over [state (3) | qkv[t][c]] (qkv rows ld apart), then
-// state <- the last 3 inputs.
-void gdn_conv(const float* qkv, int ld, float* state, const float* w, int T, float* conv, cudaStream_t s);
-// From the conv output: q, k [T][16][128] l2-normalized (q also / sqrt(128)), v [T][32][128] and g, beta [T][32]
-// in grouped order (grouped head g * 2 + j = tiled head j * 16 + g) for the shared delta-rule kernels.
-// ba rows ld apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
-void gdn_split(const float* conv, const float* ba, int ld, const float* a, const float* dt, int T, float* q, float* k,
-               float* v, float* g, float* beta, cudaStream_t s);
-// gdn_conv then gdn_split in one kernel (few tokens: the conv runs over the tokens one after another), the conv
+// conv[t][c] = silu(sum_i w[c][i] x[t + i - 3]) over [state (3) | qkv[t][c]] (qkv rows ld apart), then from it
+// q, k [T][16][128] l2-normalized (q also / sqrt(128)), v [T][32][128] and g, beta [T][32] in grouped order (grouped
+// head g * 2 + j = tiled head j * 16 + g) for the shared delta-rule kernels; state <- the last 3 inputs.
+// ba rows ldb apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
+void gdn_conv_split(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
+                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
+// gdn_conv_split in one kernel per head (few tokens: the conv runs over the tokens one after another), the conv
 // state read from state and written to state_out (may be state); raw: null, or [T][kConvDim] the conv inputs.
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
               const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,

@@ -712,23 +712,6 @@ __global__ void ple_hist_kernel(const float* normed, const float* hist, float* h
 
 // ---------------------------------------------------------------- GDN
 
-__global__ void gdn_conv_kernel(const float* qkv, int ld, const float* state, const float* w, int T, float* conv) {
-  pdl_trigger();
-  pdl_wait();
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= int64_t(T) * M::kConvDim) return;
-  const int t = int(i / M::kConvDim), c = int(i % M::kConvDim);
-  constexpr int H = M::kConvK - 1;
-  float acc = 0.f;
-#pragma unroll
-  for (int k = 0; k < M::kConvK; k++) {
-    const int j = t + k - H;
-    const float x = j >= 0 ? qkv[int64_t(j) * ld + c] : state[c * H + H + j];
-    acc += w[c * M::kConvK + k] * x;
-  }
-  conv[i] = siluf(acc);
-}
-
 // The conv states of `layers` layers after n of the raw inputs raw [layer][rs][kConvDim] (blockIdx.y: layer):
 // out = the last 3 of [in | raw[0 .. n)] (in / out: kConvDim * 3 per layer).
 __global__ void gdn_conv_commit_kernel(const float* raw, int rs, int n, const float* in, float* out) {
@@ -760,45 +743,71 @@ __global__ void gdn_state_kernel(const float* qkv, int ld, float* state, int T) 
   }
 }
 
-// Block (t, y) of 256 threads: y < 16 key head y (q: threads 0-127, k: 128-255); y >= 16 value head y - 16 (tiled).
-__global__ void __launch_bounds__(256) gdn_split_kernel(const float* conv, const float* ba, int ld, const float* a,
-                                                        const float* dt, float* q, float* k, float* v, float* g,
-                                                        float* beta) {
+// Many tokens: the conv and the split (see gdn_conv_split in ops.h) over a tile of kConvTile tokens. Block (tile, y) of 256 threads: y < 16 key head y (threads 0-127: its q
+// channels, 128-255: its k channels), y >= 16 value heads 2 (y - 16) and 2 (y - 16) + 1 (tiled; 128 threads each).
+// A thread keeps its channel's 3 past inputs in registers, so each input is read once (plus 3 at the tile start).
+// The conv state is not written (gdn_state_kernel after).
+constexpr int kConvTile = 16;
+__global__ void __launch_bounds__(256) gdn_conv_split_kernel(const float* qkv, int ld, const float* state,
+                                                             const float* w, const float* ba, int ldb, const float* a,
+                                                             const float* dt, int T, float* q, float* k, float* v,
+                                                             float* g, float* beta) {
   pdl_trigger();
   pdl_wait();
-  constexpr int Q = M::kKHeads * M::kKDim;  // 2048
-  const int t = blockIdx.x, y = blockIdx.y, j = threadIdx.x;
-  const float* ct = conv + int64_t(t) * M::kConvDim;
-  if (y >= M::kKHeads) {
-    const int hv = y - M::kKHeads, gh = (hv % M::kKHeads) * (M::kVHeads / M::kKHeads) + hv / M::kKHeads;
-    if (j < M::kVDim) v[(int64_t(t) * M::kVHeads + gh) * M::kVDim + j] = ct[2 * Q + hv * M::kVDim + j];
-    return;
-  }
-  const bool isk = j >= M::kKDim;
+  constexpr int Q = M::kKHeads * M::kKDim, H = M::kConvK - 1;
+  const int y = blockIdx.y, j = threadIdx.x, t0 = blockIdx.x * kConvTile;
+  const int t1 = min(T, t0 + kConvTile);
+  const bool isv = y >= M::kKHeads, isk = !isv && j >= M::kKDim;
   const int d = j % M::kKDim;
-  const float x = ct[(isk ? Q : 0) + y * M::kKDim + d];
-  __shared__ float red[8];
-  float sq = warp_sum(x * x);
-  if (j % 32 == 0) red[j / 32] = sq;
-  __syncthreads();
-  const float* r = red + (isk ? 4 : 0);
-  sq = r[0] + r[1] + r[2] + r[3];
-  const float n = x * rsqrtf(sq + 1e-6f);
-  if (isk)
-    k[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n;
-  else
-    q[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n * rsqrtf(float(M::kKDim));
-  if (y == 0 && j < M::kVHeads) {
-    const int hv = j, gh = (hv % M::kKHeads) * (M::kVHeads / M::kKHeads) + hv / M::kKHeads;
-    const float* bt = ba + int64_t(t) * ld;
-    const float xa = bt[M::kVHeads + hv] + dt[hv];
-    const float sp = xa > 20.f ? xa : log1pf(expf(xa));
-    g[int64_t(t) * M::kVHeads + gh] = sp * a[hv];
-    beta[int64_t(t) * M::kVHeads + gh] = sigmoidf(bt[hv]);
+  const int hv = isv ? 2 * (y - M::kKHeads) + j / M::kVDim : 0;
+  const int c = isv ? 2 * Q + hv * M::kVDim + d : (isk ? Q : 0) + y * M::kKDim + d;
+  float hist[H], wc[M::kConvK];
+#pragma unroll
+  for (int i = 0; i < H; i++) {
+    const int tj = t0 - H + i;
+    hist[i] = tj >= 0 ? qkv[int64_t(tj) * ld + c] : state[c * H + H + tj];
+  }
+#pragma unroll
+  for (int i = 0; i < M::kConvK; i++) wc[i] = w[c * M::kConvK + i];
+  __shared__ float red[2][8];
+  for (int t = t0; t < t1; t++) {
+    const float in = qkv[int64_t(t) * ld + c];
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < H; i++) acc += wc[i] * hist[i];
+    acc += wc[H] * in;
+#pragma unroll
+    for (int i = 0; i < H - 1; i++) hist[i] = hist[i + 1];
+    hist[H - 1] = in;
+    const float x = siluf(acc);
+    if (isv) {
+      const int gh = (hv % M::kKHeads) * (M::kVHeads / M::kKHeads) + hv / M::kKHeads;
+      v[(int64_t(t) * M::kVHeads + gh) * M::kVDim + d] = x;
+      continue;
+    }
+    float* rb = red[t & 1];  // double-buffered: one barrier per token
+    const float sq0 = warp_sum(x * x);
+    if (j % 32 == 0) rb[j / 32] = sq0;
+    __syncthreads();
+    const float* r = rb + (isk ? 4 : 0);
+    const float sq = r[0] + r[1] + r[2] + r[3];
+    const float n = x * rsqrtf(sq + 1e-6f);
+    if (isk)
+      k[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n;
+    else
+      q[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n * rsqrtf(float(M::kKDim));
+    if (y == 0 && j < M::kVHeads) {
+      const int h = j, gh = (h % M::kKHeads) * (M::kVHeads / M::kKHeads) + h / M::kKHeads;
+      const float* bt = ba + int64_t(t) * ldb;
+      const float xa = bt[M::kVHeads + h] + dt[h];
+      const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+      g[int64_t(t) * M::kVHeads + gh] = sp * a[h];
+      beta[int64_t(t) * M::kVHeads + gh] = sigmoidf(bt[h]);
+    }
   }
 }
 
-// Few tokens: gdn_conv + gdn_split in one kernel (the same arithmetic). Block y of kKHeads + kVHeads, 256 threads:
+// Few tokens: gdn_conv_split_kernel's arithmetic in one block per head over all T tokens. Block y of kKHeads + kVHeads, 256 threads:
 // y < 16 key head y (threads 0-127: its q channels, 128-255: its k channels), y >= 16 value head y - 16 (tiled;
 // threads 0-127). A thread runs its channel's conv over the T tokens (the 3 past inputs in registers) and writes
 // the new state.
@@ -2015,8 +2024,11 @@ void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* ou
   Q27_CUDA(cudaGetLastError());
 }
 
-void gdn_conv(const float* qkv, int ld, float* state, const float* w, int T, float* conv, cudaStream_t s) {
-  launch_pdl(gdn_conv_kernel, dim3(blocks(int64_t(T) * M::kConvDim, 256)), dim3(256), 0, s, qkv, ld, state, w, T, conv);
+void gdn_conv_split(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
+                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
+  if (T == 0) return;
+  launch_pdl(gdn_conv_split_kernel, dim3((T + kConvTile - 1) / kConvTile, M::kKHeads + M::kVHeads / 2), dim3(256), 0,
+             s, qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta);
   Q27_CUDA(cudaGetLastError());
   launch_pdl(gdn_state_kernel, dim3(blocks(M::kConvDim, 256)), dim3(256), 0, s, qkv, ld, state, T);
   Q27_CUDA(cudaGetLastError());
@@ -2037,12 +2049,6 @@ void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, con
   if (L.n == 0) return;
   launch_pdl(gdn_prep_lanes_kernel, dim3(M::kKHeads + M::kVHeads, L.n), dim3(256), 0, s, qkv, ld, L, raw, w, ba, ldb,
              a, dt, q, k, v, g, beta);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void gdn_split(const float* conv, const float* ba, int ld, const float* a, const float* dt, int T, float* q, float* k,
-               float* v, float* g, float* beta, cudaStream_t s) {
-  launch_pdl(gdn_split_kernel, dim3(T, M::kKHeads + M::kVHeads), dim3(256), 0, s, conv, ba, ld, a, dt, q, k, v, g, beta);
   Q27_CUDA(cudaGetLastError());
 }
 

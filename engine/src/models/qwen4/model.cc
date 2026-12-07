@@ -863,8 +863,8 @@ void Qwen4Model::gdn(int i, int T) {
                   L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
     gdn_recurrent<M>(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, s_);
   } else {
-    qw4::gdn_conv(qkvz_, kGdnIn, conv_st(gi, c), L.conv_w, T, conv_, s_);
-    qw4::gdn_split(conv_, qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
+    qw4::gdn_conv_split(qkvz_, kGdnIn, conv_st(gi, c), L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_,
+                        gv_, gg_, gbeta_, s_);
     gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, s_);
   }
   qw4::gdn_out_norm(go_, qkvz_ + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, xq_, xds_, s_);
