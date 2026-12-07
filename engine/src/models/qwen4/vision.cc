@@ -1,5 +1,5 @@
-// Images and videos of Qwen4 (Qwen4Model::mm_*): the vision tower of the mmproj GGUF (common/vision.cu, the same
-// tower as Qwen3.8-27B's with a 2048-wide merger), the image table and the M-RoPE positions.
+// Images and videos of Qwen4 (Qwen4Model::mm_*): the vision tower of the mmproj GGUF (common/mmproj.h and vision.cu,
+// the same tower as Qwen3.8-27B's with a 2048-wide merger), the image table and the M-RoPE positions.
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -8,42 +8,10 @@
 #include <vector>
 
 #include "common.h"
-#include "fs.h"
+#include "mmproj.h"
 #include "model.h"
-#include "safetensors.h"
 
 namespace q27 {
-
-namespace {
-
-constexpr int kGgmlF32 = 0, kGgmlBf16 = 30;
-
-uint16_t f32_to_bf16(float f) {  // (round to nearest even; the mmproj's F32 vectors are BF16 values widened)
-  uint32_t u;
-  memcpy(&u, &f, 4);
-  return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-
-// The mmproj GGUF: QWEN4_MMPROJ, else the one mmproj*.gguf next to the model GGUF or in its parent directory.
-std::string mmproj_file(const std::string& model) {
-  namespace fs = std::filesystem;
-  std::string e = env_path("QWEN4_MMPROJ");
-  if (!e.empty()) return e;
-  const fs::path dir = fs_path(model).parent_path();
-  for (const fs::path& d : {dir, dir.parent_path()}) {
-    std::vector<std::string> found;
-    std::error_code ec;
-    for (const auto& f : fs::directory_iterator(d, ec)) {
-      const std::string n = f.path().filename().string();
-      if (n.rfind("mmproj", 0) == 0 && n.size() > 5 && n.substr(n.size() - 5) == ".gguf") found.push_back(f.path().string());
-    }
-    std::sort(found.begin(), found.end());
-    if (!found.empty()) return found[0];  // (mmproj-BF16 before mmproj-F16 / -F32)
-  }
-  fail(model + ": no mmproj*.gguf next to the model GGUF or in its parent directory (QWEN4_MMPROJ, or VISION=off)");
-}
-
-}  // namespace
 
 void Qwen4Model::load_vision(const std::string& model_gguf) {
   const char* e = getenv("VISION");  // (unset: off, as libq27; the server sets it, host by default)
@@ -55,112 +23,13 @@ void Qwen4Model::load_vision(const std::string& model_gguf) {
   if (const char* p = getenv("IMAGE_TOKENS"); p && *p) image_tokens_ = atoi(p);
   Q27_CHECK(image_max_pixels_ >= 65536 && image_tokens_ >= 256, "IMAGE_MAX_PIXELS >= 65536, IMAGE_TOKENS >= 256");
   const std::string path = mmproj_file(model_gguf);
-  SafeTensors f(path);
-  const Json& m = f.gguf_meta();
-  auto meta = [&](const std::string& k) {
-    Q27_CHECK(m.has(k), path + ": no " + k);
-    return m[k].as_int();
-  };
-  Q27_CHECK(m.has("clip.projector_type") && m["clip.projector_type"].as_str() == "qwen3vl_merger" &&
-                meta("clip.vision.embedding_length") == vdims::kHidden &&
-                meta("clip.vision.block_count") == vdims::kDepth &&
-                meta("clip.vision.attention.head_count") == vdims::kHeads &&
-                meta("clip.vision.feed_forward_length") == vdims::kInter &&
-                meta("clip.vision.patch_size") == vdims::kPatchPixels &&
-                meta("clip.vision.spatial_merge_size") == vdims::kMerge &&
-                meta("clip.vision.projection_dim") == M::kHidden,
-            path + ": not Qwen4-35B-A3B's vision tower (qwen3vl_merger, 27 x 1152, merger out 2048)");
-  std::vector<uint16_t> host;
-  auto vec = [&](const std::string& name, int64_t n) -> const bf16* {  // F32 (or BF16) vector -> BF16 on the device
-    const TensorInfo& info = f.info(name);
-    Q27_CHECK(info.numel() == n && (info.ggml == kGgmlF32 || info.ggml == kGgmlBf16), name + ": unexpected tensor");
-    host.resize(n);
-    if (info.ggml == kGgmlF32) {
-      std::vector<float> v(n);
-      f.read(name, v.data());
-      for (int64_t i = 0; i < n; i++) host[i] = f32_to_bf16(v[i]);
-    } else {
-      f.read(name, host.data());
-    }
-    bf16* d = dalloc_t<bf16>(n);
-    Q27_CUDA(cudaMemcpy(d, host.data(), n * 2, cudaMemcpyHostToDevice));
-    return d;
-  };
-  bf16* q8_tmp = nullptr;  // (VISION=fp8: a BF16 matrix on the device, quantized from there)
-  auto place = [&](const uint16_t* src, int out, int in, VisionMat& mt) {
-    mt.out = out, mt.in = in;
-    const size_t bytes = size_t(out) * in * 2;
-    if (mode == VisionMode::kHost) {
-      void* p = nullptr;
-      Q27_CUDA(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
-      host_allocs_.push_back(p);
-      memcpy(p, src, bytes);
-      mt.w = static_cast<const bf16*>(p);
-    } else if (mode == VisionMode::kDevice) {
-      bf16* d = dalloc_t<bf16>(size_t(out) * in);
-      Q27_CUDA(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
-      mt.w = d;
-    } else {
-      if (!q8_tmp) Q27_CUDA(cudaMalloc(&q8_tmp, size_t(vdims::kMergedDim) * vdims::kMergedDim * 2));  // (the largest)
-      Q27_CUDA(cudaMemcpy(q8_tmp, src, bytes, cudaMemcpyHostToDevice));
-      uint8_t* q = dalloc_t<uint8_t>(size_t(out) * in);
-      float* sc = dalloc_t<float>(out);
-      vision_quant_fp8(q8_tmp, out, in, q, sc, s_);
-      Q27_CUDA(cudaStreamSynchronize(s_));
-      mt.q = q, mt.scale = sc;
-    }
-  };
-  auto mat = [&](const std::string& name, int out, int in, VisionMat& mt) {
-    const TensorInfo& info = f.info(name);
-    Q27_CHECK(info.ggml == kGgmlBf16 && info.numel() == int64_t(out) * in && info.shape.size() == 2 &&
-                  info.shape[0] == out,
-              name + ": expected BF16 [" + std::to_string(out) + "][" + std::to_string(in) + "]");
-    host.resize(size_t(out) * in);
-    f.read(name, host.data());
-    place(host.data(), out, in, mt);
-  };
-  VisionWeights& V = vis_w_;
-  V.mode = mode;
-  {  // The patch embedding: the GGUF splits the temporal patch into two [1152][3][16][16] tensors; the tower's matrix
-     // is [1152][3][2][16][16] (channel, frame, row, column), as the checkpoint's Conv3d.
-    constexpr int C = 3, P2 = vdims::kPatchPixels * vdims::kPatchPixels, K = vdims::kPatchDim;
-    std::vector<float> a(size_t(vdims::kHidden) * C * P2), b(a.size());
-    for (const char* n : {"v.patch_embd.weight", "v.patch_embd.weight.1"}) {
-      const TensorInfo& info = f.info(n);
-      Q27_CHECK(info.ggml == kGgmlF32 && info.numel() == int64_t(a.size()), std::string(n) + ": expected F32 [1152][3][16][16]");
-    }
-    f.read("v.patch_embd.weight", a.data());
-    f.read("v.patch_embd.weight.1", b.data());
-    std::vector<uint16_t> w(size_t(vdims::kHidden) * K);
-    for (int o = 0; o < vdims::kHidden; o++)
-      for (int c = 0; c < C; c++)
-        for (int t = 0; t < 2; t++)
-          for (int i = 0; i < P2; i++)
-            w[size_t(o) * K + (c * 2 + t) * P2 + i] = f32_to_bf16((t ? b : a)[(size_t(o) * C + c) * P2 + i]);
-    place(w.data(), vdims::kHidden, K, V.patch);
+  const MmprojBytes mb = mmproj_bytes(M::kHidden, mode);
+  void* host = nullptr;
+  if (mb.host) {
+    Q27_CUDA(cudaHostAlloc(&host, mb.host, cudaHostAllocDefault));
+    host_allocs_.push_back(host);
   }
-  V.patch_b = vec("v.patch_embd.bias", vdims::kHidden);
-  V.pos = vec("v.position_embd.weight", int64_t(vdims::kPosSide) * vdims::kPosSide * vdims::kHidden);
-  for (int i = 0; i < vdims::kDepth; i++) {
-    const std::string b = "v.blk." + std::to_string(i) + ".";
-    VisionBlock& B = V.blocks[i];
-    B.ln1_w = vec(b + "ln1.weight", vdims::kHidden), B.ln1_b = vec(b + "ln1.bias", vdims::kHidden);
-    mat(b + "attn_qkv.weight", 3 * vdims::kHidden, vdims::kHidden, B.qkv);
-    B.qkv_b = vec(b + "attn_qkv.bias", 3 * vdims::kHidden);
-    mat(b + "attn_out.weight", vdims::kHidden, vdims::kHidden, B.proj);
-    B.proj_b = vec(b + "attn_out.bias", vdims::kHidden);
-    B.ln2_w = vec(b + "ln2.weight", vdims::kHidden), B.ln2_b = vec(b + "ln2.bias", vdims::kHidden);
-    mat(b + "ffn_up.weight", vdims::kInter, vdims::kHidden, B.fc1);
-    B.fc1_b = vec(b + "ffn_up.bias", vdims::kInter);
-    mat(b + "ffn_down.weight", vdims::kHidden, vdims::kInter, B.fc2);
-    B.fc2_b = vec(b + "ffn_down.bias", vdims::kHidden);
-  }
-  V.norm_w = vec("v.post_ln.weight", vdims::kHidden), V.norm_b = vec("v.post_ln.bias", vdims::kHidden);
-  mat("mm.0.weight", vdims::kMergedDim, vdims::kMergedDim, V.fc1);
-  V.fc1_b = vec("mm.0.bias", vdims::kMergedDim);
-  mat("mm.2.weight", M::kHidden, vdims::kMergedDim, V.fc2);
-  V.fc2_b = vec("mm.2.bias", M::kHidden);
-  if (q8_tmp) cudaFree(q8_tmp);
+  load_mmproj(path, M::kHidden, mode, dalloc(mb.dev), host, vis_w_, s_);
   // The workspace (images of up to IMAGE_MAX_PIXELS), the image table (pinned, read by the forward over PCIe), the
   // chunk's embedding rows and the M-RoPE positions.
   const int max_patches = image_max_pixels_ / (vdims::kPatchPixels * vdims::kPatchPixels);

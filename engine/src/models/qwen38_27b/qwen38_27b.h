@@ -28,6 +28,8 @@ struct Qwen38_27B {
   static constexpr int kAttnLayers = kLayers / kAttnEvery;  // 16
   static constexpr int kGdnLayers = kLayers - kAttnLayers;  // 48
   static constexpr int kImagePad = 248056;  // <|image_pad|> (config.json image_token_id)
+  static constexpr int kEndOfText = 248044;  // <|endoftext|>
+  static constexpr int kImEnd = 248046;      // <|im_end|>
 };
 
 // The 27B's own host code (forward, loader, drafts, C API) names its dimensions unqualified through this namespace.
@@ -55,6 +57,8 @@ constexpr bool is_attn(int layer) { return M27::is_attn(layer); }
 constexpr int kAttnLayers = M27::kAttnLayers;
 constexpr int kGdnLayers = M27::kGdnLayers;
 constexpr int kImagePad = M27::kImagePad;
+constexpr int kEndOfText = M27::kEndOfText;
+constexpr int kImEnd = M27::kImEnd;
 }  // namespace dims
 
 }  // namespace q27

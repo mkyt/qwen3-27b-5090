@@ -150,7 +150,7 @@ class Qwen4Model {
   // Continues the sequence held when it is a prefix of ids (shorter than ids, every token committed), else resumes the
   // checkpoint (see checkpoint below) of the longest such prefix: returns its length; else resets and returns 0.
   int prefix_begin(const int32_t* ids, int n);
-  // Images and videos (vision.cc): the vision tower of the mmproj GGUF (QWEN4_MMPROJ, else mmproj*.gguf next to the
+  // Images and videos (vision.cc): the vision tower of the mmproj GGUF (QJET_MMPROJ, else mmproj*.gguf next to the
   // model GGUF or in its parent directory), VISION off / bf16 / host / fp8 (as Qwen3.8-27B's), IMAGE_MAX_PIXELS,
   // IMAGE_TOKENS. The prompt holds each image as a run of gh * gw ids >= kVocab (any values: the frontend derives them
   // from the image) at positions start .. start + gh * gw - 1, gh x gw the merged grid; mm_set (after reset /

@@ -8,10 +8,10 @@ A GGUF in WEIGHTS is one of
     repository of GGUF files, takes Q4_K_M as llama.cpp does, or the repository's only model file;
   - a path to a .gguf file.
 The model is the one of the file's header (general.architecture): Qwen3.8-27B (qwen35) or Qwen4-35B-A3B (qwen4exp).
-For Qwen3.8-27B the rest the server reads (config.json, the tokenizer, the vision tower) comes from the gdnfp4
-directory; the chat template and its special tokens come from the GGUF (tokenizer.chat_template), whose vocabulary
-must be the model's. Qwen4-35B-A3B comes as two files (the second holds the n-gram table) and needs nothing else: the
-tokenizer is made from the GGUF's (tokenizer_json), the vision tower is the repository's mmproj GGUF.
+Either model needs nothing else: the tokenizer, the chat template and the end-of-turn tokens are made from the
+GGUF's (tokenizer_json, paths.gguf_model_dir), whose vocabulary must be the model's (vocabulary_problem), and the
+vision tower is the repository's mmproj GGUF (companions). Qwen4-35B-A3B comes as two files (the second holds the
+n-gram table).
 """
 
 import io
@@ -271,19 +271,29 @@ def check_table(tensors):
     return None
 
 
-def same_vocabulary(kv, tokenizer_json):
-    """Whether a GGUF's tokens and merges are those of a tokenizer.json (parsed): its ids mean the same tokens, so
-    the server's tokenizer encodes and decodes for it."""
-    tokens, merges = kv.get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.merges")
-    if not isinstance(tokens, list) or not isinstance(merges, list):
-        return False
-    model = tokenizer_json["model"]
-    want = dict(model.get("vocab", {}))
-    want.update({t["content"]: t["id"] for t in tokenizer_json.get("added_tokens", ())})
-    if any(i >= len(tokens) or tokens[i] != t for t, i in want.items()):
-        return False
-    own = [m if isinstance(m, str) else " ".join(m) for m in model.get("merges", ())]
-    return own == merges
+# Token ids the engines are built for (Qwen3.8-27B and Qwen4-35B-A3B share the vocabulary): the end of a turn, the
+# vision marks and the reasoning marks.
+QWEN_TOKENS = {248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>", 248053: "<|vision_start|>",
+               248054: "<|vision_end|>", 248056: "<|image_pad|>", 248057: "<|video_pad|>", 248068: "<think>",
+               248069: "</think>"}
+
+
+def vocabulary_problem(kv):
+    """None if a GGUF's vocabulary is Qwen's, as the engines read it (its tokenizer made by tokenizer_json, the ids of
+    QWEN_TOKENS, a chat template), else why not."""
+    try:
+        tok = tokenizer_json(kv)
+    except (ValueError, KeyError) as e:
+        return str(e)
+    tokens = kv["tokenizer.ggml.tokens"]
+    if len(tokens) > 248320 or len(tok["model"]["vocab"]) != 248044:
+        return f"another vocabulary than Qwen's ({len(tokens)} tokens, {len(tok['model']['vocab'])} of them normal)"
+    bad = [f"{i}: {t}" for i, t in QWEN_TOKENS.items() if i >= len(tokens) or tokens[i] != t]
+    if bad:
+        return f"another vocabulary than Qwen's (expected {', '.join(bad)})"
+    if not kv.get("tokenizer.chat_template"):
+        return "no chat template (tokenizer.chat_template)"
+    return None
 
 
 def special_tokens(kv):

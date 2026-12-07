@@ -29,7 +29,7 @@ MIN_BUDGET_GIB = 4.0
 VARIANTS = {"max_seqs": tuple(range(1, MAX_SEQS + 1)), "max_tokens": (32768, 65536, 131072, 196608, 262144),
             "vram_budget_gib": (None, 20.0, 22.0, 24.0, 26.0, 28.0)}  # (gdnfp4 needs about 19 GiB without a KV pool)
 LM_HEAD_ENV = os.environ.get("Q27_LM_HEAD_CKPT", "")  # (engine_target("quasar") sets it in this process)
-GGUF_ENV = os.environ.get("Q27_GGUF", "")  # (engine_target of a GGUF sets it in this process)
+GGUF_ENV = os.environ.get("Q27_GGUF", "")  # (set by hand: the text model from a GGUF, the rest from WEIGHTS)
 GiB = 1 << 30
 # Engine settings whose library default (q27lib.Engine, for the tests and scripts) is not the server's, set when
 # unset: the server starts the same with or without compose.yaml, which lists them too (tests/test_parsing.py).
@@ -147,8 +147,8 @@ def auto_budget(free, total):
 
 
 def model_dir(weights):
-    """The model directory of a weight profile (or a directory; gdnfp4's for a GGUF); FileNotFoundError when it is not
-    downloaded."""
+    """The model directory of a weight profile (or a directory; the one made from a GGUF's header for a GGUF);
+    FileNotFoundError when it is not downloaded."""
     path = engine_target(weights)
     if not (path / "config.json").is_file():
         raise FileNotFoundError(f"{weights}: no config.json in {path}")
@@ -165,7 +165,7 @@ def gguf_check(weights):
     """None, or why the server cannot run the GGUF that weights name (not the model, block types the engine does not
     run, another vocabulary, Qwen4-35B-A3B without its n-gram table); None for weights that are not a GGUF."""
     gg = gguf_path(weights)
-    return gguf_problem(gg, model_dir(weights)) if gg else None
+    return gguf_problem(gg) if gg else None
 
 
 class Launch:
@@ -262,7 +262,7 @@ class Launch:
         env = {"VISION": s["vision"], "MAX_SEQS": str(s["max_seqs"]),
                "VRAM_BUDGET_GIB": None if s["vram_budget_gib"] is None else f"{s['vram_budget_gib']:g}",
                "Q27_LM_HEAD_CKPT": str(snapshot(*TARGET)) if s["weights"] == "quasar" else LM_HEAD_ENV,
-               "Q27_GGUF": str(gg) if gg else GGUF_ENV or None,
+               "Q27_GGUF": None if gg else GGUF_ENV or None,  # (a GGUF: the engine opens it from model_dir)
                "Q27_ACT_A4X2": s["act_a4x2"]}
         model, kv_dtype = str(path), s["kv_dtype"]
         if qwen4:
@@ -271,7 +271,6 @@ class Launch:
             # (DFlash 2 by default) when spec is not none, only that one (the other's VRAM goes to the KV).
             model = str(gg)
             draft = qwen4_spec_drafts(gg) if s["spec"] != "none" else None
-            env.update(Q27_GGUF=None)
         return dict(self.base, model=model, model_dir=str(path), model_type="qwen4_moe" if qwen4 else "qwen3_5",
                     weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=kv_dtype,

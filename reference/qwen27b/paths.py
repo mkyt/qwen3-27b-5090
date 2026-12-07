@@ -137,19 +137,19 @@ def model_type(weights: str) -> str:
     return (gguf_model_type(gguf) or "qwen3_5") if gguf else "qwen3_5"
 
 
-# Files a Qwen4-35B-A3B GGUF stands for that the server reads from a model directory, made from its header
-# (gguf_model_dir): the image processing of its vision tower (as Qwen3.8-27B's, the same ViT) and the video's.
+# Files a GGUF stands for that the server reads from a model directory, made from its header (gguf_model_dir): the
+# image processing of its vision tower (Qwen3.8-27B's and Qwen4-35B-A3B's are the same ViT) and the video's.
 _PREPROCESSOR = {"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2, "image_mean": [0.5, 0.5, 0.5],
                  "image_std": [0.5, 0.5, 0.5], "processor_class": "Qwen3VLProcessor"}
 PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 16777216, "shortest_edge": 65536},
                     image_processor_type="Qwen2VLImageProcessorFast")
 VIDEO_PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 25165824, "shortest_edge": 4096},
                           video_processor_type="Qwen3VLVideoProcessor")
-GGUF_DIR_VERSION = 1  # (made again when what gguf_model_dir writes changes)
+GGUF_DIR_VERSION = 2  # (made again when what gguf_model_dir writes changes)
 
 
 def gguf_model_dir(gguf) -> pathlib.Path:
-    """The model directory the server reads for a GGUF that brings its own tokenizer (Qwen4-35B-A3B): tokenizer.json
+    """The model directory the server reads for a GGUF (either model; the engine opens the GGUF): tokenizer.json
     (ggufmeta.tokenizer_json), tokenizer_config.json with the chat template, generation_config.json (the end-of-turn
     tokens and the sampling defaults), config.json (model_type and the GGUF) and the image processors' configs. Made
     once per file, under $HF_HOME/qjet/gguf/ (a temporary directory when that cannot be written)."""
@@ -268,10 +268,9 @@ def gguf_path(weights: str):
     raise missing
 
 
-def gguf_problem(path, config_dir) -> str | None:
-    """None if the server runs a GGUF with the model directory `config_dir` (its tokenizer and vision tower): the
-    Qwen3.8-27B text model in block types the engine runs, with the vocabulary of config_dir's tokenizer.json; or
-    Qwen4-35B-A3B in two files (its own tokenizer)."""
+def gguf_problem(path) -> str | None:
+    """None if the server runs a GGUF: the Qwen3.8-27B text model or Qwen4-35B-A3B (in two files) in block types the
+    engine runs, with Qwen's vocabulary and a chat template (ggufmeta.vocabulary_problem)."""
     try:
         kv, tensors = ggufmeta.header(path)
     except (OSError, ValueError, KeyError) as e:
@@ -279,18 +278,18 @@ def gguf_problem(path, config_dir) -> str | None:
     why = ggufmeta.check(kv, tensors)
     if why:
         return why
+    st = pathlib.Path(path).stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key not in _vocab_checked:  # (the stats page asks again and again; the vocabulary is 248K tokens)
+        _vocab_checked[key] = ggufmeta.vocabulary_problem(kv)
+    if _vocab_checked[key]:
+        return _vocab_checked[key]
     if ggufmeta.model_type(kv) == "qwen4_moe":
         rest = [pathlib.Path(path).with_name(pathlib.PurePosixPath(p).name) for p in ggufmeta.parts(pathlib.Path(path).name)[1:]]
         try:
             return ggufmeta.check_table(ggufmeta.header(rest[0])[1])
         except (OSError, ValueError, KeyError) as e:
             return f"the n-gram table, {rest[0].name}: {e}"
-    key = (str(path), str(config_dir))
-    if key not in _vocab_checked:
-        tok = json.loads((pathlib.Path(config_dir) / "tokenizer.json").read_text(encoding="utf-8"))
-        _vocab_checked[key] = ggufmeta.same_vocabulary(kv, tok)
-    if not _vocab_checked[key]:
-        return "another vocabulary than Qwen3.8-27B's (tokenizer.ggml.tokens / merges)"
     return None
 
 
@@ -346,14 +345,11 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
     """The model directory the engine opens for a weight profile (nvidia | gdnfp4 | quasar), a Hugging Face repository
     (hf_repo: "org/name[@revision]", downloaded) or a directory, e.g. one from scripts/quantize_proj.py. QUASAR keeps
     the BF16 original lm_head, so the engine reads TARGET's NVFP4 one (Q27_LM_HEAD_CKPT, set here); other BF16
-    lm_heads are quantized at load. A GGUF (gguf_path: ORG/NAME[@REVISION]:QUANT or a .gguf file) for the text model,
-    read by the engine through Q27_GGUF (set here), with gdnfp4's directory for config.json, the tokenizer and the
-    vision tower."""
-    if (gguf := gguf_path(weights)) and gguf_model_type(gguf) == "qwen4_moe":  # (the engine opens the GGUF itself)
+    lm_heads are quantized at load. A GGUF (gguf_path: ORG/NAME[@REVISION]:QUANT or a .gguf file) of either model:
+    the directory made from its header (gguf_model_dir), whose config.json names the GGUF the engine opens; the vision
+    tower is the mmproj GGUF next to it."""
+    if gguf := gguf_path(weights):  # (the engine opens the GGUF itself)
         return gguf_model_dir(gguf)
-    if gguf:  # Phase G: the text model from the GGUF (Q27_GGUF, set here); the rest from gdnfp4
-        os.environ["Q27_GGUF"] = str(gguf)
-        return engine_target("gdnfp4")
     if weights == "gdnfp4":  # Phase Q: GDN projections in NVFP4 (GPTQ), attention FP8
         try:
             return snapshot(*GDNFP4)

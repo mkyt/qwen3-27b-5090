@@ -12,11 +12,26 @@
 #include "common.h"
 #include "fs.h"
 #include "json.h"
+#include "mmproj.h"
 
 namespace q27 {
 
 using namespace dims;
 using namespace std::string_literals;
+
+namespace {
+
+// The GGUF a model path stands for: itself (a .gguf file), or the "gguf" of a directory's config.json (the server's
+// directory of a GGUF, reference/qwen27b/paths.py gguf_model_dir); empty for a safetensors checkpoint.
+std::string gguf_of(const std::string& model) {
+  if (model.size() > 5 && model.compare(model.size() - 5, 5, ".gguf") == 0) return model;
+  std::ifstream f(fs_path(model + "/config.json"));
+  if (!f) return {};
+  const Json c = Json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
+  return c.kind == Json::Object && c.has("gguf") && c["gguf"].kind == Json::String ? c["gguf"].as_str() : std::string();
+}
+
+}  // namespace
 
 Model::Model(const Options& opt) : opt_(opt) {
   Q27_CHECK(opt.prefill_chunk > 0 && opt.prefill_chunk % 128 == 0, "prefill_chunk must be a multiple of 128");
@@ -24,8 +39,17 @@ Model::Model(const Options& opt) : opt_(opt) {
             "logits_rows must be a multiple of 128 and <= prefill_chunk");
   Budget budget = vram_ = opt.plan_only ? budget_for(opt.plan_free, opt.plan_total) : make_budget();
   if (!opt.plan_only) Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-  ckpt_ = std::make_unique<SafeTensors>(opt.model_dir);
-  // End-of-sequence ids (speculative steps end at an accepted one).
+  // The checkpoint: a model directory (safetensors; Q27_GGUF: the text model from that GGUF instead), or a GGUF of the
+  // model (gguf_of: everything from it, the vision tower from its mmproj GGUF).
+  const std::string own_gguf = gguf_of(opt.model_dir);
+  ckpt_ = std::make_unique<SafeTensors>(own_gguf.empty() ? opt.model_dir : own_gguf);
+  // End-of-sequence ids (speculative steps end at an accepted one): generation_config.json, else the GGUF's
+  // end-of-turn token and <|endoftext|>.
+  if (!own_gguf.empty()) {
+    const Json& m = ckpt_->gguf_meta();
+    stop_[0] = m.has("tokenizer.ggml.eos_token_id") ? int32_t(m["tokenizer.ggml.eos_token_id"].as_int()) : kImEnd;
+    stop_[1] = stop_[0] == kEndOfText ? -1 : kEndOfText;
+  }
   if (std::ifstream f(fs_path(opt.model_dir + "/generation_config.json")); f) {
     const Json gc = Json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
     if (gc.has("eos_token_id")) {
@@ -36,15 +60,19 @@ Model::Model(const Options& opt) : opt_(opt) {
         stop_[0] = int32_t(e.as_int());
     }
   }
-  if (const std::string lm = env_path("Q27_LM_HEAD_CKPT"); !lm.empty() && ckpt_->info("lm_head.weight").dtype == "BF16")
+  if (const std::string lm = env_path("Q27_LM_HEAD_CKPT");
+      !lm.empty() && own_gguf.empty() && ckpt_->info("lm_head.weight").dtype == "BF16")
     lm_ckpt_ = std::make_unique<SafeTensors>(lm);
   // (With a draft vocabulary the draft model reads the target's lm_head only to build its own head at load.)
   const bool draft_vocab = !opt.draft_dir.empty() && !env_path("Q27_DRAFT_VOCAB").empty();
-  if (const std::string gg = env_path("Q27_GGUF"); !gg.empty()) {
+  if (!own_gguf.empty()) {
+    w_.plan_gguf(*ckpt_, nullptr, dev_weights_, host_weights_, !opt.draft_dir.empty(),
+                 draft_vocab ? &load_tmp_ : nullptr);
+  } else if (const std::string gg = env_path("Q27_GGUF"); !gg.empty()) {
     // (config.json, generation_config.json and the vision tower still come from model_dir)
     gg_ckpt_ = std::make_unique<SafeTensors>(gg);
     Q27_CHECK(gg_ckpt_->gguf(), "Q27_GGUF must name a .gguf file");
-    w_.plan_gguf(*gg_ckpt_, *ckpt_, dev_weights_, host_weights_, !opt.draft_dir.empty(),
+    w_.plan_gguf(*gg_ckpt_, ckpt_.get(), dev_weights_, host_weights_, !opt.draft_dir.empty(),
                  draft_vocab ? &load_tmp_ : nullptr);
   } else {
     w_.plan(*ckpt_, lm_ckpt_.get(), dev_weights_, host_weights_, !opt.draft_dir.empty(),
@@ -58,12 +86,16 @@ Model::Model(const Options& opt) : opt_(opt) {
         n == kLayers ? "all " : "", n);
   }
   if (opt.vision) {
-    Q27_CHECK(ckpt_->config()["image_token_id"].as_int() == kImagePad, "unexpected image_token_id");
     Q27_CHECK(opt.image_tokens > 0 && opt.image_max_pixels >= 4 * 256, "image_tokens / image_max_pixels");
-    // (A checkpoint without the vision tower takes it from the lm_head one, the nvidia checkpoint.)
-    const bool own = ckpt_->has("model.visual.patch_embed.proj.weight");
-    Q27_CHECK(own || lm_ckpt_, "the checkpoint has no vision tower");
-    w_.plan_vision(own ? *ckpt_ : *lm_ckpt_, dev_weights_, host_weights_, vision_mode());
+    if (!own_gguf.empty()) {
+      w_.plan_mmproj(mmproj_file(own_gguf), dev_weights_, host_weights_, vision_mode());
+    } else {
+      Q27_CHECK(ckpt_->config()["image_token_id"].as_int() == kImagePad, "unexpected image_token_id");
+      // (A checkpoint without the vision tower takes it from the lm_head one, the nvidia checkpoint.)
+      const bool own = ckpt_->has("model.visual.patch_embed.proj.weight");
+      Q27_CHECK(own || lm_ckpt_, "the checkpoint has no vision tower");
+      w_.plan_vision(own ? *ckpt_ : *lm_ckpt_, dev_weights_, host_weights_, vision_mode());
+    }
     host_mm_.add("image embeddings", size_t(opt.image_tokens) * kHidden * sizeof(bf16));
   }
 

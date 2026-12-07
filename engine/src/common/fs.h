@@ -15,6 +15,12 @@ inline std::filesystem::path fs_path(const std::string& utf8) {
   return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
 }
 
+// A path in UTF-8 (the inverse of fs_path).
+inline std::string utf8_path(const std::filesystem::path& p) {
+  const std::u8string u = p.u8string();
+  return std::string(u.begin(), u.end());
+}
+
 // A path-valued environment variable in UTF-8; empty when unset.
 inline std::string env_path(const char* name) {
 #ifdef _WIN32

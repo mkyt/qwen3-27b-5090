@@ -80,8 +80,6 @@ def write_gguf(path, kv, tensors):
     path.write_bytes(b"".join(out))
 
 
-TOKENIZER = {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
-             "added_tokens": [{"id": 3, "content": "<|im_end|>"}]}
 KV = {"general.architecture": "qwen35", "qwen35.embedding_length": 5120, "qwen35.block_count": 65,
       "tokenizer.ggml.tokens": ["a", "b", "ab", "<|im_end|>", "[PAD4]"], "tokenizer.ggml.merges": ["a b"],
       "tokenizer.ggml.eos_token_id": 3, "tokenizer.chat_template": "{{ messages[0].content }}|{{ eos_token }}"}
@@ -98,14 +96,59 @@ def test_header_checks(tmp_path):
     assert "not a model the server runs" in ggufmeta.check(dict(kv, **{"general.architecture": "llama"}), tensors)
     assert "split into 2 files" in ggufmeta.check(dict(kv, **{"split.count": 2}), tensors)
     assert ggufmeta.model_type(kv) == "qwen3_5"
-    assert ggufmeta.same_vocabulary(kv, TOKENIZER)
-    assert not ggufmeta.same_vocabulary(dict(kv, **{"tokenizer.ggml.merges": ["b a"]}), TOKENIZER)
-    assert not ggufmeta.same_vocabulary(dict(kv, **{"tokenizer.ggml.tokens": ["a", "b", "ba", "<|im_end|>"]}), TOKENIZER)
     assert ggufmeta.special_tokens(kv) == {"eos_token": "<|im_end|>"}
     with open(f, "rb") as fh:  # (the downloader reads the header through ranged requests: any read(n))
         assert ggufmeta.read_header(fh.read)[0] == kv
     with pytest.raises(ValueError, match="truncated"):
         ggufmeta.read_header(__import__("io").BytesIO(f.read_bytes()[:100]).read)
+
+
+def qwen_vocabulary():
+    """tokenizer.ggml.* of a vocabulary shaped as Qwen's: 248,044 normal tokens, the added ones at their ids, padding."""
+    tokens = [f"t{i}" for i in range(248044)] + [f"<|x{i}|>" for i in range(248044, 248077)]
+    for i, t in ggufmeta.QWEN_TOKENS.items():
+        tokens[i] = t
+    types = [1] * 248044 + [3] * 33 + [5] * (248320 - 248077)
+    tokens += [f"[PAD{i}]" for i in range(248077, 248320)]
+    return {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "qwen35", "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": [], "tokenizer.ggml.eos_token_id": 248046,
+            "tokenizer.chat_template": "{{ messages[0].content }}|{{ eos_token }}"}
+
+
+def test_vocabulary_problem():
+    kv = qwen_vocabulary()
+    assert ggufmeta.vocabulary_problem(kv) is None
+    tokens = list(kv["tokenizer.ggml.tokens"])
+    tokens[248056], tokens[248057] = tokens[248057], tokens[248056]
+    assert "248056: <|image_pad|>" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.ggml.tokens": tokens}))
+    assert "248043 of them normal" in ggufmeta.vocabulary_problem(
+        dict(kv, **{"tokenizer.ggml.token_type": [3] + kv["tokenizer.ggml.token_type"][1:]}))
+    assert "no chat template" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.chat_template": ""}))
+    assert "not a Qwen vocabulary" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.ggml.pre": "llama-bpe"}))
+
+
+def test_qwen35_gguf_model_dir(tmp_path, monkeypatch):
+    # A GGUF of Qwen3.8-27B needs no other checkpoint: the server's directory is made from its header, its
+    # config.json names the GGUF for the engine, and the downloader takes the repository's mmproj along.
+    import launch
+
+    hub = tmp_path / "hub"
+    commit = "e" * 40
+    snap = hub / "models--org--m-GGUF" / "snapshots" / commit
+    snap.mkdir(parents=True)
+    write_gguf(snap / "m-Q4_K_M.gguf", dict(KV, **qwen_vocabulary()), {"blk.0.ffn_down.weight": (12, (5120, 17408))})
+    (hub / "models--org--m-GGUF" / "refs").mkdir()
+    (hub / "models--org--m-GGUF" / "refs" / "main").write_text(commit)
+    monkeypatch.setattr(paths, "HF_HUB", hub)
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    w = "org/m-GGUF:Q4_K_M"
+    d = paths.engine_target(w)
+    assert d.parent == tmp_path / "qjet" / "gguf" and paths.model_type(w) == "qwen3_5" and not launch.is_qwen4(w)
+    cfg = json.loads((d / "config.json").read_text())
+    assert cfg["model_type"] == "qwen3_5" and cfg["gguf"] == str(snap / "m-Q4_K_M.gguf")
+    assert json.loads((d / "generation_config.json").read_text())["eos_token_id"] == [248046, 248044]
+    assert launch.gguf_check(w) is None and launch.model_dir(w) == d
+    assert ggufmeta.companions(UNSLOTH, "Qwen3.8-27B-UD-Q4_K_XL.gguf", mtp=False) == ["mmproj-F16.gguf"]
 
 
 QWEN4_KV = {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": 2048, "qwen4exp.block_count": 41,
@@ -160,6 +203,7 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     (hub / "models--org--q4-GGUF" / "refs" / "main").write_text(commit)
     monkeypatch.setattr(paths, "HF_HUB", hub)
     monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    monkeypatch.setattr(ggufmeta, "vocabulary_problem", lambda kv: None)  # (a toy vocabulary: test_vocabulary_problem)
     w = "org/q4-GGUF:Q4"
     gg = snap / "Q4" / "q4-Q4-00001-of-00002.gguf"
     assert paths.gguf_path(w) == gg and paths.model_type(w) == "qwen4_moe" and launch.is_qwen4(w)
@@ -225,19 +269,22 @@ def test_tokenizer_takes_the_gguf_template(tmp_path):
 
 
 def test_the_tested_gguf():
-    # The pinned UD-Q4_K_XL: the server takes it, with unsloth's template (it merges system messages).
+    # The pinned UD-Q4_K_XL: the server takes it alone, with unsloth's template (it merges system messages).
     import launch
-    from tokenizer import Tokenizer
+    from tokenizer import Tokenizer, fingerprint
 
     try:
         gg = paths.gguf_path(paths.GGUF_TESTED)
         own = launch.model_dir(paths.GGUF_TESTED)
     except FileNotFoundError as e:
         pytest.skip(str(e))
-    assert gg.name == "Qwen3.8-27B-UD-Q4_K_XL.gguf" and own == paths.engine_target("gdnfp4")
+    assert gg.name == "Qwen3.8-27B-UD-Q4_K_XL.gguf" and json.loads((own / "config.json").read_text())["gguf"] == str(gg)
     assert launch.gguf_check(paths.GGUF_TESTED) is None and launch.template_of(paths.GGUF_TESTED) == gg
-    cfg_eos = json.loads((own / "generation_config.json").read_text())["eos_token_id"]
+    assert json.loads((own / "generation_config.json").read_text())["eos_token_id"] == [248046, 248044]
     tok = Tokenizer(own, template=gg)
     msgs = [{"role": "system", "content": "a"}, {"role": "system", "content": "b"}, {"role": "user", "content": "c"}]
     assert "a\nb" in tok.render(msgs)
-    assert ggufmeta.header(gg)[0]["tokenizer.ggml.eos_token_id"] in cfg_eos
+    try:  # (the same tokenizer as the original checkpoint's)
+        assert fingerprint(own) == fingerprint(paths.engine_target("gdnfp4"))
+    except FileNotFoundError:
+        pass

@@ -55,12 +55,16 @@ class Weights {
   // matrices: BF16 in dev (kDevice), BF16 in host (kHost), or e4m3 + row scales in dev quantized at load
   // (kFp8); the small tensors in dev.
   void plan_vision(const SafeTensors& ckpt, Pool& dev, Pool& host, VisionMode mode);
+  // The vision tower of an mmproj GGUF (common/mmproj.h, with a GGUF of the model) in the same places: one region
+  // in dev and (kHost) one in host, read by load(). Checks the file's header here.
+  void plan_mmproj(const std::string& path, Pool& dev, Pool& host, VisionMode mode);
   // The text model from a GGUF file (llama.cpp's Qwen3.5 export, Phase G): the block-quantized linears tiled on the
   // device as they are (LinearGg), the value-head order of the GDN tensors undone (ssm_out: its activation is
   // permuted instead, LinearGg::vtiled), the small tensors as BF16 (ssm_alpha / ssm_beta decoded and rounded), the
-  // embedding table decoded to BF16 in pinned host memory. cfg: the HF config.json the GGUF must match.
+  // embedding table decoded to BF16 in pinned host memory. cfg: an HF config.json the GGUF must match too (Q27_GGUF
+  // with a model directory), or null.
   // fp4_head / head_pool as plan's: an NVFP4 copy of the lm_head for the draft model, made at load from its blocks.
-  void plan_gguf(const SafeTensors& gg, const SafeTensors& cfg, Pool& dev, Pool& host, bool fp4_head = false,
+  void plan_gguf(const SafeTensors& gg, const SafeTensors* cfg, Pool& dev, Pool& host, bool fp4_head = false,
                  Pool* head_pool = nullptr);
   bool gguf = false;
   LinearGg lm_head_g;  // (gguf)
@@ -99,6 +103,13 @@ class Weights {
     int gg_fx = 0;    // F32: 1 x - 1 (a zero-centred norm stored as 1 + w), 2 log(-x) (ssm_a = -exp(A_log))
   };
   std::vector<Job> jobs_;
+  struct MmprojJob {  // (plan_mmproj)
+    std::string path;
+    VisionMode mode;
+    Pool *dev = nullptr, *host = nullptr;
+    size_t dev_off = 0, host_off = 0;
+  };
+  std::vector<MmprojJob> mmproj_;
   struct ScalarJob {
     const SafeTensors* src;
     std::string name;

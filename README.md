@@ -355,8 +355,8 @@ weights (KV pool 393,920 tokens) and 289–291 / 1,299–1,310 tok/s (one / eigh
 the same build).
 
 A GGUF goes the same way, named as llama.cpp's `-hf` names it ([GGUF files](docs/configuration.md#gguf-files)): the
-script downloads the one file, with gdnfp4 for the tokenizer and the vision tower, after checking its header (the
-model, block types the engine runs, the vocabulary); the server renders prompts with the GGUF's chat template.
+script downloads the one file and its mmproj GGUF (the vision tower), after checking its header (the model, block
+types the engine runs, the vocabulary); the tokenizer and chat template come from the GGUF itself.
 
 ```bash
 python3 scripts/download_weights.py --weights unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL

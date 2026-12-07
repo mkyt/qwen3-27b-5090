@@ -103,10 +103,10 @@ def cmd_engine(args, tok, proc):
 
     from q27lib import Engine
     from qwen27b.vision import image_token_ids
-    from qwen27b.weights import TARGET, snapshot
+    from qwen27b.weights import engine_target
 
     os.environ.setdefault("VISION", "bf16")
-    eng = Engine(snapshot(*TARGET), max_tokens=8192, kv_dtype=args.kv_dtype, prefill_chunk=args.prefill_chunk)
+    eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype, prefill_chunk=args.prefill_chunk)
     with gzip.open(args.out, "wt") as f:
         for name in args.cases:
             ids, spans, pv, grid = build(name, tok, proc)
@@ -148,11 +148,11 @@ def cmd_spec(args, tok, proc):
 
     from q27lib import Engine
     from qwen27b.vision import image_token_ids
-    from qwen27b.weights import TARGET, draft_snapshot, snapshot
+    from qwen27b.weights import draft_snapshot, engine_target
 
     os.environ.setdefault("VISION", "bf16")
     os.environ["QJET_SKINNY_EXACT"] = "1"  # (verify-sized GEMMs with the decode summation order, as bench_spec.py)
-    eng = Engine(snapshot(*TARGET), max_tokens=8192, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
+    eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     ok = True
     for name in args.cases:
         ids, spans, pv, grid = build(name, tok, proc)
@@ -191,10 +191,10 @@ def cmd_bench(args, tok, proc):
     import numpy as np
 
     from q27lib import Engine
-    from qwen27b.weights import TARGET, snapshot
+    from qwen27b.weights import engine_target
 
     os.environ.setdefault("VISION", "bf16")
-    eng = Engine(snapshot(*TARGET), max_tokens=8192, kv_dtype=args.kv_dtype)
+    eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype)
     rng = np.random.default_rng(0)
     rows = []
     for side in (256, 512, 1024, 1536, 2048):  # square images, side x side pixels
@@ -225,6 +225,8 @@ def main():
     ap.add_argument("--tokens", type=int, default=32, help="greedy tokens to generate")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--draft", choices=["dspine", "dflash2"], help="draft model (default $SPEC, else dspine as the server)")
+    ap.add_argument("--weights", default="nvidia",
+                    help="engine / spec / bench: the target's weights (a profile, a repository or a GGUF, as WEIGHTS)")
     ap.add_argument("--kv-dtype", default="fp8")
     ap.add_argument("--prefill-chunk", type=int, default=2048, help="engine: prefill chunk (chunks cut images)")
     ap.add_argument("--engine-embeds", action="store_true",

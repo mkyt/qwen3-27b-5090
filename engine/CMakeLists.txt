@@ -49,6 +49,7 @@ add_library(qjet_common OBJECT
   src/third_party/libwebm/mkvparser/mkvparser.cc
   src/common/video_nvdec.cu
   src/common/vision.cu
+  src/common/mmproj.cc
   src/common/capi.cc
 )
 target_include_directories(qjet_common PRIVATE src/common src/third_party src/third_party/libwebm)

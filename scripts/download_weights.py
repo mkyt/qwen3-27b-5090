@@ -13,11 +13,12 @@ after 20 GB; the check needs the engine library (QJET_LIB), and is skipped witho
 
 A GGUF is named as llama.cpp's -hf names it: ORG/NAME[@REVISION]:QUANT (ORG/NAME alone, for a repository of GGUF files:
 Q4_K_M, or its only model file). Before a download its header (a few MB) is checked, and says which model it is:
-  - Qwen3.8-27B's text model (llama.cpp's qwen35): one file, with gdnfp4 (config.json, the tokenizer and the vision
-    tower the server takes with a GGUF) and the draft of SPEC; block types the engine runs, and the model's vocabulary.
+  - Qwen3.8-27B (llama.cpp's qwen35): one file, the repository's mmproj GGUF (the vision tower; not with VISION=off)
+    and the draft of SPEC; block types the engine runs.
   - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table, IQ4_NL), the repository's mmproj GGUF
-    (the vision tower; not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D, and the
-    DFlash 2 drafter (paths.QWEN4_DFLASH2) unless SPEC=none. The tokenizer comes from the GGUF.
+    (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D, and the DFlash 2 drafter
+    (paths.QWEN4_DFLASH2) unless SPEC=none.
+Either way the tokenizer, the chat template and the end-of-turn tokens come from the GGUF (Qwen's vocabulary).
 
 huggingface_hub under WSL with a 9p mount of a Windows drive leaves links (LX symlinks) that Windows programs cannot
 read. --fix-links, on Windows, replaces the links of the model's repositories with hard links to the same
@@ -154,19 +155,9 @@ def gguf_header(repo, rev, path, local):
 
 
 def check_gguf(kv, tensors):
-    """None if the server runs a GGUF file of Qwen3.8-27B with this header, else why not."""
-    why = ggufmeta.check(kv, tensors)
-    if why:
-        return why
-    try:  # (the server's tokenizer: gdnfp4's)
-        tok = json.loads((paths.snapshot(*paths.GDNFP4) / "tokenizer.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        tok = json.loads(get(f"{HF}/{paths.GDNFP4[0]}/resolve/{paths.GDNFP4[1]}/tokenizer.json"))
-    if not ggufmeta.same_vocabulary(kv, tok):
-        return "another vocabulary than Qwen3.8-27B's (tokenizer.ggml.tokens / merges)"
-    if not kv.get("tokenizer.chat_template"):
-        print("  the GGUF has no chat template: the server will use gdnfp4's", flush=True)
-    return None
+    """None if the server runs a GGUF file with this header (the model, block types, a Qwen vocabulary and chat
+    template), else why not."""
+    return ggufmeta.check(kv, tensors) or ggufmeta.vocabulary_problem(kv)
 
 
 class Progress:
@@ -314,10 +305,8 @@ def main():
         if model == "qwen4_moe":
             if main and not args.no_draft:
                 add((*paths.QWEN4_DFLASH2, None, None))
-        else:
-            add((*paths.GDNFP4, None, None))
-            if main and not args.no_draft:
-                add(draft27)
+        elif main and not args.no_draft:
+            add(draft27)
 
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         spec = ggufmeta.parse(w)
@@ -371,15 +360,14 @@ def main():
                 sys.exit(f"{repo}@{commit[:7]}: {e}")
             model = ggufmeta.model_type(kv)
             wanted = ggufmeta.parts(only)
-            if model == "qwen4_moe":
-                wanted += ggufmeta.companions(names, only, mmproj=vision, mtp=mtp)
+            wanted += ggufmeta.companions(names, only, mmproj=vision, mtp=mtp and model == "qwen4_moe")
             needs(model, main)
             missing_names = [p for p in wanted if p not in names]
             if missing_names:
                 sys.exit(f"{repo}@{commit[:7]}: {', '.join(missing_names)} not in the repository")
             listing = [f for f in listing if f[0] in wanted]
             if not args.no_check:
-                why = check_gguf(kv, tensors) if model != "qwen4_moe" else ggufmeta.check(kv, tensors)
+                why = check_gguf(kv, tensors)
                 if not why and model == "qwen4_moe":
                     table = wanted[1]
                     why = ggufmeta.check_table(gguf_header(repo, commit, table, snap / table)[1])

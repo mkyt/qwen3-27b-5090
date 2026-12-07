@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "common.h"
+#include "mmproj.h"
 #include "prefetch.h"
 
 namespace q27 {
@@ -437,13 +438,15 @@ void Weights::gg_linear(const SafeTensors& gg, const std::string& name, Pool& de
   gg_job(gg, name, dev, reinterpret_cast<const void**>(&l.w), 1, v0);
 }
 
-void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors& ckpt, Pool& dev, Pool& host, bool fp4_head,
+void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors* ckpt, Pool& dev, Pool& host, bool fp4_head,
                         Pool* head_pool) {
   using namespace dims;
-  const Json& cfg = ckpt.config().has("text_config") ? ckpt.config()["text_config"] : ckpt.config();
-  Q27_CHECK(cfg["hidden_size"].as_int() == kHidden && cfg["num_hidden_layers"].as_int() == kLayers &&
-                cfg["vocab_size"].as_int() == kVocab && cfg["intermediate_size"].as_int() == kInter,
-            "config.json does not match the dimensions this runtime is built for");
+  if (ckpt) {
+    const Json& cfg = ckpt->config().has("text_config") ? ckpt->config()["text_config"] : ckpt->config();
+    Q27_CHECK(cfg["hidden_size"].as_int() == kHidden && cfg["num_hidden_layers"].as_int() == kLayers &&
+                  cfg["vocab_size"].as_int() == kVocab && cfg["intermediate_size"].as_int() == kInter,
+              "config.json does not match the dimensions this runtime is built for");
+  }
   const Json& m = gg.gguf_meta();
   Q27_CHECK(m.has("general.architecture") && m["general.architecture"].as_str() == "qwen35" &&
                 m.has("qwen35.embedding_length") && m["qwen35.embedding_length"].as_int() == kHidden &&
@@ -660,6 +663,16 @@ void Weights::plan_vision(const SafeTensors& ckpt, Pool& dev, Pool& host, Vision
   mat("merger.linear_fc2.weight", V.fc2), bf("merger.linear_fc2.bias", &V.fc2_b);
 }
 
+void Weights::plan_mmproj(const std::string& path, Pool& dev, Pool& host, VisionMode mode) {
+  mmproj_check(path, dims::kHidden);
+  const MmprojBytes b = mmproj_bytes(dims::kHidden, mode);
+  MmprojJob j{path, mode, &dev, b.host ? &host : nullptr};
+  j.dev_off = dev.add("vision tower (mmproj)", b.dev);
+  if (b.host) j.host_off = host.add("vision tower matrices", b.host);
+  mmproj_.push_back(j);
+  log("vision tower: %s", path.c_str());
+}
+
 void Weights::load(cudaStream_t s) {
   auto t0 = std::chrono::steady_clock::now();
   for (auto& [dst, loc] : ptrs_) *dst = loc.first->at<void>(loc.second);
@@ -859,6 +872,12 @@ void Weights::load(cudaStream_t s) {
   for (int i = 0; i < 2; i++) {
     cudaEventDestroy(done[i]);
     if (stage[i]) cudaFreeHost(stage[i]);
+  }
+  for (const MmprojJob& m : mmproj_) {
+    load_mmproj(m.path, dims::kHidden, m.mode, m.dev->at<void>(m.dev_off), m.host ? m.host->at<void>(m.host_off) : nullptr,
+                vision, s);
+    const MmprojBytes b = mmproj_bytes(dims::kHidden, m.mode);
+    total += b.dev + b.host;
   }
   double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   log("loaded %.2f GB of weights in %.1f s (%.2f GB/s)", total / 1e9, sec, total / 1e9 / sec);
