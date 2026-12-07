@@ -42,6 +42,8 @@ constexpr int kQg = 2 * M::kHeads * M::kHeadDim;               // 8192: q | gate
 constexpr int kKv = M::kKvHeads * M::kHeadDim;                 // 512
 constexpr int kQkv = kQg + 2 * kKv;                            // 9216: q | gate, k, v (one GEMM)
 constexpr int kRouter = M::kExperts + 1;                       // 257: the router | the shared expert's gate
+constexpr int kRouterPad = 264;                                 // (rows a multiple of 8 for gemm_bf16)
+constexpr int kTcRows = 16;  // prefill rows above which the PLE projections and the router run on tensor cores
 constexpr size_t kStage = size_t(64) << 20;
 constexpr int kGgmlF32 = 0, kGgmlF16 = 1, kGgmlBf16 = 30;
 
@@ -221,8 +223,9 @@ const float* Qwen4Model::load_f32(const SafeTensors& f, const std::string& name,
   return d;
 }
 
-// F32 tensors one after the other (expect: the total number of values).
-const float* Qwen4Model::load_f32_cat(const SafeTensors& f, const std::vector<std::string>& names, int64_t expect) {
+// The router | the shared expert's gate (F32) as BF16 [kRouterPad][kD] (rows past kRouter zero). (PM-21: the same
+// quality-gate KL as F32 against llama.cpp; half the bytes a decode step reads, and tensor cores in prefill.)
+const bf16* Qwen4Model::load_router(const SafeTensors& f, const std::vector<std::string>& names) {
   std::vector<float> all;
   for (const auto& n : names) {
     const TensorInfo& info = f.info(n);
@@ -231,9 +234,11 @@ const float* Qwen4Model::load_f32_cat(const SafeTensors& f, const std::vector<st
     all.resize(at + size_t(info.nbytes / 4));
     f.read(n, all.data() + at);
   }
-  Q27_CHECK(int64_t(all.size()) == expect, names[0] + ": unexpected size");
-  float* d = dalloc_t<float>(all.size());
-  Q27_CUDA(cudaMemcpy(d, all.data(), all.size() * 4, cudaMemcpyHostToDevice));
+  Q27_CHECK(int64_t(all.size()) == int64_t(kRouter) * kD, names[0] + ": unexpected size");
+  std::vector<bf16> v(size_t(kRouterPad) * kD, __float2bfloat16_rn(0.f));
+  for (size_t i = 0; i < all.size(); i++) v[i] = __float2bfloat16_rn(all[i]);
+  bf16* d = dalloc_t<bf16>(v.size());
+  Q27_CUDA(cudaMemcpy(d, v.data(), v.size() * 2, cudaMemcpyHostToDevice));
   return d;
 }
 
@@ -468,7 +473,7 @@ void Qwen4Model::load_layer(const SafeTensors& f, int i, Layer& L) {
                     L.ssm_out.in == M::kVHeads * M::kVDim,
                 b + ": unexpected GDN shapes");
     }
-    L.router = load_f32_cat(f, {b + "ffn_gate_inp.weight", b + "ffn_gate_inp_shexp.weight"}, int64_t(kRouter) * kD);
+    L.router = load_router(f, {b + "ffn_gate_inp.weight", b + "ffn_gate_inp_shexp.weight"});
     load_linear(f, b + "ffn_gate_exps.weight", L.gate_e);
     load_linear(f, b + "ffn_up_exps.weight", L.up_e);
     load_linear(f, b + "ffn_down_exps.weight", L.down_e);
@@ -593,6 +598,8 @@ void Qwen4Model::alloc_buffers() {
 
   prow_ = dalloc_t<int32_t>(size_t(C) * M::kPleHeads);
   pemb_ = dalloc_t<float>(size_t(C) * kD);
+  xbf_ = dalloc_t<bf16>(size_t(C) * kD);
+  rtmp_ = dalloc_t<float>(size_t(C) * kRouterPad);
   pkey_ = dalloc_t<float>(size_t(C) * kHD);
   pval_ = dalloc_t<float>(size_t(C) * kD);
   pscore_ = dalloc_t<float>(size_t(C) * M::kHc);
@@ -768,8 +775,14 @@ void Qwen4Model::ple_fetch(int T) {
 void Qwen4Model::ple(const Layer& L, int T) {
   join();  // (ple_fetch)
   // (a batched verify: gemv, every row as a single step's)
-  qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
-  qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+  if (T > kTcRows && !lanes_on_) {  // (prefill: x as BF16 on tensor cores)
+    qw4::to_bf16(pemb_, kD, T, kD, xbf_, s_);
+    gemm_bf16(T, kHD, kD, xbf_, L.ple_key, 1.f, nullptr, 0.f, pkey_, s_);
+    gemm_bf16(T, kD, kD, xbf_, L.ple_value, 1.f, nullptr, 0.f, pval_, s_);
+  } else {
+    qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+    qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+  }
   float* keyn = xn_;
   float* query = conv_;
   qw4::rms_rows(pkey_, kD, T * M::kHc, kD, L.ple_nk, M::kHc, M::kEps, keyn, s_);
@@ -869,7 +882,13 @@ void Qwen4Model::moe(const Layer& L, int T) {
     gg_moe_down(L.sh_down.type, T, kD, M::kSharedInter, shq_, shds_, zeros_, L.sh_down.w, sh_, s2_);
   }
   // router | shared gate (a batched verify: gemv, every row as a single step's)
-  qw4::linear_f32w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+  if (T > kTcRows && !lanes_on_) {  // (prefill: x as BF16 on tensor cores)
+    qw4::to_bf16(x_, kD, T, kD, xbf_, s_);
+    gemm_bf16(T, kRouterPad, kD, xbf_, L.router, 1.f, nullptr, 0.f, rtmp_, s_);
+    Q27_CUDA(cudaMemcpy2DAsync(rlog_, kRouter * 4, rtmp_, kRouterPad * 4, kRouter * 4, T, cudaMemcpyDeviceToDevice, s_));
+  } else {
+    qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+  }
   qw4::moe_route(rlog_, kRouter, T, eids_, ew_, s_);
   if (!vec) {
     mm(L.sh_gu, T, shg_);

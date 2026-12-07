@@ -197,7 +197,7 @@ class Qwen4Model {
     const float *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *idx_k_norm = nullptr;
     const bf16 *idx_q = nullptr, *idx_k = nullptr;
     // MoE
-    const float* router = nullptr;  // [257][2048]: ffn_gate_inp | ffn_gate_inp_shexp
+    const bf16* router = nullptr;  // [264][2048]: ffn_gate_inp | ffn_gate_inp_shexp (F32 in the GGUF), rows past 257 zero
     LinearGg gate_e, up_e, down_e;  // all experts: [256 * out][in]
     LinearGg sh_gu, sh_down;  // sh_gu: gate | up
     // PLE (layer kPleLayer)
@@ -230,7 +230,7 @@ class Qwen4Model {
   void load_linear_cat(const SafeTensors& f, const std::vector<std::string>& names, LinearGg& l, int pad_rows = 0);
   void tile_rows(const SafeTensors& f, const std::string& name, int64_t rows, int64_t cols, int64_t rb, GgType type,
                  int64_t alloc_rows, uint8_t* dst);
-  const float* load_f32_cat(const SafeTensors& f, const std::vector<std::string>& names, int64_t expect);
+  const bf16* load_router(const SafeTensors& f, const std::vector<std::string>& names);
   const float* load_f32(const SafeTensors& f, const std::string& name, int64_t expect);
   const bf16* load_bf16(const SafeTensors& f, const std::string& name, int64_t expect);
   void load_table(const SafeTensors& f);
@@ -576,6 +576,10 @@ class Qwen4Model {
   // PLE
   int32_t* prow_ = nullptr;
   float *pemb_ = nullptr, *pkey_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr;
+  // Prefill GEMMs of fp32 activations on tensor cores (the PLE projections, the router): x as BF16, the router's
+  // output [C][264]
+  bf16* xbf_ = nullptr;
+  float* rtmp_ = nullptr;
   // Output
   static constexpr int kLogitRows = 128;
   float* logits_ = nullptr;

@@ -19,13 +19,14 @@ void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int w
 void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s);
 // Images: rows t with ids[t] >= V get out[t][:K] = mm[ids[t] - V][:K] (BF16, a UVA pointer to pinned host memory).
 void mm_rows(const bf16* mm, const int32_t* ids, int n, int V, int K, float* out, cudaStream_t s);
-// y[t][n] = x[t][k] . w[n][k] in fp32 for BF16 / F32 weights, x rows ldx apart (a multiple of 4), K a multiple of 16.
+// y[t][n] = x[t][k] . w[n][k] in fp32 for BF16 weights, x rows ldx apart (a multiple of 4), K a multiple of 16.
 // ws: the K splits' partials (ws_bytes bound the splits; 0: no split). The result depends on (T, N, K, ws_bytes),
 // except up to 16 tokens or with gemv (K a multiple of 1024): every row then as one token's (a batched step's rows).
 void linear_bf16w(const float* x, int64_t ldx, const bf16* w, int T, int N, int K, float* y, float* ws,
                   size_t ws_bytes, cudaStream_t s, bool gemv = false);
-void linear_f32w(const float* x, int64_t ldx, const float* w, int T, int N, int K, float* y, float* ws,
-                 size_t ws_bytes, cudaStream_t s, bool gemv = false);
+
+// out [T][K] = BF16 of x (rows ldx apart; K and ldx multiples of 4).
+void to_bf16(const float* x, int64_t ldx, int T, int K, bf16* out, cudaStream_t s);
 
 // Greedy: the top-1 id of logits [V] and its log-prob (logsoftmax_topk's for k = 1). ws: 2048 floats.
 void top1_logsoftmax(const float* logits, int V, int32_t* id, float* logp, float* ws, cudaStream_t s);
