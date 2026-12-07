@@ -147,9 +147,12 @@ class Qwen4Model {
   void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
   void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);
   int last_lane_block(int z) const { return z >= 0 && z < int(lane_last_.size()) ? lane_last_[z].k : 0; }
-  // Continues the sequence held when it is a prefix of ids (shorter than ids, every token committed), else resumes the
-  // checkpoint (see checkpoint below) of the longest such prefix: returns its length; else resets and returns 0.
-  int prefix_begin(const int32_t* ids, int n);
+  // Prefix cache (seqs.cc): continues the sequence held when it is a prefix of ids (shorter than ids, every token
+  // committed), else restores the checkpoint (see checkpoint below) of the longest such prefix: returns its length;
+  // else resets and returns 0. The prefill of ids[cached..n) that follows (prefill, forward_topk, sample_next,
+  // spec_begin) ends its chunks at the positions at[0..nat) in (cached, n) and at the last few multiples of
+  // CHECKPOINT_INTERVAL (rounded down to 64) and saves a checkpoint at each.
+  int prefix_begin(const int32_t* ids, int n, const int32_t* at = nullptr, int nat = 0);
   // Images and videos (vision.cc): the vision tower of the mmproj GGUF (QJET_MMPROJ, else mmproj*.gguf next to the
   // model GGUF or in its parent directory), VISION off / bf16 / host / fp8 (as Qwen3.8-27B's), IMAGE_MAX_PIXELS,
   // IMAGE_TOKENS. The prompt holds each image as a run of gh * gw ids >= kVocab (any values: the frontend derives them
@@ -171,10 +174,12 @@ class Qwen4Model {
   // moves it to a free area (returned; the engine then has no sequence, as after reset); seq_unpark(a) drops the
   // running sequence and resumes the one in area a; seq_swap(a) exchanges them; seq_drop(a) gives a parked
   // sequence's pages back.
-  // checkpoint: the running sequence (when every token is committed) is also kept in a free area (a checkpoint, the
-  // pages shared until it writes again; reset hands them to the checkpoint); seq_suspend(a): the sequence parked in a
-  // becomes a checkpoint. prefix_begin resumes the checkpoint of the longest prefix of its prompt (taking it).
-  // Checkpoints are evicted (least recently saved first) when the pool is out of pages or a sequence parks.
+  // Checkpoints (the prefix cache): a sequence's tokens, its KV pages (shared: the pool's pages are reference counted)
+  // and its state outside the KV (seq_regions) in a slot of pinned host memory (STATE_HOST_CACHE GiB of slots,
+  // allocated as needed or by cache_grow; 0: no checkpoints). checkpoint() saves the running sequence (when every token
+  // is committed), seq_suspend(a) the sequence parked in a (and drops it); prefix_begin restores one, sharing its
+  // pages but the last ones the restored sequence writes (copied). Evicted least recently used first, when the pool is
+  // out of pages or no slot is free.
   int park_slots() const { return int(areas_.size()); }
   int seq_park();
   void seq_unpark(int a);
@@ -182,6 +187,7 @@ class Qwen4Model {
   void seq_drop(int a);
   void seq_suspend(int a);
   void checkpoint();
+  int cache_grow(int n);  // allocates up to n more slots; returns how many (0: all are)
   // For the server's stats (the C API's q27_cache_stats / q27_memory_report / q27_device_memory).
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
@@ -489,6 +495,7 @@ class Qwen4Model {
     std::vector<int32_t> hist;
     std::vector<int> pt;
     std::vector<MmSpan> spans;
+    std::vector<int32_t> plan;  // (the checkpoints its prefill still has to save)
     int mtp_cell = 0, mtp_rows = 0;
     bool mtp_keep = true;
     Sampling smp;
@@ -498,18 +505,26 @@ class Qwen4Model {
     uint64_t spec_seed = 0, spec_ctr = 0;
     Logprobs lp_last{};
   };
-  enum AreaKind { kFree, kParked, kCkpt };
+  enum AreaKind { kFree, kParked };
   struct Area {
     AreaKind kind = kFree;
-    bool shares = false;  // a checkpoint of the running sequence: its pages are the running sequence's too
-    uint64_t stamp = 0;   // (a checkpoint's: eviction order)
     char* dev = nullptr;  // area_bytes_: seq_regions' bytes one after the other
     SeqHost h;
   };
   std::vector<Area> areas_;
   size_t area_bytes_ = 0;
-  int shared_ = -1;  // the area of the checkpoint sharing the running sequence's pages (reset hands them over)
-  uint64_t stamp_ = 0;
+  struct Ckpt {
+    SeqHost h;             // h.hist: its tokens; h.pt: its pages (ceil(pos / kPageTokens), a reference each)
+    int slot = -1;         // slot_mem_[slot]: its seq_regions as an area holds them
+    uint64_t last_use = 0;
+  };
+  std::vector<Ckpt> ckpts_;
+  std::vector<char*> slot_mem_;  // pinned [area_bytes_] each, allocated as needed (null: not yet)
+  std::vector<bool> slot_used_;
+  uint64_t use_clock_ = 0;
+  std::vector<int32_t> plan_;    // checkpoint positions of the running prefill (ascending)
+  int ckpt_interval_ = 8192;     // CHECKPOINT_INTERVAL
+  std::vector<uint16_t> page_refs_;  // per pool page: the sequences, parked sequences and checkpoints holding it
   std::vector<Region> seq_regions() const;
   void alloc_areas();  // (alloc_context: before the KV is fitted to the free memory)
   void seq_exchange(SeqHost& h);
@@ -518,13 +533,14 @@ class Qwen4Model {
   Area& parked(int a);
   void area_copy(Area& A, bool to_area);  // the running sequence's device state -> A (or back)
   void area_free(Area& A, bool pages);     // (pages: its pages back to the pool)
-  void area_resume(Area& A);
-  void unshare();
-  bool evict_one();
-  int take_area();  // a free area (a checkpoint evicted if needed), -1: none
-  int ckpt_match(const int32_t* ids, int n) const;
+  bool evict_one();  // the least recently used checkpoint; false: none
+  int take_area();   // a free area, -1: none
+  void save_ckpt(const char* area, const SeqHost& h);  // the state in `area` (null: the running sequence's)
+  void restore_ckpt(Ckpt& c);
   int ckpt_pages() const;  // pages only checkpoints hold
-  int ckpt_count() const;
+  int ckpt_count() const { return int(ckpts_.size()); }
+  int prefill_cut(int T, bool last) const;  // a chunk's length from pos_ (T at most): up to the next planned checkpoint
+  void prefill_done();                     // after a prefill chunk: the planned checkpoint at pos_, if any
   void mtp_trim();  // the MTP's kept rows of a prompt chunk but its last one run now (at most kSpecMax kept)
   // The paged KV: the attention layers' (and the MTP's) K / V, indexer keys and pooled groups live in a pool of
   // pool_pages_ pages of qw4::kPageTokens cells; the running sequence's page table pt_ (a page per kPageTokens
@@ -533,6 +549,10 @@ class Qwen4Model {
   // pool is out of pages); release_pages: the running sequence's pages back to the pool.
   void ensure_pages(int end);
   void release_pages();
+  int page_alloc();  // a free page (checkpoints evicted if needed; KvFull: none), one reference
+  void page_ref(int p) { page_refs_[p]++; }
+  void page_unref(int p);
+  void page_copy(int dst, int src);  // every layer's cells of page src -> page dst
   int pool_pages_ = 0;
   std::vector<int> free_pages_;  // (a stack)
   std::vector<int> pt_;

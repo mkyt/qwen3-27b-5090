@@ -152,10 +152,10 @@ scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
   so the full 262K context fits next to the weights with four requests, the vision tower and the drafter.
 - **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
   (`QWEN4_SPEC=mtp:2`: the model's own MTP layer, better on prose), batched across requests like Qwen3.8-27B's.
-- **What it does not do as well.** Its prefix cache continues a conversation from the previous request (one agent:
-  0.67 s to the first token of a later turn, against 0.21 s) but keeps no checkpoints inside a prompt, so a new
-  question on a long document is prefilled again (4.9 s at 73K, against 0.17 s), and four agents at once reuse
-  little of each other's turns (4.5 s, against 0.24 s). The model is weaker than Qwen3.8-27B at parallel tool calls
+- **The same prefix cache** as Qwen3.8-27B's, with checkpoints inside a prompt (the end of the system prompt, of a
+  document) as well as after each request: a later agent turn starts in 0.52 s (four agents at once: 0.21 s), and a
+  new question on a 73K-token document in 0.10 s instead of 4.8 s.
+- **What it does not do as well.** The model is weaker than Qwen3.8-27B at parallel tool calls
   (BFCL 81.5% against 90.1%, the same as llama.cpp's 80.8% on the same file) and a little at Japanese
   ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
 
@@ -240,6 +240,10 @@ docker compose up -d serve                  # recreates the container with the n
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](#other-checkpoints).
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** Delete the model's folder `hf/hub/models--<org>--<name>`.
+- **A repository that changes.** A name without `@REVISION` stays at the commit downloaded first, so a newer upload
+  to the repository is never downloaded by itself (unsloth updated the MTP layer of the Qwen4-35B-A3B GGUF on
+  2026-12-07, after these measurements). `--update` on
+  `scripts/download-weights.sh` or `scripts/download_weights.py` moves to the newest commit.
 
 The Windows package downloads the weights of its `WEIGHTS` at the start, with the progress in the tray
 ([Windows (native)](#windows-native)).

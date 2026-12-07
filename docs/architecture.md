@@ -608,10 +608,14 @@ reads grow with the requests: a step of four takes about 2.3 times one request's
 tokens about half of its time is the dense and grouped MoE GEMMs (power-bound at 400 W), the rest the norms and
 hyper-connections, QSA, GDN and the table reads.
 
-**Prefix cache.** A finished request stays whole, KV pages and recurrent state, in a free parking area; a request
-whose prompt extends it (the next turn of a conversation) continues from its end. Unlike Qwen3.8-27B's
-([§9](#9-prefix-cache)), there are no checkpoints inside a prompt, so a prompt that leaves the cached one earlier is
-prefilled from the start.
+**Prefix cache.** As Qwen3.8-27B's ([§9](#9-prefix-cache)): a checkpoint is the sequence's state regions (the
+parking area's layout, 88 MiB: GDN and convolution state, the drafters' rows) copied to a pinned host slot, plus
+references to its KV pages, which are reference-counted and shared with the sequences that resume from it. The
+prefill ends a chunk at each planned position (the server's message boundaries, `CHECKPOINT_INTERVAL` multiples) and
+saves one there; a finished request and a suspended one are saved too. A restore copies only the pages the sequence
+will write: the partial last page, and with MTP the pages from its first pending row on (the MTP writes those cells
+once the next token is known, which differs between sequences). Pages only checkpoints hold count as free for
+admission and are evicted oldest checkpoint first.
 
 **Correctness.** There is no reference recording of the BF16 model; the engine is compared with llama.cpp on the same
 GGUF (next-token distributions of a prefill and of decoding: KL 0.053 and 0.034 with the FP8 KV cache, where

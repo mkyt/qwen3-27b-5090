@@ -134,6 +134,8 @@ Qwen4Model::~Qwen4Model() {
   for (auto& g : lgraphs_)
     if (g.second) cudaGraphExecDestroy(g.second);
   if (table_host_) cudaFreeHost(table_host_);
+  for (char* p : slot_mem_)
+    if (p) cudaFreeHost(p);
   if (h_io_) cudaFreeHost(h_io_);
   if (lp_h_) cudaFreeHost(lp_h_);
   if (mask_host_) cudaFreeHost(mask_host_);
@@ -690,39 +692,64 @@ void Qwen4Model::alloc_context() {
   host_allocs_.push_back(pt_host_);
   free_pages_.clear();
   for (int p = pool_pages_ - 1; p >= 0; p--) free_pages_.push_back(p);  // (page 0 on top: the first one taken)
+  page_refs_.assign(pool_pages_, 0);
   pt_.clear();
 }
 
+int Qwen4Model::page_alloc() {
+  while (free_pages_.empty())
+    if (!evict_one()) throw KvFull("qwen4: the KV pool is out of pages");
+  const int p = free_pages_.back();
+  free_pages_.pop_back();
+  page_refs_[p] = 1;
+  return p;
+}
+
+void Qwen4Model::page_unref(int p) {
+  Q27_CHECK(page_refs_[p] > 0, "qwen4: page reference count below zero");
+  if (--page_refs_[p] == 0) free_pages_.push_back(p);
+}
+
+void Qwen4Model::page_copy(int dst, int src) {
+  constexpr size_t P = qw4::kPageTokens;
+  const size_t kb = M::kKvHeads * kv_row_bytes<M>(kv_type_, true), vb = M::kKvHeads * kv_row_bytes<M>(kv_type_, false),
+               rb = M::kIdxDim * qw4::idx_raw_bytes(idx_type_), pb = M::kIdxDim * qw4::idx_pooled_bytes(idx_type_);
+  auto cp = [&](void* base, size_t bytes) {  // (bytes: one page's)
+    char* b = static_cast<char*>(base);
+    Q27_CUDA(cudaMemcpyAsync(b + dst * bytes, b + src * bytes, bytes, cudaMemcpyDeviceToDevice, s_));
+  };
+  auto layer = [&](State& S) {
+    cp(S.kc, P * kb);
+    cp(S.vc, P * vb);
+    cp(S.idx_raw, P * rb);
+    cp(S.idx_pooled, P / M::kGroup * pb);
+  };
+  for (int i = 0; i < M::kLayers; i++)
+    if (M::is_attn(i)) layer(st_[i]);
+  if (mtp_) layer(mtp_st_);
+}
+
 void Qwen4Model::ensure_pages(int end) {
-  if (bound_ < 0) unshare();  // (the sequence writes: a checkpoint sharing its pages is superseded)
   const int n = (std::min(end + 2 * kSpecMax, max_tokens_) + qw4::kPageTokens - 1) / qw4::kPageTokens;
   const int n0 = int(pt_.size());
   if (n <= n0) return;
   while (int(free_pages_.size()) < n - n0)
     if (!evict_one()) throw KvFull("qwen4: the KV pool is out of pages");
-  for (int i = n0; i < n; i++) {
-    pt_.push_back(free_pages_.back());
-    free_pages_.pop_back();
-  }
+  for (int i = n0; i < n; i++) pt_.push_back(page_alloc());
   // (only entries past the ones queued copies read: a copy still in flight sees its own range unchanged)
   memcpy(pt_host_ + n0, pt_.data() + n0, size_t(n - n0) * sizeof(int));
   Q27_CUDA(cudaMemcpyAsync(pt_d_ + n0, pt_host_ + n0, size_t(n - n0) * sizeof(int), cudaMemcpyHostToDevice, s_));
 }
 
 void Qwen4Model::release_pages() {
-  for (auto it = pt_.rbegin(); it != pt_.rend(); ++it) free_pages_.push_back(*it);
+  for (auto it = pt_.rbegin(); it != pt_.rend(); ++it) page_unref(*it);
   pt_.clear();
 }
 
 void Qwen4Model::reset() {
   Q27_CUDA(cudaStreamSynchronize(s_));  // (the work using the pages and pt_host_ done)
-  if (shared_ >= 0) {  // (the pages are the checkpoint's now)
-    areas_[shared_].shares = false;
-    shared_ = -1;
-    pt_.clear();
-  } else {
-    release_pages();
-  }
+  release_pages();
+  plan_.clear();  // (the checkpoints a prefill planned are its own)
   pos_ = 0, pending_ = 0, mtp_rows_ = 0, spec_k_ = 0;
   mtp_keep_ = true;
   hist_.clear();
@@ -1074,10 +1101,14 @@ void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
   }
   std::vector<int32_t> ti(size_t(kLogitRows) * k);
   std::vector<float> tl(size_t(kLogitRows) * k);
-  for (int c0 = 0; c0 < n; c0 += chunk_) {
-    const int T = std::min(chunk_, n - c0), p0 = pos_;
+  for (int c0 = 0, T; c0 < n; c0 += T) {
+    const int p0 = pos_;
+    T = prefill_cut(std::min(chunk_, n - c0), n - c0 <= chunk_);
     forward(ids + c0, T);  // (leaves x_ in xq_ as q8_1)
-    if (last_only && c0 + T < n) continue;
+    if (last_only && c0 + T < n) {
+      prefill_done();
+      continue;
+    }
     for (int r0 = last_only ? T - 1 : 0; r0 < T; r0 += kLogitRows) {
       const int R = std::min(kLogitRows, T - r0);
       mm(lm_head_, xq_ + size_t(r0) * kD, xds_ + size_t(r0) * kD / 32, R, logits_);
@@ -1087,15 +1118,18 @@ void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
       Q27_CUDA(cudaStreamSynchronize(s_));
       for (int r = 0; r < R; r++) sink(p0 + r0 + r, ti.data() + size_t(r) * k, tl.data() + size_t(r) * k);
     }
+    if (c0 + T < n) prefill_done();
   }
 }
 
 int Qwen4Model::prefill(const int32_t* ids, int n, int budget) {
   drop_pending();
   int done = 0;
-  while (n - done > chunk_ && done < budget) {
-    forward(ids + done, chunk_);
-    done += chunk_;
+  while (n - done > chunk_ && done < budget) {  // (ending at the checkpoints the prefill plans)
+    const int T = prefill_cut(chunk_, false);
+    forward(ids + done, T);
+    prefill_done();
+    done += T;
   }
   Q27_CUDA(cudaStreamSynchronize(s_));
   return done;

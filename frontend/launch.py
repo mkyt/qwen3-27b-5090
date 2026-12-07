@@ -110,11 +110,12 @@ def default_kv_dtype(weights):
 
 
 def env_settings():
-    """The start settings from the variables, by default the server's."""
+    """The start settings from the variables, by default the server's. Qwen4-35B-A3B's spec is on (its default
+    drafter, DFlash 2: QWEN4_SPEC) or none."""
     env = os.environ.get
     budget = env("VRAM_BUDGET_GIB")
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
-            "spec": default_spec(),
+            "spec": os.environ.get("SPEC") or ("dflash2" if is_qwen4(env("WEIGHTS", "gdnfp4")) else default_spec()),
             "vision": env("VISION") or "host",
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))), MAX_SEQS)),
             "max_tokens": int(env("MAX_TOKENS", MAX_CONTEXT)), "vram_budget_gib": float(budget) if budget else None,
@@ -288,7 +289,7 @@ class Launch:
         with self.lock:
             for i, s in enumerate(settings_list):
                 if is_qwen4(s["weights"]):  # (libqwen4 has no memory planner; the planner process keeps libq27)
-                    out[i] = {"error": "Qwen4-35B-A3B: no plan from the stats page"}
+                    out[i] = {"error": "Qwen4-35B-A3B is sized when the engine loads (no planner)"}
                     continue
                 try:
                     cfg = self.config(s)

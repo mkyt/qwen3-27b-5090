@@ -102,7 +102,7 @@ def timings_ok(t, usage):
 
 
 def openai_tests(cl):
-    msgs = [{"role": "user", "content": "Read src/main.py and tell me what it prints. Use the tool."}]
+    msgs = [{"role": "user", "content": "Read src/main.py and tell me what it prints. Plan briefly, then use the tool."}]
     ev = cl.stream("/v1/chat/completions", {"model": "qwen3.8-27b", "messages": msgs, "tools": TOOLS,
                                             "max_tokens": 1024, "temperature": 0,
                                             "stream_options": {"include_usage": True}})
@@ -156,7 +156,7 @@ def anthropic_tests(cl):
           n["input_tokens"] == u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0), f"{n} vs {u}")
 
     # A tool turn, streamed, with thinking.
-    msgs = [{"role": "user", "content": "Read src/main.py and tell me what it prints. Use the tool."}]
+    msgs = [{"role": "user", "content": "Read src/main.py and tell me what it prints. Plan briefly, then use the tool."}]
     ev = cl.stream("/v1/messages", dict(base, messages=msgs, tools=A_TOOLS, thinking={"type": "enabled", "budget_tokens": 1024}))
     names = [n for n, _ in ev]
     order_ok = names[0] == "message_start" and names[-2:] == ["message_delta", "message_stop"]

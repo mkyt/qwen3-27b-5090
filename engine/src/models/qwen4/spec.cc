@@ -1,5 +1,6 @@
 // Speculative decoding steps of Qwen4 (Qwen4Model::spec_begin / spec_step): draft, verify and commit in one call per
 // step, one host sync per step, the next step launched before the call returns.
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -121,7 +122,11 @@ int32_t Qwen4Model::sample_next(const int32_t* ids, int n) {
     commit(1);
   } else {
     int T = 0;
-    for (int c0 = 0; c0 < n; c0 += chunk_) forward(ids + c0, T = std::min(chunk_, n - c0));
+    for (int c0 = 0; c0 < n; c0 += T) {
+      T = prefill_cut(std::min(chunk_, n - c0), n - c0 <= chunk_);
+      forward(ids + c0, T);
+      if (c0 + T < n) prefill_done();  // (not after the last chunk: its logits are read below)
+    }
     constexpr int D = M::kHidden;
     mm(lm_head_, xq_ + size_t(T - 1) * D, xds_ + size_t(T - 1) * D / 32, 1, logits_);
     sample_launch(1, nullptr, 0, pos_);
@@ -286,32 +291,12 @@ void Qwen4Model::bias_set(const int32_t* ids, const float* vals, int n, int eos_
   bias_n_ = n, bias_eos_before_ = std::max(0, eos_before);
 }
 
-int Qwen4Model::prefix_begin(const int32_t* ids, int n) {
-  drop_pending();
-  cache_stats_[0]++, cache_stats_[2] += n;
-  const size_t h = hist_.size();
-  mm_clear();  // (mm_set follows when the prompt has images)
-  if (h > 0 && h == size_t(pos_) && h < size_t(n) && std::equal(hist_.begin(), hist_.end(), ids)) {
-    cache_stats_[1]++, cache_stats_[3] += int64_t(h);  // (the sequence held continues: its checkpoint dropped when it
-    spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;       // writes)
-    return int(h);
-  }
-  const int a = ckpt_match(ids, n);
-  if (a >= 0) {
-    area_resume(areas_[a]);
-    cache_stats_[1]++, cache_stats_[3] += pos_;
-  } else {
-    reset();
-  }
-  spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;
-  return pos_;
-}
-
 void Qwen4Model::cache_stats(int64_t* out) const {
   // lookups, hits, prompt tokens, cached tokens, saved, evicted, checkpoints, free KV pages, pages only checkpoints
   // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page)
   const int64_t v[12] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
-                         cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()), ckpt_pages(), pool_pages_, 0, 0};
+                         cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()), ckpt_pages(), pool_pages_, 0,
+                         int64_t(std::count_if(slot_mem_.begin(), slot_mem_.end(), [](char* m) { return m != nullptr; }))};
   memcpy(out, v, sizeof v);
 }
 
@@ -320,8 +305,8 @@ std::string Qwen4Model::memory_report() const {
   snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_,
            dev_bytes_);
   std::string r = buf;
-  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\tn-gram table (pinned)\t%zu\nslots\t0\t0\n",
-           table_bytes_, table_bytes_);
+  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\tn-gram table (pinned)\t%zu\nslots\t%zu\t%zu\n",
+           table_bytes_, table_bytes_, slot_mem_.size(), area_bytes_);
   return r + buf;
 }
 

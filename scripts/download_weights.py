@@ -7,7 +7,8 @@ the Windows package runs it before the server (no huggingface_hub, uv or symlink
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
 more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A profile's
 revision is pinned (reference/qwen27b/paths.py); a repository's branch or tag (default main) is resolved to its
-commit, recorded under refs/ as huggingface_hub does. Before downloading a repository, its safetensors headers (a few
+commit, recorded under refs/ as huggingface_hub does, and stays at that commit when the repository changes (--update
+moves it to the newest; a commit already downloaded is never downloaded again). Before downloading a repository, its safetensors headers (a few
 hundred KB) go through the engine's own checks (q27_plan, no GPU), so an unsupported checkpoint stops here rather than
 after 20 GB; the check needs the engine library (QJET_LIB), and is skipped without it.
 
@@ -285,6 +286,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="check and list the files to download, download none")
     ap.add_argument("--also", action="append", default=[], metavar="WEIGHTS",
                     help="another checkpoint to download: nvidia, quasar, bf16, ORG/NAME[@REVISION][:QUANT] (repeatable)")
+    ap.add_argument("--update", action="store_true",
+                    help="move a branch (main) already downloaded to its newest commit; without it the commit "
+                         "downloaded before stays, so a start never downloads again when the repository changes")
     ap.add_argument("--fix-links", action="store_true", help="on Windows: the model's LX symlinks as hard links to their blobs")
     args = ap.parse_args()
 
@@ -335,8 +339,12 @@ def main():
         main = bool(check) and check.endswith("-main")
         check = check and check.removesuffix("-main")
         base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
+        ref = base / "refs" / rev
         try:
-            commit = commit_of(repo, rev)
+            if ref.is_file() and not args.update and (base / "snapshots" / ref.read_text(encoding="utf-8").strip()).is_dir():
+                commit = ref.read_text(encoding="utf-8").strip()  # (the commit downloaded before: --update moves it)
+            else:
+                commit = commit_of(repo, rev)
             listing = [f for f in files_of(repo, commit) if only is None or check == "gguf" or f[0] == only]
         except OSError as e:  # (offline: a snapshot already here is used as it is)
             try:

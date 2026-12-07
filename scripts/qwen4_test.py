@@ -9,8 +9,9 @@ Suites (--suites, comma-separated; default all):
   mask      grammar masks: all-open masks == unmasked, forced sequences, banned sets (all drafters agree),
             forward_sample masked, sampling with masks, spec_set_masked after an until stop
   park      three sequences interleaved by seq_park / seq_swap (one parked mid-prompt) == each alone; pages back
-  ckpt      checkpoints in free parking areas: a later turn resumes a finished sequence after other requests ran
-            (also seq_suspend), the output equals a run without checkpoints; checkpoints are evicted when needed
+  ckpt      the prefix cache: a later turn resumes a finished sequence after other requests ran (also seq_suspend), a
+            prompt resumes from a checkpoint inside an earlier prompt (prefix_begin's `at`), the output equals a run
+            without checkpoints; checkpoints are evicted when needed and their pages come back
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
 
     docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80] [--kv-dtype nvfp4]
@@ -397,6 +398,24 @@ def suite_ckpt(eng):
         cached, c2 = gen(idsC, 30)
         check(cached == len(conv) + len(c1) - 1, f"suspended C resumed ({cached})")
         check(c2 == refC2, "C turn 2 from the suspended state == without checkpoints")
+        # mid-prompt: a checkpoint at the end of a shared document; other questions resume there (the reference is
+        # the first run, which ends a chunk at the same position)
+        doc = (prose + struct) * 3
+        cut = len(doc) // 64 * 64
+        q1, q2 = [271, 33, 2308] + conv[:40], [271, 33, 1957] + conv[40:90]
+        eng.reset()
+        cached = eng.prefix_begin(doc + q2, at=[len(doc)])
+        check(cached == 0, f"a new document starts at 0 ({cached})")
+        out = [eng.spec_begin((doc + q2)[cached:], max_new=30, ignore_eos=True)]
+        while len(out) < 30:
+            out += eng.spec_step()
+        ref = out[:30]
+        for q, what in ((q1, "another question"), (q2, "the first question again")):
+            eng.reset()
+            cached, o = gen(doc + q, 30)
+            check(cached == cut, f"{what} resumed at the document's checkpoint ({cached}, expected {cut})")
+            if q is q2:
+                check(o == ref, f"{what} from the checkpoint == the run through it")
         # eviction: two long checkpoints hold most of the pool; a long prompt evicts the older one
         big = (prose + struct + conv) * 8
         eng.reset()
@@ -493,6 +512,7 @@ def main():
     if bad := set(suites) - set(SUITES):
         sys.exit(f"unknown suites: {', '.join(sorted(bad))}")
     os.environ.setdefault("MAX_SEQS", "4")  # (park, ckpt and lanes need parking areas; lanes four sequences)
+    os.environ.setdefault("STATE_HOST_CACHE", "4")  # (ckpt: the prefix cache, as the server's default)
 
     from qwen27b import paths
     from q27lib import Engine

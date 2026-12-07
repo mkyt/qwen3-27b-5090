@@ -1,8 +1,10 @@
-// Several sequences: parking areas. A parked sequence keeps its KV pages (the pool is shared, the page table
+// Several sequences and the prefix cache. A parked sequence keeps its KV pages (the pool is shared, the page table
 // moves with the sequence); its recurrent and sampling state is copied to a device area of its own, its host state
-// (position, tokens, page table, sampling settings, ...) kept beside it. A free area holds a checkpoint: a finished
-// sequence (checkpoint, seq_suspend) that a later prompt extending its tokens resumes (prefix_begin); checkpoints are
-// evicted, least recently saved first, when the pool is out of pages or a sequence parks.
+// (position, tokens, page table, sampling settings, ...) kept beside it. A checkpoint keeps a sequence's tokens, its
+// pages (reference counted: shared with the sequence and with the sequences restored from it) and its state in a slot
+// of pinned host memory (the parking area's layout); prefix_begin restores the checkpoint of the longest prefix of a
+// prompt and plans the checkpoints of its prefill. Checkpoints are evicted, least recently used first, when the pool
+// is out of pages or no slot is free.
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +62,16 @@ void Qwen4Model::alloc_areas() {
     region_off_.push_back(area_bytes_);
     area_bytes_ += r.bytes;
   }
+  // The prefix cache's slots (STATE_HOST_CACHE GiB of pinned host memory, allocated as needed or by cache_grow; the
+  // server sets 4 when unset) and CHECKPOINT_INTERVAL.
+  const char* sc = getenv("STATE_HOST_CACHE");
+  const double gib = sc && *sc ? std::max(0.0, atof(sc)) : 0.0;
+  slot_mem_.assign(size_t(gib * 1073741824.0 / double(area_bytes_)), nullptr);
+  slot_used_.assign(slot_mem_.size(), false);
+  if (const char* ci = getenv("CHECKPOINT_INTERVAL"); ci && *ci) ckpt_interval_ = std::max(0, atoi(ci)) / 64 * 64;
+  if (!slot_mem_.empty())
+    log("qwen4: prefix cache of %zu checkpoints of %.1f MiB (STATE_HOST_CACHE %.1f GiB)", slot_mem_.size(),
+        area_bytes_ / 1048576.0, gib);
   areas_.resize(n);
   for (Area& a : areas_) a.dev = static_cast<char*>(dalloc(area_bytes_));
   if (n) log("qwen4: %d parking areas of %.1f MiB (MAX_SEQS %d)", n, area_bytes_ / 1048576.0, n + 1);
@@ -92,6 +104,7 @@ void Qwen4Model::seq_exchange(SeqHost& h) {
   std::swap(hist_, h.hist);
   std::swap(pt_, h.pt);
   std::swap(mm_spans_, h.spans);
+  std::swap(plan_, h.plan);
   std::swap(mtp_cell_, h.mtp_cell);
   std::swap(mtp_rows_, h.mtp_rows);
   std::swap(mtp_keep_, h.mtp_keep);
@@ -150,26 +163,20 @@ void Qwen4Model::area_copy(Area& A, bool to_area) {
 void Qwen4Model::area_free(Area& A, bool pages) {
   if (pages) {
     Q27_CUDA(cudaStreamSynchronize(s_));  // (no work on the pages in flight)
-    for (auto it = A.h.pt.rbegin(); it != A.h.pt.rend(); ++it) free_pages_.push_back(*it);
+    for (auto it = A.h.pt.rbegin(); it != A.h.pt.rend(); ++it) page_unref(*it);
   }
   A.h = SeqHost{};
-  A.kind = kFree, A.shares = false;
-}
-
-// The running sequence is about to write (or move): the checkpoint sharing its pages is dropped (the sequence keeps
-// the pages).
-void Qwen4Model::unshare() {
-  if (shared_ < 0) return;
-  area_free(areas_[shared_], false);
-  shared_ = -1;
+  A.kind = kFree;
 }
 
 bool Qwen4Model::evict_one() {
-  int a = -1;
-  for (int i = 0; i < int(areas_.size()); i++)
-    if (areas_[i].kind == kCkpt && !areas_[i].shares && (a < 0 || areas_[i].stamp < areas_[a].stamp)) a = i;
-  if (a < 0) return false;
-  area_free(areas_[a], true);
+  if (ckpts_.empty()) return false;
+  auto it = std::min_element(ckpts_.begin(), ckpts_.end(),
+                             [](const Ckpt& a, const Ckpt& b) { return a.last_use < b.last_use; });
+  Q27_CUDA(cudaStreamSynchronize(s_));  // (a restore reading its pages or its slot: done)
+  for (int p : it->h.pt) page_unref(p);
+  slot_used_[it->slot] = false;
+  ckpts_.erase(it);
   cache_stats_[5]++;
   return true;
 }
@@ -177,12 +184,10 @@ bool Qwen4Model::evict_one() {
 int Qwen4Model::take_area() {
   for (int i = 0; i < int(areas_.size()); i++)
     if (areas_[i].kind == kFree) return i;
-  if (!evict_one()) return -1;
-  return take_area();
+  return -1;
 }
 
 int Qwen4Model::seq_park() {
-  unshare();
   const int a = take_area();
   Q27_CHECK(a >= 0, "seq_park: no free parking area");
   Area& A = areas_[a];
@@ -195,8 +200,8 @@ int Qwen4Model::seq_park() {
   return a;
 }
 
-// Area A's sequence (parked or a checkpoint) becomes the running one (the running one dropped).
-void Qwen4Model::area_resume(Area& A) {
+void Qwen4Model::seq_unpark(int a) {
+  Area& A = parked(a);
   reset();
   area_copy(A, false);
   seq_exchange(A.h);
@@ -204,11 +209,8 @@ void Qwen4Model::area_resume(Area& A) {
   seq_upload();
 }
 
-void Qwen4Model::seq_unpark(int a) { area_resume(parked(a)); }
-
 void Qwen4Model::seq_swap(int a) {
   Area& A = parked(a);
-  unshare();
   seq_quiesce();
   size_t off = 0;
   for (const Region& r : seq_regions()) {
@@ -223,51 +225,175 @@ void Qwen4Model::seq_drop(int a) { area_free(parked(a), true); }
 
 void Qwen4Model::seq_suspend(int a) {
   Area& A = parked(a);
-  if (A.h.pos == 0 || A.h.hist.size() != size_t(A.h.pos)) return seq_drop(a);
-  A.kind = kCkpt, A.stamp = ++stamp_;  // (the parked state as it is)
-  cache_stats_[4]++;
+  if (A.h.pos > 0 && A.h.hist.size() == size_t(A.h.pos)) save_ckpt(A.dev, A.h);  // (the parked state as it is)
+  seq_drop(a);
 }
 
 void Qwen4Model::checkpoint() {
   if (pos_ == 0) return;
   seq_quiesce();
   if (hist_.size() != size_t(pos_)) return;
-  unshare();  // (an earlier checkpoint of the sequence: superseded)
-  const int a = take_area();
-  if (a < 0) return;
-  Area& A = areas_[a];
-  area_copy(A, true);
   SeqHost h;  // (a copy of the host state: swapped out and back)
   seq_exchange(h);
-  A.h = h;
+  const SeqHost copy = h;
   seq_exchange(h);
-  A.kind = kCkpt, A.shares = true, A.stamp = ++stamp_;
-  shared_ = a;
+  save_ckpt(nullptr, copy);
+}
+
+int Qwen4Model::cache_grow(int n) {
+  int added = 0;
+  for (size_t i = 0; i < slot_mem_.size() && added < n; i++)
+    if (!slot_mem_[i]) {
+      Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&slot_mem_[i]), area_bytes_, cudaHostAllocDefault));
+      added++;
+    }
+  return added;
+}
+
+void Qwen4Model::save_ckpt(const char* area, const SeqHost& h) {
+  const int pos = h.pos;
+  if (slot_mem_.empty() || pos == 0) return;
+  for (Ckpt& c : ckpts_)
+    if (c.h.pos == pos && std::equal(c.h.hist.begin(), c.h.hist.end(), h.hist.begin())) {
+      c.last_use = ++use_clock_;
+      return;
+    }
+  // A free allocated slot; else another one allocated; else the least recently used checkpoint evicted.
+  int slot = -1;
+  for (;;) {
+    for (size_t i = 0; i < slot_used_.size() && slot < 0; i++)
+      if (slot_mem_[i] && !slot_used_[i]) slot = int(i);
+    if (slot >= 0) break;
+    if (!cache_grow(1) && !evict_one()) return;
+  }
+  Ckpt c;
+  c.h = h;
+  c.h.pt.resize(std::min(c.h.pt.size(), size_t((pos + qw4::kPageTokens - 1) / qw4::kPageTokens)));
+  for (int p : c.h.pt) page_ref(p);
+  c.slot = slot;
+  c.last_use = ++use_clock_;
+  slot_used_[slot] = true;
+  // Device -> pinned host on the stream: the state is copied before anything after it changes it.
+  char* dst = slot_mem_[slot];
+  if (area) {
+    Q27_CUDA(cudaMemcpyAsync(dst, area, area_bytes_, cudaMemcpyDeviceToHost, s_));
+  } else {
+    size_t off = 0;
+    for (const Region& r : seq_regions()) {
+      Q27_CUDA(cudaMemcpyAsync(dst + off, r.p, r.bytes, cudaMemcpyDeviceToHost, s_));
+      off += r.bytes;
+    }
+  }
+  ckpts_.push_back(std::move(c));
   cache_stats_[4]++;
 }
 
-// The checkpoint whose tokens are the longest prefix (shorter than n) of ids, -1: none.
-int Qwen4Model::ckpt_match(const int32_t* ids, int n) const {
-  int best = -1;
-  for (int i = 0; i < int(areas_.size()); i++) {
-    const SeqHost& h = areas_[i].h;
-    if (areas_[i].kind != kCkpt || h.pos == 0 || h.pos >= n || (best >= 0 && h.pos <= areas_[best].h.pos)) continue;
-    if (std::equal(h.hist.begin(), h.hist.end(), ids)) best = i;
+// The running sequence (reset) becomes checkpoint c's: its state from the slot, its pages shared but those the
+// sequence will write, which are copied: the partial last page, and with the MTP the pages from its first kept row on
+// (the MTP writes its cells when the next token is known, which differs between the sequences).
+void Qwen4Model::restore_ckpt(Ckpt& c) {
+  reset();
+  c.last_use = ++use_clock_;
+  const char* src = slot_mem_[c.slot];
+  size_t off = 0;
+  for (const Region& r : seq_regions()) {
+    Q27_CUDA(cudaMemcpyAsync(r.p, src + off, r.bytes, cudaMemcpyHostToDevice, s_));
+    off += r.bytes;
   }
-  return best;
+  SeqHost h = c.h;  // (c may be evicted below: everything needed is in h)
+  const int pos = h.pos;
+  int shared = pos / qw4::kPageTokens;
+  if (mtp_ && h.mtp_rows > 0) shared = std::min(shared, h.mtp_cell / qw4::kPageTokens);
+  for (int p : h.pt) page_ref(p);  // (held while pages are taken: an eviction cannot free them)
+  std::vector<int> pt(h.pt.begin(), h.pt.begin() + shared);
+  try {
+    for (size_t i = shared; i < h.pt.size(); i++) {
+      const int p = page_alloc();
+      page_copy(p, h.pt[i]);
+      pt.push_back(p);
+    }
+  } catch (...) {  // (KvFull: the sequence stays reset)
+    for (size_t i = shared; i < pt.size(); i++) page_unref(pt[i]);
+    for (int p : h.pt) page_unref(p);
+    reset();
+    throw;
+  }
+  Q27_CUDA(cudaStreamSynchronize(s_));  // (the copies done before the extra references go)
+  for (size_t i = shared; i < h.pt.size(); i++) page_unref(h.pt[i]);
+  h.pt = std::move(pt);
+  h.plan.clear();  // (prefix_begin plans the prefill after it)
+  seq_exchange(h);
+  seq_upload();
 }
 
+int Qwen4Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat) {
+  drop_pending();
+  cache_stats_[0]++, cache_stats_[2] += n;
+  const size_t h = hist_.size();
+  mm_clear();  // (mm_set follows when the prompt has images)
+  plan_.clear();
+  if (h > 0 && h == size_t(pos_) && h < size_t(n) && std::equal(hist_.begin(), hist_.end(), ids)) {
+    cache_stats_[1]++, cache_stats_[3] += int64_t(h);  // (the sequence held continues)
+  } else {
+    Ckpt* best = nullptr;
+    for (Ckpt& c : ckpts_)
+      if (c.h.pos < n && (!best || c.h.pos > best->h.pos) && std::equal(c.h.hist.begin(), c.h.hist.end(), ids))
+        best = &c;
+    if (best) {
+      restore_ckpt(*best);
+      cache_stats_[1]++, cache_stats_[3] += pos_;
+    } else {
+      reset();
+    }
+  }
+  spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;
+  // Checkpoints of this prefill: the requested positions and the last few CHECKPOINT_INTERVAL multiples more than 64
+  // tokens away from them and from both ends, rounded down to multiples of 64 (the GDN chunks).
+  const int cached = pos_;
+  if (!slot_mem_.empty()) {
+    for (int i = 0; i < nat; i++)
+      if (const int32_t p = at[i] / 64 * 64; p > cached && p < n) plan_.push_back(p);
+    std::sort(plan_.begin(), plan_.end());
+    plan_.erase(std::unique(plan_.begin(), plan_.end()), plan_.end());
+    if (const int iv = ckpt_interval_; iv > 0) {
+      std::vector<int32_t> fixed = plan_;
+      fixed.push_back(cached);
+      fixed.push_back(n);
+      for (int p = (n - 1) / iv * iv, k = 0; p > cached && k < 4; p -= iv, k++)
+        if (std::all_of(fixed.begin(), fixed.end(), [&](int32_t q) { return std::abs(q - p) > 64; }))
+          plan_.push_back(p);
+      std::sort(plan_.begin(), plan_.end());
+    }
+  }
+  return cached;
+}
+
+int Qwen4Model::prefill_cut(int T, bool last) const {
+  for (int32_t p : plan_)
+    if (p > pos_) {
+      if (p - pos_ <= T) return p - pos_;
+      break;
+    }
+  // Otherwise end at a multiple of 64 positions (where later checkpoints can be).
+  const int t = (pos_ + T) / 64 * 64 - pos_;
+  return last || t <= 0 ? T : t;
+}
+
+void Qwen4Model::prefill_done() {
+  while (!plan_.empty() && plan_.front() < pos_) plan_.erase(plan_.begin());
+  if (plan_.empty() || plan_.front() != pos_) return;
+  plan_.erase(plan_.begin());
+  checkpoint();
+}
+
+// A page only checkpoints hold has as many references as checkpoints listing it (the scheduler counts these as room
+// for a new request).
 int Qwen4Model::ckpt_pages() const {
-  int n = 0;
-  for (const Area& A : areas_)
-    if (A.kind == kCkpt && !A.shares) n += int(A.h.pt.size());
-  return n;
-}
-
-int Qwen4Model::ckpt_count() const {
-  int n = 0;
-  for (const Area& A : areas_) n += A.kind == kCkpt;
-  return n;
+  std::vector<uint16_t> n(page_refs_.size(), 0);
+  int k = 0;
+  for (const Ckpt& c : ckpts_)
+    for (int p : c.h.pt) k += ++n[p] == page_refs_[p];
+  return k;
 }
 
 }  // namespace q27

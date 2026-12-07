@@ -44,7 +44,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 import structured  # noqa: E402
 import worker  # noqa: E402
 from launch import (ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
-                    env_settings, gguf_check, model_dir, model_type, set_engine_env, template_of)
+                    env_settings, gguf_check, is_qwen4, model_dir, model_type, set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
@@ -1775,7 +1775,8 @@ def main():
     ap.add_argument("--prefill-chunk", type=int, default=int(env("PREFILL_CHUNK", 2048)))
     ap.add_argument("--kv-dtype", default=env("KV_DTYPE") or None, choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
                     help="default: nvfp4, fp8 for Qwen4-35B-A3B (bf16: f16 there)")
-    ap.add_argument("--spec", default=default_spec(), choices=["dspine", "dflash2", "none"])
+    ap.add_argument("--spec", default=env("SPEC") or None, choices=["dspine", "dflash2", "none"],
+                    help="the draft model (default: DSpine; Qwen4-35B-A3B: on, its drafter is QWEN4_SPEC's)")
     ap.add_argument("--weights", default=env("WEIGHTS", "gdnfp4"),
                     help="gdnfp4: GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "
                          "FP8 GDN / attention projections; quasar: every linear in NVFP4; ORG/NAME[@REVISION] of a checkpoint; "
@@ -1801,7 +1802,7 @@ def main():
     args = ap.parse_args()
     global MODEL_NAME
     try:
-        qwen4 = model_type(args.weights) == "qwen4_moe"
+        qwen4 = is_qwen4(args.weights)
     except (FileNotFoundError, ValueError) as e:
         sys.exit(f"WEIGHTS={args.weights}: {e}")
     if qwen4 and not env("SERVED_MODEL_NAME"):
@@ -1822,13 +1823,15 @@ def main():
             "user": tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
             "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
     # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
+    qwen4 = is_qwen4(args.weights)
+    spec = args.spec or ("dflash2" if qwen4 else default_spec())  # (Qwen4: on or none, DFlash 2 by default)
     launch = Launch(base, dict(env_settings(), weights=args.weights,
-                               kv_dtype=args.kv_dtype or default_kv_dtype(args.weights), spec=args.spec,
+                               kv_dtype=args.kv_dtype or default_kv_dtype(args.weights), spec=spec,
                                max_seqs=max(1, min(args.max_seqs or default_max_seqs(args.weights), 8)),
                                max_tokens=args.max_tokens),
                     tokenizer=fingerprint(path))
     HUB.start()
-    if not os.environ.get("SPEC") and args.spec == "dflash2":  # (default_spec: DSpine is not downloaded)
+    if not args.spec and spec == "dflash2" and not qwen4:  # (default_spec: DSpine is not downloaded)
         note = ("the DSpine draft (the default) is not downloaded, so the DFlash2 draft is used: "
                 "scripts/download-weights.sh gets DSpine (4.1 GB), or set SPEC=dflash2 to keep DFlash2")
         log(note)

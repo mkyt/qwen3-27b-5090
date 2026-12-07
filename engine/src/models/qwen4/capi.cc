@@ -203,9 +203,8 @@ int q27_spec_block(void* m) { return static_cast<Qwen4Model*>(m)->spec_block(); 
 int q27_last_step_block(void* m) { return static_cast<Qwen4Model*>(m)->last_step_block(); }
 
 // The server's engine process (frontend/worker.py): MAX_SEQS - 1 parking areas (Qwen4Model::seq_*), which hold
-// checkpoints of finished sequences while free (q27_checkpoint, q27_seq_suspend; q27_prefix_begin resumes the sequence
-// held or a checkpoint whose tokens its prompt extends; the `at` positions are not used), batched steps of up to
-// MAX_SEQS sequences, no KV loans.
+// the prefix cache (q27_checkpoint, q27_seq_suspend, q27_prefix_begin with its planned checkpoints `at`,
+// q27_cache_grow; Qwen4Model's checkpoints), batched steps of up to MAX_SEQS sequences, no KV loans.
 int q27_park_slots(void* m) { return static_cast<Qwen4Model*>(m)->park_slots(); }
 int q27_seq_park(void* m, int* area) {
   return guard([&] { *area = static_cast<Qwen4Model*>(m)->seq_park(); });
@@ -236,15 +235,14 @@ int q27_spec_draft_lanes(void* m, const int32_t* lanes, int n, int32_t* chain) {
 int q27_last_lane_block(void* m, int z) { return static_cast<Qwen4Model*>(m)->last_lane_block(z); }
 int q27_last_lane_draft(void* m, int z) { return std::max(0, static_cast<Qwen4Model*>(m)->last_lane_block(z) - 1); }
 int q27_prefix_begin(void* m, const int32_t* ids, int n, const int32_t* at, int nat, int spec, int* cached) {
-  (void)at, (void)nat, (void)spec;
-  return guard([&] { *cached = static_cast<Qwen4Model*>(m)->prefix_begin(ids, n); });
+  (void)spec;  // (every checkpoint has the drafters' context)
+  return guard([&] { *cached = static_cast<Qwen4Model*>(m)->prefix_begin(ids, n, at, nat); });
 }
 int q27_checkpoint(void* m) {
   return guard([&] { static_cast<Qwen4Model*>(m)->checkpoint(); });
 }
-int q27_cache_grow(void*, int, int* added) {
-  *added = 0;
-  return 0;
+int q27_cache_grow(void* m, int n, int* added) {
+  return guard([&] { *added = static_cast<Qwen4Model*>(m)->cache_grow(n); });
 }
 int q27_cache_stats(void* m, int64_t* out) {
   return guard([&] { static_cast<Qwen4Model*>(m)->cache_stats(out); });

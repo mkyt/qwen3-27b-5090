@@ -301,16 +301,19 @@ them still scores the whole context, in groups of four tokens).
 
 ### Agent sessions and long documents
 
-- **agent** (the scenario above): one session: time to the first token of a later turn 0.67 s (p50), decode
-  672 tok/s (p50), 83% of the reusable prompt tokens from the prefix cache. Four at once: 4.5 s, 167 tok/s each, 22%
-  of the reusable tokens.
-- **longctx**: the follow-up question on the same document takes as long as the first (19.5K: 1.24 s, 73K: 4.87 s,
-  152K: 10.8 s).
+- **agent** (the scenario above): one session: time to the first token of a later turn 0.52 s (p50), decode
+  500 tok/s (p50), 99.96% of the reusable prompt tokens from the prefix cache. Four at once: 0.21 s, 210 tok/s each,
+  all of the reusable tokens. The turns differ between runs, so the decode rates are rough.
+- **longctx**: a follow-up question on the same document: 19.5K tokens 0.05 s (first question 1.24 s), 73K 0.10 s
+  (4.83 s).
 
-Qwen4-35B-A3B's prefix cache keeps finished requests whole in the free parking areas and continues a request whose
-prompt extends one of them ([configuration.md](configuration.md#qwen4-35b-a3b)). It has no checkpoints inside a
-prompt, so a prompt that leaves the cached one before its end (another question after the same document) is
-prefilled from the start, and with four agents at once there is rarely a free parking area to keep a turn in.
+The prefix cache works as Qwen3.8-27B's ([architecture.md](architecture.md#9-prefix-cache)): checkpoints of the
+recurrent state in pinned host memory, at the positions the server asks for (the end of the system prompt, of each
+message) and every `CHECKPOINT_INTERVAL` tokens, with the KV pages shared by reference. Before it had them (the
+`c3c1c3c` build of 2026-12-08) a request could only continue a finished one kept in a free parking area: a follow-up
+question on a document took as long as the first, and four agents at once reused 22% of the reusable tokens (4.5 s to
+the first token of a later turn). Decode is unchanged (code / JSON / prose 670 / 734 / 412 tok/s,
+`20261208-051803-qwen4-decode-pm32.json`; agent and longctx in `20261208-051723-qwen4-agent-pm32.json`).
 
 ### KV cache capacity
 
@@ -443,10 +446,6 @@ Notes:
   CC BY-NC-SA 4.0 and is not redistributed here.
 
 ## Known weak spots
-
-- **Qwen4-35B-A3B's prefix cache** continues a conversation but keeps no checkpoints inside a prompt: another
-  question on the same long document is prefilled again, and four agents at once reuse little
-  ([Agent sessions and long documents](#agent-sessions-and-long-documents-1)).
 
 - **Several long requests decoding at once.** Decode attention is tuned for one long request or several short ones;
   four requests with long contexts each decode slower per request than the bandwidth would allow.
