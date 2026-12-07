@@ -40,6 +40,9 @@ void add_pos(int* pos, int T, cudaStream_t s);
 // [T][kHcRank]), hc_mix (mixed as well; xn recomputed as h * rinv * w).
 void rms_quant(const float* x, int64_t ld, int rows, const float* w, int wrows, float eps, float* rinv, int8_t* q,
                float2* ds, cudaStream_t s);
+// hc_up (Q8_0, kHcRank inputs, tiled) then mix_quant, for more than 64 tokens; the same outputs as gemm_gg + mix_quant.
+void hc_up_mix(const int8_t* a, const float2* ads, const uint8_t* wt, const float* h, const float* rinv,
+               const float* w, int T, float* mixed, int8_t* q, float2* ds, cudaStream_t s);
 void act_quant(const float* lo, int ld, int T, int8_t* q, float2* ds, cudaStream_t s);
 // hc_combine (y dense) / hc_combine_moe, then rms_quant of the updated h with the next read's weight w [kHc][kHidden].
 void combine_rms_quant(float* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,

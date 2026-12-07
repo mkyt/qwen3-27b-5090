@@ -333,6 +333,7 @@ class Qwen4Model {
   float* ssm_st(int gi, int c) { return ssm_all_[c] + size_t(gi) * kSsmSt; }
   // -> x_ (sub-layer input, also in xq_), lo_ (inject logits); normed: xn_ / xq_ hold the RMSNorm already.
   void hc_pre(const Layer& L, bool attn, int T, bool normed);
+  void up_mix(const LinearGg& up, const float* norm, int T);
   void ple_fetch(int T);
   void ple(const Layer& L, int T);
   void gdn(int i, int T);

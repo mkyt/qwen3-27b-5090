@@ -768,9 +768,23 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
   const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
   if (!normed) qw4::rms_quant(h_, kD, T * M::kHc, norm, M::kHc, M::kEps, rinv_, xq_, xds_, s_);
   mm(down, T, lo_);
+  up_mix(up, norm, T);  // (xq_: x_, the sub-layer's input)
+}
+
+// x_ = hc_mix(h_, up(silu(lo_ / kHc))) and x_ as q8_1 in xq_ / xds_. More than 64 tokens with a Q8_0 up: one kernel
+// (the gate stays on chip; its inputs in xq_'s rows past chunk_ * kD, which the outputs do not reach); else gemm_gg and
+// mix_quant. The same values either way.
+void Qwen4Model::up_mix(const LinearGg& up, const float* norm, int T) {
+  if (T > 64 && up.type == GgType::kQ8_0 && up.in == M::kHcRank && up.out == kHD && !up.vtiled) {
+    int8_t* aq = xq_ + size_t(chunk_) * kD;
+    float2* ads = xds_ + size_t(chunk_) * kD / 32;
+    qw4::act_quant(lo_, M::kHcDownPad, T, aq, ads, s_);
+    qw4::hc_up_mix(aq, ads, up.w, h_, rinv_, norm, T, x_, xq_, xds_, s_);
+    return;
+  }
   qw4::act_quant(lo_, M::kHcDownPad, T, xq_, xds_, s_);
   mm(up, T, gate8_);
-  qw4::mix_quant(h_, rinv_, norm, gate8_, T, x_, xq_, xds_, s_);  // (xq_: x_, the sub-layer's input)
+  qw4::mix_quant(h_, rinv_, norm, gate8_, T, x_, xq_, xds_, s_);
 }
 
 // The PLE rows (from the n-gram table in host memory, over PCIe) on the side stream from the start of the forward.

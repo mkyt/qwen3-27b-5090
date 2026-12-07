@@ -476,6 +476,97 @@ __global__ void mix_quant_kernel(const float* h, const float* rinv, const float*
   q8_1_warp(s, q + i, ds + i / 32);
 }
 
+// hc_up (Q8_0 [kHD][kHcRank], tiled: with one chunk, row r's 272-byte unit at w + 272 r) and mix_quant in one kernel
+// for more than 64 tokens: the gate (32 KB a token) stays in shared memory. CTA (32 outputs n, 64 tokens), 8 warps:
+// warp w takes rows k kD + n of stream k = w / 2, n of half w % 2, and the tokens' 8 n8 tiles. The products and their
+// fp32 updates are gemm_gg's (gg_many_kernel, Q8_0: acc = fma(s_row d_tok, c, acc) per 32 values in order), and the
+// mix the expression of mix_quant_kernel in the same order, so the outputs are the same bit for bit.
+constexpr int kUpMixToks = 64, kUpMixRow = M::kHcRank + 16;
+__global__ void __launch_bounds__(256) hc_up_mix_kernel(const int8_t* a, const float2* ads, const uint8_t* wt,
+                                                        const float* h, const float* rinv, const float* w,
+                                                        int T, float* mixed, int8_t* q, float2* ds) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int kU = 272, kSteps = M::kHcRank / 32;
+  __shared__ __align__(16) uint8_t sm[kUpMixToks * M::kHc * 32 * 4];  // codes + (d, S), then the gate tile
+  static_assert(kUpMixToks * kUpMixRow + kUpMixToks * kSteps * 8 <= int(sizeof(sm)), "hc_up_mix: shared memory");
+  int8_t* xs = reinterpret_cast<int8_t*>(sm);
+  float2* dss = reinterpret_cast<float2*>(sm + kUpMixToks * kUpMixRow);
+  const int n0 = blockIdx.x * 32, t0 = blockIdx.y * kUpMixToks;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+  for (int i = threadIdx.x; i < kUpMixToks * (M::kHcRank / 16); i += 256) {
+    const int r = i / (M::kHcRank / 16), p = i % (M::kHcRank / 16);
+    const int tok = min(t0 + r, T - 1);
+    *reinterpret_cast<uint4*>(xs + r * kUpMixRow + 16 * p) =
+        *reinterpret_cast<const uint4*>(a + int64_t(tok) * M::kHcRank + 16 * p);
+  }
+  for (int i = threadIdx.x; i < kUpMixToks * kSteps; i += 256) {
+    const int r = i / kSteps, u = i % kSteps;
+    dss[u * kUpMixToks + r] = ads[int64_t(min(t0 + r, T - 1)) * kSteps + u];
+  }
+  __syncthreads();
+  const int k = warp / 2, row0 = k * kD + n0 + 16 * (warp % 2);
+  const uint8_t* u0 = wt + int64_t(row0 + g) * kU;
+  const uint8_t* u1 = wt + int64_t(row0 + g + 8) * kU;
+  float acc[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+#pragma unroll
+  for (int u = 0; u < kSteps; u++) {
+    const uint32_t af[4] = {*reinterpret_cast<const uint32_t*>(u0 + 16 + 32 * u + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(u1 + 16 + 32 * u + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(u0 + 16 + 32 * u + 16 + 4 * t),
+                            *reinterpret_cast<const uint32_t*>(u1 + 16 + 32 * u + 16 + 4 * t)};
+    const float s0 = __half2float(*reinterpret_cast<const __half*>(u0 + 2 * u));
+    const float s1 = __half2float(*reinterpret_cast<const __half*>(u1 + 2 * u));
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) {
+      const int8_t* xr = xs + (nt * 8 + g) * kUpMixRow + 32 * u;
+      const uint32_t bf[2] = {*reinterpret_cast<const uint32_t*>(xr + 4 * t),
+                              *reinterpret_cast<const uint32_t*>(xr + 16 + 4 * t)};
+      int c[4];
+      asm volatile(
+          "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+          "{%10, %10, %10, %10};\n"
+          : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+          : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]), "r"(bf[0]), "r"(bf[1]), "r"(0));
+      const float2 da = dss[u * kUpMixToks + nt * 8 + 2 * t], db = dss[u * kUpMixToks + nt * 8 + 2 * t + 1];
+      float* a4 = acc[nt];
+      a4[0] = fmaf(s0 * da.x, float(c[0]), a4[0]);
+      a4[1] = fmaf(s0 * db.x, float(c[1]), a4[1]);
+      a4[2] = fmaf(s1 * da.x, float(c[2]), a4[2]);
+      a4[3] = fmaf(s1 * db.x, float(c[3]), a4[3]);
+    }
+  }
+  __syncthreads();  // (the codes are read: the gate tile [token][k][32] over them)
+  float* gt = reinterpret_cast<float*>(sm);
+  const int nl = 16 * (warp % 2) + g;
+#pragma unroll
+  for (int nt = 0; nt < 8; nt++) {
+    const int tk = nt * 8 + 2 * t;
+    gt[(tk * M::kHc + k) * 32 + nl] = acc[nt][0];
+    gt[((tk + 1) * M::kHc + k) * 32 + nl] = acc[nt][1];
+    gt[(tk * M::kHc + k) * 32 + nl + 8] = acc[nt][2];
+    gt[((tk + 1) * M::kHc + k) * 32 + nl + 8] = acc[nt][3];
+  }
+  __syncthreads();
+  const int64_t n = n0 + lane;
+  for (int r = warp; r < kUpMixToks; r += 8) {  // (warp-uniform: q8_1_warp's shuffles)
+    const int64_t tt = t0 + r;
+    if (tt >= T) break;
+    float sv = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < M::kHc; kk++) {
+      const int64_t j = tt * kHD + kk * kD + n;
+      sv += h[j] * rinv[tt * M::kHc + kk] * w[kk * kD + n] * sigmoidf(gt[(r * M::kHc + kk) * 32 + lane]);
+    }
+    sv /= M::kHc;
+    const int64_t i = tt * kD + n;
+    mixed[i] = sv;
+    q8_1_warp(sv, q + i, ds + i / 32);
+  }
+}
+
 // ---------------------------------------------------------------- hyper-connections
 
 __global__ void hc_repeat_kernel(const float* x, int T, float* h) {
@@ -1848,6 +1939,14 @@ void mix_quant(const float* h, const float* rinv, const float* w, const float* g
                float2* ds, cudaStream_t s) {
   if (T == 0) return;
   launch_pdl(mix_quant_kernel, dim3(T * kD / 256), dim3(256), 0, s, h, rinv, w, gate, T, mixed, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void hc_up_mix(const int8_t* a, const float2* ads, const uint8_t* wt, const float* h, const float* rinv,
+               const float* w, int T, float* mixed, int8_t* q, float2* ds, cudaStream_t s) {
+  if (T == 0) return;
+  launch_pdl(hc_up_mix_kernel, dim3(kD / 32, (T + kUpMixToks - 1) / kUpMixToks), dim3(256), 0, s, a, ads, wt, h, rinv,
+             w, T, mixed, q, ds);
   Q27_CUDA(cudaGetLastError());
 }
 
