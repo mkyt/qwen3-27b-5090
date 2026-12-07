@@ -97,6 +97,21 @@ void gdn_split(const float* conv, const float* ba, int ld, const float* a, const
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
               const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
               float* beta, cudaStream_t s);
+// A batched verify's lanes, each on rows r0 .. r0 + k of the step and on its own states: gdn_prep and the delta rule
+// (gdn_recurrent_lanes, qwen4/gdn.cu; the output o only, the states not written) of every lane in one launch, with
+// the arithmetic of one launch per lane.
+struct GdnLanes {
+  int n;
+  int r0[kMaxLanes], k[kMaxLanes];
+  const float* conv[kMaxLanes];  // conv state in
+  float* conv_out[kMaxLanes];    // conv state out
+  const float* ssm[kMaxLanes];   // delta-rule state in
+};
+void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba, int ldb,
+                    const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta,
+                    cudaStream_t s);
+void gdn_recurrent_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
+                         const GdnLanes& L, float* o, cudaStream_t s);
 // Speculative verify: the conv states of `layers` layers after n of their raw inputs raw [layer][rs][kConvDim]
 // (gdn_prep's raw): out = the last 3 of [in | raw[0 .. n)], in / out [layer][kConvDim][3].
 void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s);
@@ -117,30 +132,45 @@ struct Mrope {
   const int* tab = nullptr;  // [L][3]
   const int* lim = nullptr;  // [2]: positions below lim[0] read tab; lim[1]: the delta of the later ones
 };
+// The rows of an attention call: one sequence's T rows at positions pos0 .. (Rows::one), or a batched verify's lanes,
+// lane z's rows r0[z] .. r0[z] + k[z] (consecutive, from 0) at positions *pos[z] .., on page table pt[z] (null:
+// cell = position) with M-RoPE mr[z]. Below, "row t at position pos0 + t" means row t's own lane and position.
+struct Rows {
+  int n = 0;
+  int r0[kMaxLanes] = {}, k[kMaxLanes] = {};
+  const int* pos[kMaxLanes] = {};
+  const int* pt[kMaxLanes] = {};
+  Mrope mr[kMaxLanes] = {};
+  static Rows one(int T, const int* pos, const int* pt = nullptr, Mrope mr = {});
+  int rows() const { return n ? r0[n - 1] + k[n - 1] : 0; }
+  int kmax() const {
+    int m = 0;
+    for (int i = 0; i < n; i++) m = k[i] > m ? k[i] : m;
+    return m;
+  }
+};
 // out[t][h][:] = RMSNorm(x[t][h][:D]) * w, then RoPE (NeoX halves of the first 64 dims) at position pos0 + t.
 // x rows ldx apart, heads hstride apart.
-void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, int T, const int* pos,
-               float eps, float* out, cudaStream_t s, Mrope mr = {});
+void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, const Rows& R, float eps,
+               float* out, cudaStream_t s);
 // K, V (k [T][2][256] normalized, v rows ldv apart) -> f16 caches [L][2][256] at pos0.
-void kv_store(const float* k, const float* v, int ldv, int T, const int* pos, __half* kc, __half* vc,
-              cudaStream_t s, const int* pt = nullptr);
+void kv_store(const float* k, const float* v, int ldv, const Rows& R, __half* kc, __half* vc, cudaStream_t s);
 // The indexer's raw keys k [T][128] -> raw [L][128] at pos0; then the groups that became complete, g in
 // [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w).
-void idx_store(const float* k, int T, const int* pos, float* raw, const float* w, float eps, float* pooled,
-               cudaStream_t s, Mrope mr = {}, const int* pt = nullptr);
+void idx_store(const float* k, const Rows& R, float* raw, const float* w, float eps, float* pooled, cudaStream_t s);
 // Selection of the groups token t (position pos0 + t) attends: all its complete groups when they are at most 512,
 // else the 512 best by sum_h relu(q[t][h] . pooled[g]). sel [T][512] ascending, nsel [T]. L: max_tokens.
 // ws: qsa_select_ws_bytes(T, L).
-void qsa_select(const float* q, const float* pooled, int T, const int* pos, int L, int32_t* sel, int32_t* nsel,
-                float* ws, cudaStream_t s, const int* pt = nullptr);
+void qsa_select(const float* q, const float* pooled, const Rows& R, int L, int32_t* sel, int32_t* nsel, float* ws,
+                cudaStream_t s);
 size_t qsa_select_ws_bytes(int T, int L);
 // out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
 // sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart). The result as q8_1 (qo [T][4096],
 // ds [T][128]).
 void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
-                   const int32_t* nsel, int T, const int* pos, int8_t* qo, float2* ds, float* ws, cudaStream_t s,
-                   const int* pt = nullptr);
-size_t qsa_attention_ws_bytes(int T);  // ws of qsa_attention for up to T tokens (the splits' partials)
+                   const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws, cudaStream_t s);
+// ws of qsa_attention for up to T tokens of one sequence or lane_rows of lanes (the splits' partials)
+size_t qsa_attention_ws_bytes(int T, int lane_rows = 0);
 
 // ---- MoE
 // Router: probs = softmax(logits [T][256], rows ld apart); ids / w [T][8]: the top 8 (descending), w normalized to

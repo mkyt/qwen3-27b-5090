@@ -4,9 +4,10 @@
 // 2 ring, the M-RoPE table, its position, page table and pinned I/O) at its parking area and at the slot buffers of
 // its lane, its host state swapped in (seq_exchange): the single-sequence code (the drafts, the sampler, the commit)
 // then runs on it as it is. The verify runs every lane's rows in one forward (run() with lanes_on_): what does not
-// depend on the sequence or on the row count over all the rows, the rest per lane (each_lane). Each lane's tokens are
-// the ones its spec_step would give: the per-row products (skinny_gg, the MoE as decode steps) do not depend on the
-// row count, the per-lane parts run as a single step's verify of that lane.
+// depend on the sequence or on the row count over all the rows; the GDN delta rule and the attention (positions, pages,
+// selections) in one launch with a table of the lanes (qw4::GdnLanes, qw4::Rows); the rest per lane (each_lane). Each
+// lane's tokens are the ones its spec_step would give: the per-row products (skinny_gg, the MoE as decode steps) do not
+// depend on the row count, the per-lane parts run each lane's rows with a single step's arithmetic.
 #include <algorithm>
 #include <climits>
 #include <cstring>

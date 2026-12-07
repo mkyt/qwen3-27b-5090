@@ -565,7 +565,7 @@ void Qwen4Model::alloc_buffers() {
   idxk_ = dalloc_t<float>(size_t(C) * M::kIdxDim);
   idxq_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
   idxqn_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
-  attn_ws_ = static_cast<float*>(dalloc(qw4::qsa_attention_ws_bytes(C)));
+  attn_ws_ = static_cast<float*>(dalloc(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : 0)));
   lin_ws_bytes_ = size_t(C) * 8 * 288 * 4;  // (the router's 8 K splits)
   lin_ws_[0] = static_cast<float*>(dalloc(lin_ws_bytes_));
   lin_ws_[1] = static_cast<float*>(dalloc(lin_ws_bytes_));
@@ -663,7 +663,7 @@ void Qwen4Model::alloc_context() {
   for (int i = 0; i < M::kLayers; i++)
     if (M::is_attn(i)) alloc_state(st_[i]);
   if (mtp_) alloc_state(mtp_st_);
-  sel_ws_ = static_cast<float*>(dalloc(qw4::qsa_select_ws_bytes(chunk_, L)));
+  sel_ws_ = static_cast<float*>(dalloc(qw4::qsa_select_ws_bytes(std::max(chunk_, vrows_), L)));
   const int tab = L / qw4::kPageTokens;
   pt_d_ = dalloc_t<int>(tab);
   Q27_CUDA(cudaHostAlloc(&pt_host_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
@@ -805,7 +805,17 @@ void Qwen4Model::gdn(int i, int T) {
                         go_ + r * M::kVHeads * M::kVDim, s_);
   };
   if (lanes_on_) {  // (each lane on its own state, not updated: commit replays into it; the other copy a scratch)
-    each_lane([&](int, int r0, int k) { keep(r0, k); });
+    qw4::GdnLanes gl{};
+    each_lane([&](int z, int r0, int k) {
+      gl.n = z + 1, gl.r0[z] = r0, gl.k[z] = k;
+      gl.conv[z] = conv_st(gi, c), gl.conv_out[z] = conv_st(gi, 1 - c), gl.ssm[z] = ssm_st(gi, c);
+    });
+    const size_t V = size_t(vrows_);
+    float *q = vq_ + gi * V * M::kKHeads * M::kKDim, *kk = vk_ + gi * V * M::kKHeads * M::kKDim,
+          *v = vv_ + gi * V * M::kVHeads * M::kVDim, *g = vg_ + gi * V * M::kVHeads, *b = vb_ + gi * V * M::kVHeads;
+    qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, vraw_ + gi * V * M::kConvDim, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
+                        L.dt, q, kk, v, g, b, s_);
+    qw4::gdn_recurrent_lanes(q, kk, v, g, b, gl, go_, s_);
   } else if (spec_) {
     keep(0, T);
   } else if (T <= 4) {
@@ -823,41 +833,29 @@ void Qwen4Model::gdn(int i, int T) {
 
 void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
   constexpr int HD = M::kHeadDim, IQ = M::kIdxHeads * M::kIdxDim;
+  // The rows: this sequence's, or a batched verify's lanes, each at its position, on its pages, with its M-RoPE
+  // (images).
+  qw4::Rows R;
+  if (lanes_on_)
+    each_lane([&](int z, int r0, int k) {
+      R.n = z + 1, R.r0[z] = r0, R.k[z] = k, R.pos[z] = pos_d_, R.pt[z] = pt_d_;
+      R.mr[z] = vision_ ? mrope() : qw4::Mrope{};
+    });
+  else
+    R = qw4::Rows::one(T, pos, pt_d_, vision_ ? mrope() : qw4::Mrope{});
   // The indexer and the selection on the side stream, beside the q / k / v GEMM.
-  // (a batched verify: per lane, at its position and on its pages; pos is then each bound lane's pos_d_)
-  auto lanes = [&](auto&& f) {
-    if (lanes_on_)
-      each_lane([&](int, int r0, int k) { f(r0, k, pos_d_); });
-    else
-      f(0, T, pos);
-  };
   fork();
   qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
   qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
-  lanes([&](int r0, int k, const int* p) {
-    const size_t r = size_t(r0);
-    const qw4::Mrope mr = vision_ ? mrope() : qw4::Mrope{};  // (M-RoPE: images)
-    qw4::idx_store(idxk_ + r * M::kIdxDim, k, p, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, s2_, mr, pt_d_);
-    qw4::norm_rope(idxq_ + r * IQ, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, k, p, M::kEps,
-                   idxqn_ + r * IQ, s2_, mr);
-    qw4::qsa_select(idxqn_ + r * IQ, S.idx_pooled, k, p, max_tokens_, sel_ + r * M::kSelGroups, nsel_ + r, sel_ws_,
-                    s2_, pt_d_);
-  });
+  qw4::idx_store(idxk_, R, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, s2_);
+  qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, R, M::kEps, idxqn_, s2_);
+  qw4::qsa_select(idxqn_, S.idx_pooled, R, max_tokens_, sel_, nsel_, sel_ws_, s2_);
   mm(L.qkv, T, qg_);  // q | gate, k, v
-  constexpr size_t QN = size_t(M::kHeads) * HD, KN = size_t(M::kKvHeads) * HD;
-  lanes([&](int r0, int k, const int* p) {
-    const size_t r = size_t(r0);
-    const qw4::Mrope mr = vision_ ? mrope() : qw4::Mrope{};
-    qw4::norm_rope(qg_ + r * kQkv, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, k, p, M::kEps, qn_ + r * QN, s_, mr);
-    qw4::norm_rope(qg_ + r * kQkv + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, k, p, M::kEps, kn_ + r * KN, s_, mr);
-    qw4::kv_store(kn_ + r * KN, qg_ + r * kQkv + kQg + kKv, kQkv, k, p, S.kc, S.vc, s_, pt_d_);
-  });
+  qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, R, M::kEps, qn_, s_);
+  qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
+  qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, s_);
   join();
-  lanes([&](int r0, int k, const int* p) {
-    const size_t r = size_t(r0);
-    qw4::qsa_attention(qn_ + r * QN, qg_ + r * kQkv, kQkv, S.kc, S.vc, sel_ + r * M::kSelGroups, nsel_ + r, k, p,
-                       xq_ + r * QN, xds_ + r * QN / 32, attn_ws_, s_, pt_d_);
-  });
+  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, sel_, nsel_, R, xq_, xds_, attn_ws_, s_);
   mm(L.o, T, y_);
 }
 
