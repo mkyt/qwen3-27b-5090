@@ -155,7 +155,10 @@ struct Rows {
 void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, const Rows& R, float eps,
                float* out, cudaStream_t s);
 // K, V (k [T][2][256] normalized, v rows ldv apart) -> f16 caches [L][2][256] at pos0.
-void kv_store(const float* k, const float* v, int ldv, const Rows& R, __half* kc, __half* vc, cudaStream_t s);
+// The QSA KV cache: a K plane and a V plane, row cell * kKvHeads + head of kv_row_bytes<M>(kv, k) bytes (f16 for
+// KvType::BF16, E4M3, NVFP4; FP8_NVFP4: K E4M3, V NVFP4).
+void kv_store(const float* k, const float* v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
+              cudaStream_t s);
 // The indexer's raw keys k [T][128] -> raw [L][128] at pos0; then the groups that became complete, g in
 // [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w).
 void idx_store(const float* k, const Rows& R, float* raw, const float* w, float eps, float* pooled, cudaStream_t s);
@@ -168,8 +171,9 @@ size_t qsa_select_ws_bytes(int T, int L);
 // out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
 // sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart). The result as q8_1 (qo [T][4096],
 // ds [T][128]).
-void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
-                   const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws, cudaStream_t s);
+void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
+                   const int32_t* sel, const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws,
+                   cudaStream_t s);
 // ws of qsa_attention for up to T tokens of one sequence or lane_rows of lanes (the splits' partials)
 size_t qsa_attention_ws_bytes(int T, int lane_rows = 0);
 

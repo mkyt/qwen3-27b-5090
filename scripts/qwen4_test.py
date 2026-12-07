@@ -13,7 +13,7 @@ Suites (--suites, comma-separated; default all):
             (also seq_suspend), the output equals a run without checkpoints; checkpoints are evicted when needed
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
 
-    docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80]
+    docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80] [--kv-dtype nvfp4]
 
 The weights are the tested Qwen4-35B-A3B GGUF (--model another) and both drafters: QWEN4_SPEC=mtp:3
 scripts/download_weights.py --weights unsloth/Qwen4-35B-A3B-GGUF@85a51187d937d87d799be9a10fa30732ee31432c:UD-Q4_K_XL
@@ -486,6 +486,8 @@ def main():
     ap.add_argument("--n", type=int, default=80, help="tokens generated per sequence (features: also the plain run)")
     ap.add_argument("--model", help="the Qwen4-35B-A3B GGUF (default: the pinned download)")
     ap.add_argument("--drafts", help="the drafters, comma-separated: MTP GGUF, DFlash 2 directory (default: downloads)")
+    ap.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
+                    help="the KV cache (bf16: f16 for Qwen4; default bf16)")
     args = ap.parse_args()
     suites = [s for s in args.suites.split(",") if s]
     if bad := set(suites) - set(SUITES):
@@ -505,8 +507,8 @@ def main():
         tokenizer = Tokenizer.from_file(str(paths.qwen4_tokenizer(model)))
     except (ImportError, OSError, AttributeError) as e:
         print(f"no tokenizer ({e}): the EOS checks are skipped")
-    eng = Engine(model, max_tokens=16384, prefill_chunk=1024, draft=drafts)
-    print(f"parking areas {eng.park_slots}, lanes {eng.max_lanes}", flush=True)
+    eng = Engine(model, max_tokens=16384, prefill_chunk=1024, draft=drafts, kv_dtype=args.kv_dtype)
+    print(f"parking areas {eng.park_slots}, lanes {eng.max_lanes}, KV {args.kv_dtype}", flush=True)
     for s in suites:
         if s == "features":
             suite_features(eng, max(args.n, 64), tokenizer)

@@ -15,7 +15,7 @@ is decided while it runs: a target number, room in the KV pool, MIN_SEQ_TPS). If
 dies (a CUDA error), requests in flight fail with 503, /health answers 503 and a new engine is started.
 Requests are cancelled when the client disconnects or a stop string matches.
 
-    python frontend/server.py [--port 8000] [--max-tokens 262144] [--kv-dtype nvfp4|fp8|bf16] [--spec dspine|dflash2|none]
+    python frontend/server.py [--port 8000] [--max-tokens 262144] [--kv-dtype nvfp4|fp8k_nvfp4v|fp8|bf16] [--spec dspine|dflash2|none]
 """
 
 import argparse
@@ -43,8 +43,8 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 import structured  # noqa: E402
 import worker  # noqa: E402
-from launch import (ENGINE_ENV_DEFAULTS, Launch, default_max_seqs, default_spec, env_settings, gguf_check, model_dir,  # noqa: E402,F401
-                    model_type, set_engine_env, template_of)
+from launch import (ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
+                    env_settings, gguf_check, model_dir, model_type, set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
@@ -1773,7 +1773,8 @@ def main():
     ap.add_argument("--port", type=int, default=int(env("PORT", 8000)))
     ap.add_argument("--max-tokens", type=int, default=int(env("MAX_TOKENS", 262144)))
     ap.add_argument("--prefill-chunk", type=int, default=int(env("PREFILL_CHUNK", 2048)))
-    ap.add_argument("--kv-dtype", default=env("KV_DTYPE", "nvfp4"), choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
+    ap.add_argument("--kv-dtype", default=env("KV_DTYPE") or None, choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
+                    help="default: nvfp4, fp8 for Qwen4-35B-A3B (bf16: f16 there)")
     ap.add_argument("--spec", default=default_spec(), choices=["dspine", "dflash2", "none"])
     ap.add_argument("--weights", default=env("WEIGHTS", "gdnfp4"),
                     help="gdnfp4: GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "
@@ -1821,7 +1822,8 @@ def main():
             "user": tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
             "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
     # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
-    launch = Launch(base, dict(env_settings(), weights=args.weights, kv_dtype=args.kv_dtype, spec=args.spec,
+    launch = Launch(base, dict(env_settings(), weights=args.weights,
+                               kv_dtype=args.kv_dtype or default_kv_dtype(args.weights), spec=args.spec,
                                max_seqs=max(1, min(args.max_seqs or default_max_seqs(args.weights), 8)),
                                max_tokens=args.max_tokens),
                     tokenizer=fingerprint(path))

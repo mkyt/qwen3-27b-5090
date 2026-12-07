@@ -102,11 +102,18 @@ def default_max_seqs(weights):
     return 4 if is_qwen4(weights) else 8
 
 
+def default_kv_dtype(weights):
+    """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
+    NVFP4 +35%)."""
+    return "fp8" if is_qwen4(weights) else "nvfp4"
+
+
 def env_settings():
     """The start settings from the variables, by default the server's."""
     env = os.environ.get
     budget = env("VRAM_BUDGET_GIB")
-    return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE", "nvfp4"), "spec": default_spec(),
+    return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
+            "spec": default_spec(),
             "vision": env("VISION") or "host",
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))), MAX_SEQS)),
             "max_tokens": int(env("MAX_TOKENS", MAX_CONTEXT)), "vram_budget_gib": float(budget) if budget else None,
@@ -258,10 +265,10 @@ class Launch:
                "Q27_ACT_A4X2": s["act_a4x2"]}
         model, kv_dtype = str(path), s["kv_dtype"]
         if qwen4:
-            # Qwen4-35B-A3B (libqwen4): the GGUF, f16 KV (KV_DTYPE is not used), MAX_SEQS - 1 parking areas, the vision
-            # tower of the mmproj GGUF next to it (VISION as Qwen3.8-27B's); both drafters when spec is not none
+            # Qwen4-35B-A3B (libqwen4): the GGUF, the KV as KV_DTYPE (bf16: f16), MAX_SEQS - 1 parking areas, the
+            # vision tower of the mmproj GGUF next to it (VISION as Qwen3.8-27B's); both drafters when spec is not none
             # (DFlash 2 by default, QWEN4_SPEC picks).
-            model, kv_dtype = str(gg), "bf16"
+            model = str(gg)
             draft = qwen4_drafts(gg) if s["spec"] != "none" else None
             env.update(Q27_GGUF=None)
         return dict(self.base, model=model, model_dir=str(path), model_type="qwen4_moe" if qwen4 else "qwen3_5",

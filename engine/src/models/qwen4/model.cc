@@ -81,8 +81,10 @@ std::string table_file(const std::string& model) {
 
 }  // namespace
 
-Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& drafts)
+Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& drafts,
+                       KvType kv)
     : max_tokens_(max_tokens), chunk_(prefill_chunk) {
+  kv_type_ = kv;
   Q27_CHECK(max_tokens_ >= 16 && chunk_ >= 1 && chunk_ <= 8192, "max_tokens >= 16, prefill_chunk 1..8192");
   max_tokens_ = (max_tokens_ + 63) / 64 * 64;
   {
@@ -622,17 +624,19 @@ void Qwen4Model::alloc_buffers() {
   Q27_CUDA(cudaHostAlloc(&lp_h_, sizeof(Logprobs), cudaHostAllocDefault));
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  log("qwen4: ready, max_tokens %d, prefill chunk %d, %.2f GiB of VRAM free", max_tokens_, chunk_, fr / 1073741824.0);
+  static const char* kKvNames[] = {"f16", "fp8", "nvfp4", "fp8k_nvfp4v"};
+  log("qwen4: ready, max_tokens %d, KV %s, prefill chunk %d, %.2f GiB of VRAM free", max_tokens_,
+      kKvNames[int(kv_type_)], chunk_, fr / 1073741824.0);
 }
 
 namespace {
 
-// Device bytes of the context of L tokens: per attention layer (and the MTP's) the f16 K / V, the indexer's keys and
+// Device bytes of the context of L tokens: per attention layer (and the MTP's) the K / V, the indexer's keys and
 // their pooled groups; the selection's work area for chunks of C.
-size_t context_bytes(int L, int C, bool mtp) {
+size_t context_bytes(int L, int C, bool mtp, KvType kv) {
   using M = Qwen4_35B_A3B;
-  const size_t layer = size_t(L) * M::kKvHeads * M::kHeadDim * 2 * 2 + size_t(L) * M::kIdxDim * 4 +
-                       size_t(L / M::kGroup) * M::kIdxDim * 4;
+  const size_t layer = size_t(L) * M::kKvHeads * (kv_row_bytes<M>(kv, true) + kv_row_bytes<M>(kv, false)) +
+                       size_t(L) * M::kIdxDim * 4 + size_t(L / M::kGroup) * M::kIdxDim * 4;
   return layer * (M::kAttnLayers + (mtp ? 1 : 0)) + qw4::qsa_select_ws_bytes(C, L);
 }
 
@@ -646,14 +650,14 @@ void Qwen4Model::alloc_context() {
   // the display driver's margin, and room for the CUDA graphs and the kernels' lazy work areas
   const double margin = (m && *m ? atof(m) : 0.6) + 0.5;
   const size_t avail = fr > size_t(margin * 1073741824.0) ? fr - size_t(margin * 1073741824.0) : 0;
-  if (context_bytes(max_tokens_, chunk_, mtp_) > avail) {
+  if (context_bytes(max_tokens_, chunk_, mtp_, kv_type_) > avail) {
     const char* fit_env = getenv("MAX_TOKENS_FIT");
     const bool fit = fit_env && *fit_env == '1';
     int L = max_tokens_ / 1024 * 1024;
-    while (L >= 1024 && context_bytes(L, chunk_, mtp_) > avail) L -= 1024;
+    while (L >= 1024 && context_bytes(L, chunk_, mtp_, kv_type_) > avail) L -= 1024;
     Q27_CHECK(fit && L >= std::max(1024, chunk_),
               "not enough VRAM: a context of " + std::to_string(max_tokens_) + " tokens needs " +
-                  std::to_string(context_bytes(max_tokens_, chunk_, mtp_) >> 20) + " MiB, " +
+                  std::to_string(context_bytes(max_tokens_, chunk_, mtp_, kv_type_) >> 20) + " MiB, " +
                   std::to_string(avail >> 20) + " MiB are free (MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
     log("qwen4: max_tokens %d does not fit the free VRAM: lowered to %d (MAX_TOKENS_FIT)", max_tokens_, L);
     max_tokens_ = L;
@@ -662,8 +666,8 @@ void Qwen4Model::alloc_context() {
   pool_pages_ = L / qw4::kPageTokens;
   const size_t cells = size_t(pool_pages_) * qw4::kPageTokens;
   auto alloc_state = [&](State& S) {
-    S.kc = dalloc_t<__half>(cells * M::kKvHeads * M::kHeadDim);
-    S.vc = dalloc_t<__half>(cells * M::kKvHeads * M::kHeadDim);
+    S.kc = dalloc_t<uint8_t>(cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, true));
+    S.vc = dalloc_t<uint8_t>(cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, false));
     S.idx_raw = dalloc_t<float>(cells * M::kIdxDim);
     S.idx_pooled = dalloc_t<float>(cells / M::kGroup * M::kIdxDim);
   };
@@ -866,9 +870,9 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
   mm(L.qkv, T, qg_);  // q | gate, k, v
   qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, R, M::kEps, qn_, s_);
   qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
-  qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, s_);
+  qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, kv_type_, s_);
   join();
-  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, sel_, nsel_, R, xq_, xds_, attn_ws_, s_);
+  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, sel_, nsel_, R, xq_, xds_, attn_ws_, s_);
   mm(L.o, T, y_);
 }
 

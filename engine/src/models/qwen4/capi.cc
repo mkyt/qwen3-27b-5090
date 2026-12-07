@@ -17,14 +17,15 @@ using namespace q27::capi;
 
 extern "C" {
 
-// model_dir: the model GGUF (or its directory); kv_type: 0 (f16 KV, the only one so far); draft_dir: the drafters,
+// model_dir: the model GGUF (or its directory); kv_type: the KvType code (0: f16, 1 FP8, 2 NVFP4, 3 K FP8 + V NVFP4);
+// draft_dir: the drafters,
 // comma-separated (the MTP GGUF or its directory, a DFlash 2 drafter's directory), null / empty: none.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   Qwen4Model* m = nullptr;
   guard([&] {
-    Q27_CHECK(kv_type == 0, "qwen4: only the default KV type (f16) so far");
+    Q27_CHECK(kv_type >= 0 && kv_type <= 3, "qwen4: KV type code 0..3");
     m = new Qwen4Model(model_dir, max_tokens > 0 ? max_tokens : 32768, prefill_chunk > 0 ? prefill_chunk : 1024,
-                       draft_dir ? draft_dir : "");
+                       draft_dir ? draft_dir : "", KvType(kv_type));
   });
   return m;
 }

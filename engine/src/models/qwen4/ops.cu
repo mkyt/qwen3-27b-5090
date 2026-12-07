@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "kv_quant.cuh"
 #include "launch.cuh"
 #include "mma.cuh"
 #include "qwen4.h"
@@ -862,18 +863,45 @@ __device__ __forceinline__ int64_t pgroup(const int* pt, int g) {
   return pt ? (int64_t(pt[g / GP]) * GP) | (g % GP) : g;
 }
 
-__global__ void kv_store_kernel(const float* k, const float* v, int ldv, int T, const __grid_constant__ Rows R,
-                                __half* kc, __half* vc) {
+// The QSA KV cache (KvType, as Qwen3.8-27B's): a K plane and a V plane per layer, row (cell, KV head) =
+// cell * kKvHeads + head of kv_bytes(format) bytes: f16 values (kF16), E4M3 (kF8) or NVFP4 (kF4: codes then scales,
+// kv_quant.cuh). The attention kernels convert rows to f16 (exact for all three).
+enum KvFmt : int { kF16 = 0, kF8 = 1, kF4 = 2 };
+template <int F>
+constexpr int kv_bytes() {
+  return F == kF16 ? 2 * M::kHeadDim : F == kF8 ? M::kHeadDim : M::kHeadDim / 2 + M::kHeadDim / 16;
+}
+template <int F, class P>
+__device__ __forceinline__ P* kv_at(P* plane, int64_t cell, int head) {
+  return plane + (cell * M::kKvHeads + head) * kv_bytes<F>();
+}
+// Dims d0 .. d0 + 7 (d0 % 8 == 0) of a row as 8 f16.
+template <int F>
+__device__ __forceinline__ uint4 kv_load8(const uint8_t* row, int d0) {
+  if constexpr (F == kF16) return *reinterpret_cast<const uint4*>(row + 2 * d0);
+  else if constexpr (F == kF8) return fp8x8_to_f16(*reinterpret_cast<const uint2*>(row + d0));
+  else return load8_fp4_h<M>(row, d0);
+}
+// Dim d of a row (thread d of the row's kHeadDim threads; kF4 quantizes over 16 adjacent lanes).
+template <int F>
+__device__ __forceinline__ void kv_put(uint8_t* row, float x, int d) {
+  if constexpr (F == kF16) reinterpret_cast<__half*>(row)[d] = __float2half_rn(x);
+  else if constexpr (F == kF8) row[d] = to_kv<uint8_t>(x);
+  else store_fp4<M>(row, x, d);
+}
+
+// Block per (row t, KV head), kHeadDim threads.
+template <int KF, int VF>
+__global__ void kv_store_kernel(const float* k, const float* v, int ldv, const __grid_constant__ Rows R, uint8_t* kc,
+                                uint8_t* vc) {
   pdl_trigger();
   pdl_wait();
-  constexpr int W = M::kKvHeads * M::kHeadDim;
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= int64_t(T) * W) return;
-  const int64_t t = i / W, c = i % W;
-  const RowAt ra = row_at(R, int(t));
+  constexpr int D = M::kHeadDim;
+  const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+  const RowAt ra = row_at(R, t);
   const int64_t cell = pcell(ra.pt, ra.p);
-  kc[cell * W + c] = __float2half_rn(k[i]);
-  vc[cell * W + c] = __float2half_rn(v[t * ldv + c]);
+  kv_put<KF>(kv_at<KF>(kc, cell, h), k[(int64_t(t) * M::kKvHeads + h) * D + d], d);
+  kv_put<VF>(kv_at<VF>(vc, cell, h), v[int64_t(t) * ldv + h * D + d], d);
 }
 
 __global__ void idx_raw_kernel(const float* k, int T, const __grid_constant__ Rows R, float* raw) {
@@ -1132,12 +1160,13 @@ constexpr int kAttnSplitMax = 16;  // tokens up to which qsa_attention splits
 constexpr int kAttnTile = 32;
 constexpr int kKRow = M::kHeadDim + 8;  // K tile row in halves (padded: lanes reading rows j are conflict-free)
 
-__global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, const __half* kc, const __half* vc,
+template <int KF, int VF>
+__global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                              const int32_t* sel, const int32_t* nsel,
                                                              const __grid_constant__ Rows R, int splits, float* part) {
   pdl_trigger();
   pdl_wait();
-  constexpr int D = M::kHeadDim, W = M::kKvHeads * D, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
+  constexpr int D = M::kHeadDim, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
   __shared__ float qs[rep][D];
   __shared__ __align__(16) __half ks[kAttnTile][kKRow];
   __shared__ __align__(16) __half vs[kAttnTile][D];
@@ -1164,7 +1193,7 @@ __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, con
       const int isv = i / (kAttnTile * (D / 8)), j = (i / (D / 8)) % kAttnTile, piece = i % (D / 8);
       const int c = cid[j];
       uint4 v = make_uint4(0, 0, 0, 0);
-      if (c >= 0) v = *reinterpret_cast<const uint4*>((isv ? vc : kc) + int64_t(c) * W + kvh * D + piece * 8);
+      if (c >= 0) v = isv ? kv_load8<VF>(kv_at<VF>(vc, c, kvh), piece * 8) : kv_load8<KF>(kv_at<KF>(kc, c, kvh), piece * 8);
       *reinterpret_cast<uint4*>(isv ? &vs[j][piece * 8] : &ks[j][piece * 8]) = v;
     }
     __syncthreads();
@@ -1246,12 +1275,13 @@ __device__ __forceinline__ int scan128(int v, int* total) {
 // qsa_attn_split_kernel's (one split).
 constexpr int kPairMax = 2 * M::kSelGroups + 1;  // union entries (groups)
 
-__global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, const __half* kc, const __half* vc,
+template <int KF, int VF>
+__global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                                const int32_t* sel, const int32_t* nsel, int T,
                                                                const int* posp, float* part, const int* pt) {
   pdl_trigger();
   pdl_wait();
-  constexpr int D = M::kHeadDim, W = M::kKvHeads * D, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
+  constexpr int D = M::kHeadDim, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
   static_assert(rep == 8 && D == 256, "qsa_attn_pair_kernel: 8 query heads of 256 dims per KV head");
   extern __shared__ __align__(16) uint8_t smem[];
   __shared__ __align__(16) __half ps[16][kMmaTile + 8];
@@ -1322,25 +1352,34 @@ __global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, c
     c = gr * G + ci % G;
     return ((e & 1) || (gr == na && c <= pa) ? 1 : 0) | ((e & 2) || (gr == nb && c <= pa + 1) ? 2 : 0);
   };
+  // V: f16 rows double-buffered by cp.async (kF16), else the stored rows double-buffered raw (kVRaw bytes from
+  // kRawAt) and converted into one f16 buffer per tile.
+  constexpr int kVB = kv_bytes<VF>(), kVPieces = kVB / 16, kRawAt = kMmaTile * kMmaRow * 2;
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem));
   auto issue_v = [&](int tile) {
     const int i0 = tile * kMmaTile;
-    for (int i = threadIdx.x; i < kMmaTile * (D / 8); i += 128) {
-      const int j = i / (D / 8), piece = i % (D / 8);
+    for (int i = threadIdx.x; i < kMmaTile * kVPieces; i += 128) {
+      const int j = i / kVPieces, piece = i % kVPieces;
       int c;
       const int mb = member(i0 + j, c);
-      const uint32_t dst = sbase + uint32_t(((tile % 2) * kMmaTile * kMmaRow + j * kMmaRow + piece * 8) * 2);
-      cp_async16z(dst, vc + pcell(pt, c) * W + kvh * D + piece * 8, mb != 0);
+      const uint32_t dst = VF == kF16 ? sbase + uint32_t(((tile % 2) * kMmaTile * kMmaRow + j * kMmaRow + piece * 8) * 2)
+                                      : sbase + uint32_t(kRawAt + ((tile % 2) * kMmaTile + j) * kVB + piece * 16);
+      cp_async16z(dst, kv_at<VF>(vc, pcell(pt, c), kvh) + piece * 16, mb != 0);
     }
     cp_commit();
   };
-  uint4 kr[8];
+  // K: this lane's 64 dims 64 tq .. 64 tq + 63 of its cell, as stored (kr: f16 8 words, FP8 4, NVFP4 2 and the 4
+  // scales in ksc), converted to f16 (kh) before the tile's MMAs.
+  uint4 kr[KF == kF16 ? 8 : KF == kF8 ? 4 : 2];
+  uint32_t ksc = 0;
   auto load_k = [&](int tile) {
     int c;
     const int mb = member(tile * kMmaTile + 8 * warp + g, c);
-    const uint4* src = reinterpret_cast<const uint4*>(kc + pcell(pt, c) * W + kvh * D + 64 * tq);
+    const uint8_t* row = kv_at<KF>(kc, pcell(pt, c), kvh);
+    const uint4* src = reinterpret_cast<const uint4*>(row + (KF == kF16 ? 128 : KF == kF8 ? 64 : 32) * tq);
 #pragma unroll
-    for (int i = 0; i < 8; i++) kr[i] = mb ? __ldg(src + i) : make_uint4(0, 0, 0, 0);
+    for (int i = 0; i < int(sizeof(kr) / 16); i++) kr[i] = mb ? __ldg(src + i) : make_uint4(0, 0, 0, 0);
+    if constexpr (KF == kF4) ksc = mb ? __ldg(reinterpret_cast<const uint32_t*>(row + D / 2) + tq) : 0u;
   };
   const int tiles = (nuc + kMmaTile - 1) / kMmaTile;
   issue_v(0);
@@ -1363,10 +1402,23 @@ __global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, c
 #pragma unroll
   for (int j = 0; j < 8; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
   for (int tile = 0; tile < tiles; tile++) {
+    uint4 kh[8];
+    if constexpr (KF == kF16) {
+#pragma unroll
+      for (int i = 0; i < 8; i++) kh[i] = kr[i];
+    } else if constexpr (KF == kF8) {
+#pragma unroll
+      for (int i = 0; i < 4; i++)
+        kh[2 * i] = fp8x8_to_f16(make_uint2(kr[i].x, kr[i].y)), kh[2 * i + 1] = fp8x8_to_f16(make_uint2(kr[i].z, kr[i].w));
+    } else {
+#pragma unroll
+      for (int b = 0; b < 2; b++) fp4x32_to_f16(reinterpret_cast<const uint32_t*>(&kr[b]), ksc >> (16 * b),
+                                                reinterpret_cast<uint32_t*>(&kh[4 * b]));
+    }
     float sc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int kk = 0; kk < D / 16; kk++) {
-      const uint4 w4 = kr[kk / 2];
+      const uint4 w4 = kh[kk / 2];
       const uint32_t b[2] = {kk % 2 ? w4.z : w4.x, kk % 2 ? w4.w : w4.y};
       mma_f16_16816(sc, qa[kk], b);
     }
@@ -1411,7 +1463,16 @@ __global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, c
       const int row = g + 8 * r;
       l[r] = l[r] * corr[r] + (red_l[0][row] + red_l[1][row]) + (red_l[2][row] + red_l[3][row]);
     }
-    const uint32_t vb = sbase + uint32_t((tile % 2) * kMmaTile * kMmaRow * 2);
+    if constexpr (VF != kF16) {  // the raw tile to the f16 buffer
+      const uint8_t* raw = smem + kRawAt + (tile % 2) * kMmaTile * kVB;
+      __half* vh = reinterpret_cast<__half*>(smem);
+      for (int i = threadIdx.x; i < kMmaTile * (D / 8); i += 128) {
+        const int j = i / (D / 8), piece = i % (D / 8);
+        *reinterpret_cast<uint4*>(vh + j * kMmaRow + piece * 8) = kv_load8<VF>(raw + j * kVB, piece * 8);
+      }
+      __syncthreads();
+    }
+    const uint32_t vb = sbase + uint32_t((VF == kF16 ? tile % 2 : 0) * kMmaTile * kMmaRow * 2);
 #pragma unroll
     for (int kk = 0; kk < kMmaTile / 16; kk++) {
       const uint32_t a[4] = {*reinterpret_cast<const uint32_t*>(&ps[g][16 * kk + c2]),
@@ -1861,11 +1922,33 @@ void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const flo
   Q27_CUDA(cudaGetLastError());
 }
 
-void kv_store(const float* k, const float* v, int ldv, const Rows& R, __half* kc, __half* vc, cudaStream_t s) {
+template <int KF, int VF>
+void pair_smem_once() {
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(qsa_attn_pair_kernel<KF, VF>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmem));
+    return true;
+  }();
+  (void)set;
+}
+
+// The kernel template of a KvType: f(KF, VF) with the K / V formats as integral constants.
+template <class F>
+void kv_dispatch(KvType t, F&& f) {
+  switch (t) {
+    case KvType::BF16: f(std::integral_constant<int, kF16>{}, std::integral_constant<int, kF16>{}); break;
+    case KvType::FP8: f(std::integral_constant<int, kF8>{}, std::integral_constant<int, kF8>{}); break;
+    case KvType::NVFP4: f(std::integral_constant<int, kF4>{}, std::integral_constant<int, kF4>{}); break;
+    case KvType::FP8_NVFP4: f(std::integral_constant<int, kF8>{}, std::integral_constant<int, kF4>{}); break;
+  }
+}
+
+void kv_store(const float* k, const float* v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
+              cudaStream_t s) {
   const int T = R.rows();
   if (T == 0) return;
-  launch_pdl(kv_store_kernel, dim3(blocks(int64_t(T) * M::kKvHeads * M::kHeadDim, 256)), dim3(256), 0, s, k, v, ldv, T,
-             R, kc, vc);
+  kv_dispatch(kv, [&](auto KF, auto VF) {
+    launch_pdl(kv_store_kernel<KF, VF>, dim3(T, M::kKvHeads), dim3(M::kHeadDim), 0, s, k, v, ldv, R, kc, vc);
+  });
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1913,25 +1996,26 @@ void qsa_select(const float* q, const float* pooled, const Rows& R, int L, int32
   }
 }
 
-void qsa_attention(const float* q, const float* qg, int ldg, const __half* kc, const __half* vc, const int32_t* sel,
-                   const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws, cudaStream_t s) {
+void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
+                   const int32_t* sel, const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws,
+                   cudaStream_t s) {
   const int T = R.rows();
   if (T == 0) return;
   const int splits = R.kmax() <= kAttnSplitMax ? kAttnSplits : 1;  // (as each lane alone)
   if (splits > 1) {
-    launch_pdl(qsa_attn_split_kernel, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, R, splits,
-               ws);
+    kv_dispatch(kv, [&](auto KF, auto VF) {
+      launch_pdl(qsa_attn_split_kernel<KF, VF>, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, R,
+                 splits, ws);
+    });
   } else {
     Q27_CHECK(R.n == 1, "qsa_attention: many tokens of one sequence only");
     const int* pos = R.pos[0];
     const int* pt = R.pt[0];
-    static const bool set = [] {
-      Q27_CUDA(cudaFuncSetAttribute(qsa_attn_pair_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmem));
-      return true;
-    }();
-    (void)set;
-    launch_pdl(qsa_attn_pair_kernel, dim3((T + 1) / 2, M::kKvHeads), dim3(128), kMmaSmem, s, q, kc, vc, sel, nsel, T,
-               pos, ws, pt);
+    kv_dispatch(kv, [&](auto KF, auto VF) {
+      pair_smem_once<KF, VF>();
+      launch_pdl(qsa_attn_pair_kernel<KF, VF>, dim3((T + 1) / 2, M::kKvHeads), dim3(128), kMmaSmem, s, q, kc, vc, sel,
+                 nsel, T, pos, ws, pt);
+    });
   }
   Q27_CUDA(cudaGetLastError());
   launch_pdl(qsa_attn_combine_kernel, dim3(T, M::kHeads), dim3(M::kHeadDim), 0, s, ws, splits, qg, ldg, qo, ds);

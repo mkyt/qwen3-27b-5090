@@ -314,7 +314,7 @@ to change it. The most useful ones:
 | --- | --- | --- |
 | `MAX_TOKENS` | 262144 | Context limit of one request |
 | `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
-| `KV_DTYPE` | `nvfp4` | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` |
+| `KV_DTYPE` | `nvfp4` (`fp8` for Qwen4-35B-A3B) | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` (f16 for Qwen4-35B-A3B) |
 | `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF named as llama.cpp names it (experimental: `ORG/NAME:QUANT` or a `.gguf` file, [GGUF files](docs/configuration.md#gguf-files); unsloth's `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` is closer to the BF16 original, prefill about 0.35 times and decode about 0.85 times as fast, [benchmarks](docs/benchmarks.md#gguf-weights-experimental)), another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
 | `SPEC` | `dspine` | `dspine`, `dflash2` or `none` |
 | `VISION` | `host` | `host`, `fp8`, `bf16` (vision tower placement) or `off` |

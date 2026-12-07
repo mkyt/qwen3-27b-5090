@@ -27,7 +27,9 @@ class Qwen4Model {
   // file next to it (QWEN4_PLE_TABLE names another one). prefill_chunk: tokens per forward call at most.
   // drafts: the drafters, comma-separated (empty: none): the GGUF of the MTP block (or a directory holding one), the
   // directory of a DFlash 2 drafter (config.json + model.safetensors).
-  Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& drafts = "");
+  // kv: the QSA KV cache (KvType::BF16 stands for f16 here).
+  Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chunk, const std::string& drafts = "",
+             KvType kv = KvType::BF16);
   ~Qwen4Model();
   Qwen4Model(const Qwen4Model&) = delete;
   Qwen4Model& operator=(const Qwen4Model&) = delete;
@@ -206,7 +208,7 @@ class Qwen4Model {
   };
   struct State {  // per layer
     int gi = -1;              // GDN: index among the GDN layers (the conv / ssm states: conv(gi, copy), ssm(gi, copy))
-    __half *kc = nullptr, *vc = nullptr;  // QSA [L][2][256]
+    uint8_t *kc = nullptr, *vc = nullptr;  // QSA [L][2] rows of kv_row_bytes (KV_DTYPE: f16, FP8, NVFP4)
     float *idx_raw = nullptr, *idx_pooled = nullptr;  // QSA [L][128], [L / 4 + 1][128]
   };
 
@@ -267,6 +269,7 @@ class Qwen4Model {
   int lmask_ = 0;             // sample_launch: the lane's first mask row (kLaneSlot z)
   int vrows_ = kSpecMax;      // rows of the kept GDN inputs per layer (the lanes' rows packed)
   int nlanes_ = 1;            // MAX_SEQS
+  KvType kv_type_ = KvType::BF16;
   std::vector<size_t> region_off_;  // offsets of seq_regions in an area
   int* lane_pos_d_ = nullptr;   // [kMaxLanes]: a parked lane's position (slot z)
   int* lane_pos_h_ = nullptr;   // (pinned)
