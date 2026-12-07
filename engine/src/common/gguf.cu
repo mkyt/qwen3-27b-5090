@@ -1217,6 +1217,7 @@ void launch_many(const GgParams& p, cudaStream_t s) {
 // lanes: one tile, contiguous) and the token's q8_1 codes as broadcasts. The fp32 updates per sub-block are
 // gg_vec_kernel's.
 struct GgMoeParams {
+  int A;                        // assignments
   int K, rows, topk;            // input width, rows per expert (gate / up: I; down: N), assignments per token
   const int8_t* a;              // gate / up: the tokens [T][K]; down: the assignments' rows [A][K]
   const float2* ds;
@@ -1254,11 +1255,204 @@ __device__ __forceinline__ float vec_sub(const RowFrag& f, const int8_t* x, floa
 }
 
 // A warp's 32 rows (two tiles of 16) of the kN matrices at base[j] (tile of chunk c at + c * 16 U; the second tile
+// chunks * 16 U after the first) for chunk c: copied (cp.async, contiguous 16-byte pieces) into the warp's slot of
+// shared memory, one commit group.
+template <GgType kT, int kN>
+__device__ __forceinline__ void moe_issue(const uint8_t* const (&base)[kN], int chunks, int c, uint32_t slot) {
+  constexpr int U = gg_unit_bytes(kT);
+  const int lane = threadIdx.x % 32;
+#pragma unroll
+  for (int j = 0; j < kN; j++) {
+    const uint8_t* t0 = base[j] + int64_t(c) * 16 * U;
+    const uint8_t* t1 = t0 + int64_t(chunks) * 16 * U;
+    for (int i = lane; i < 2 * U; i += 32)  // 2 tiles of U 16-byte pieces
+      cp_async16(slot + j * 32 * U + 16 * i, (i < U ? t0 : t1 - 16 * U) + 16 * i);
+  }
+  cp_async_commit();
+}
+
+// One item's dots of a warp: chunks c = c0, c0 + step, ... (< chunks), chunk c0's tiles already issued into the slot
+// (later_group: a commit group was issued after them). Each lane reads its row's unit into registers
+// (gg_vec_kernel's pattern); once the slot is read, the following chunk is issued into it, after the last one
+// next() (the next item's first chunk), so the copies run under the decoding.
+template <GgType kT, int kN, class Next>
+__device__ __forceinline__ void moe_row_dots(const uint8_t* const (&base)[kN], int chunks, uint32_t slot,
+                                             const uint8_t* slot_p, const int8_t* x, const float2* ds, int c0,
+                                             int step, bool later_group, Next next, float (&acc)[kN]) {
+  constexpr int U = gg_unit_bytes(kT);
+  const int lane = threadIdx.x % 32;
+  const uint8_t* mine = slot_p + (lane / 16) * 16 * U + (lane % 16) * U;
+  for (int c = c0; c < chunks; c += step) {
+    if (c == c0 && later_group)
+      cp_async_wait<1>();
+    else
+      cp_async_wait<0>();
+    __syncwarp();
+    uint32_t w[kN][U / 4];
+#pragma unroll
+    for (int j = 0; j < kN; j++) lds_unit<kT>(w[j], mine + j * 32 * U);
+    __syncwarp();  // (the slot is read)
+    if (c + step < chunks)
+      moe_issue<kT, kN>(base, chunks, c + step, slot);
+    else
+      next();
+#pragma unroll
+    for (int u = 0; u < kChunk / 32; u++) {
+      const float2 da = ds[c * 8 + u];
+      const int8_t* xs = x + c * kChunk + 32 * u;
+#pragma unroll
+      for (int j = 0; j < kN; j++) acc[j] = vec_sub<kT>(decode_row<kT>(w[j], u), xs, da, acc[j]);
+    }
+  }
+}
+
+// A CTA of kMoeWarps warps: kMoeWarps / ks row blocks of 32 rows, each split over ks warps along K (ks = the
+// chunks, at most kMoeWarps: a power of 2); the ks partials are summed in warp order through shared memory. A CTA
+// takes the assignments blockIdx.y, + gridDim.y, ... one after the other: the next assignment's activation row
+// (double-buffered in shared memory) and first chunks are copied while the current one is decoded. Dynamic shared
+// memory: the warps' tile slots (kN * 32 U bytes each), then the two activation rows. An (assignment, row)'s
+// arithmetic does not depend on the grid.
+// kMoeOwnMax: assignments up to which a CTA takes one (gg_moe_gate_up_kernel / gg_moe_down_kernel: about 1% faster
+// for a single sequence's verify in the engine), above it gg_moe_kernel.
+constexpr int kMoeWarps = 8, kMoeMaxK = 4096, kMoeOwnMax = 64;
+__host__ __device__ constexpr int moe_ks(int chunks) {
+  return chunks >= 8 ? 8 : chunks >= 4 ? 4 : chunks >= 2 ? 2 : 1;
+}
+// The CTA's copy of an activation row in shared memory: x [K] int8, then ds [K / 32] (K + K / 4 bytes).
+constexpr int moe_act_bytes(int K) { return K + K / 4; }
+// The activation row (x [K] int8, ds [K / 32]) into m by cp.async, one commit group (every thread).
+__device__ __forceinline__ void moe_stage(uint8_t* m, const int8_t* x, const float2* ds, int K) {
+  const uint32_t sx = uint32_t(__cvta_generic_to_shared(m)), sd = sx + K;
+  for (int i = threadIdx.x; i < K / 16; i += blockDim.x) cp_async16(sx + 16 * i, reinterpret_cast<const uint8_t*>(x) + 16 * i);
+  for (int i = threadIdx.x; i < K / 64; i += blockDim.x) cp_async16(sd + 16 * i, reinterpret_cast<const uint8_t*>(ds) + 16 * i);
+  cp_async_commit();
+}
+
+// kGateUp: grid (rows / 32 / (kMoeWarps / ks), CTAs over the assignments): gate and up of 32 rows, then
+// silu(gate) * up quantized to q8_1 (the 32 rows are one q8_1 block; quant_q8_1_16's arithmetic). Else (down):
+// y[a] = expert(a) . hq[a].
+template <GgType kT, bool kGateUp>
+__global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_kernel(GgMoeParams p) {
+  constexpr int U = gg_unit_bytes(kT), kN = kGateUp ? 2 : 1;
+  __shared__ float red[kMoeWarps][kN][32];
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_trigger();
+  pdl_wait();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
+  const int ks = min(moe_ks(chunks), nw), k = blockIdx.x * (nw / ks) + warp / ks, kw = warp % ks;
+  const bool live = 32 * k < p.rows && kw < chunks;
+  uint8_t* slot_p = smem + warp * kN * 32 * U;
+  uint8_t* const act[2] = {smem + nw * kN * 32 * U, smem + nw * kN * 32 * U + moe_act_bytes(p.K)};
+  const uint32_t slot = uint32_t(__cvta_generic_to_shared(slot_p));
+  auto bases = [&](int a, const uint8_t* (&b)[kN]) {
+    const int64_t off = int64_t(p.eids[a]) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
+    b[0] = p.w0 + off;
+    if constexpr (kGateUp) b[kN - 1] = p.w1 + off;
+  };
+  auto stage = [&](int a, uint8_t* m) {
+    const int64_t r = kGateUp ? a / p.topk : a;  // (gate / up: the token's row; down: the assignment's)
+    moe_stage(m, p.a + r * p.K, p.ds + r * (p.K / kQ8Block), p.K);
+  };
+  int a = blockIdx.y;
+  if (a >= p.A) return;
+  if (live) {
+    const uint8_t* b[kN];
+    bases(a, b);
+    moe_issue<kT, kN>(b, chunks, kw, slot);
+  }
+  stage(a, act[0]);
+  cp_async_wait<0>();
+  __syncthreads();
+  for (int i = 0; a < p.A; i++) {
+    const int an = a + gridDim.y;
+    const int8_t* mx = reinterpret_cast<const int8_t*>(act[i & 1]);
+    const float2* mds = reinterpret_cast<const float2*>(act[i & 1] + p.K);
+    if (an < p.A) stage(an, act[(i + 1) & 1]);
+    bool pre = false;
+    float acc[kN] = {};
+    if (live) {
+      const uint8_t* b[kN];
+      bases(a, b);
+      moe_row_dots<kT, kN>(b, chunks, slot, slot_p, mx, mds, kw, ks, an < p.A, [&] {
+        if (an >= p.A) return;
+        const uint8_t* bn[kN];
+        bases(an, bn);
+        moe_issue<kT, kN>(bn, chunks, kw, slot);
+        pre = true;
+      }, acc);
+    }
+#pragma unroll
+    for (int j = 0; j < kN; j++) red[warp][j][lane] = acc[j];
+    __syncthreads();
+    if (live && !kw) {
+      if constexpr (kGateUp) {
+        float g = 0.f, u = 0.f;
+        for (int j = 0; j < ks; j++) g += red[warp + j][0][lane], u += red[warp + j][1][lane];
+        const float v = g / (1.f + expf(-g)) * u;
+        float am = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float d = am / 127.f;
+        const int c = am == 0.f ? 0 : int(roundf(v / d));
+        int sum = c;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        p.hq[int64_t(a) * p.rows + 32 * k + lane] = int8_t(c);
+        if (lane == 0) {
+          const float d16 = __half2float(__float2half_rn(d));
+          p.hds[int64_t(a) * (p.rows / kQ8Block) + k] = make_float2(d16, d16 * float(sum));
+        }
+      } else {
+        float y = 0.f;
+        for (int j = 0; j < ks; j++) y += red[warp + j][0][lane];
+        p.y[int64_t(a) * p.rows + 32 * k + lane] = y;
+      }
+    }
+    // the next activation row in (the next first chunks may stay in flight), red read
+    if (pre)
+      cp_async_wait<1>();
+    else
+      cp_async_wait<0>();
+    __syncthreads();
+    a = an;
+  }
+}
+
+// CTAs of up to kMoeWarps warps (fewer when the tile slots, slot bytes per warp, do not fit in 99 KiB beside a
+// 5 KiB activation row and the partials: the warps, so the K split, as before the CTAs took several assignments),
+// rows / 32 row blocks; one wave of CTAs, each over several assignments (more than kMoeOwnMax: batched steps).
+template <class K>
+void moe_launch(K kernel, int slot, int A, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
+  constexpr int kMax = 99 * 1024, kRed = kMoeWarps * 2 * 32 * 4;
+  constexpr int kSlots = kMax - (kMoeMaxK + kMoeMaxK / 4) - kRed;  // (the warps' rule)
+  static thread_local std::vector<std::pair<const void*, int>> set;  // kernels: their CTAs per SM
+  auto it = std::find_if(set.begin(), set.end(), [&](auto& e) { return e.first == reinterpret_cast<const void*>(kernel); });
+  int nw = kMoeWarps;
+  while (nw > 1 && nw * slot > kSlots) nw /= 2;
+  const int dyn = nw * slot + 2 * moe_act_bytes(p.K);
+  Q27_CHECK(dyn + kRed <= kMax, "gg_moe: shared memory");
+  if (it == set.end()) {
+    Q27_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMax - kRed));
+    int dev = 0, sms = 0, occ = 0;
+    Q27_CUDA(cudaGetDevice(&dev));
+    Q27_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    Q27_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, nw * 32, dyn));
+    set.emplace_back(reinterpret_cast<const void*>(kernel), sms * std::max(occ, 1));
+    it = set.end() - 1;
+  }
+  const int ks = std::min(moe_ks(chunks), nw), per = nw / ks;
+  Q27_CHECK((rows / 32) % per == 0, "gg_moe: rows");
+  const int bx = rows / 32 / per;
+  const int by = std::clamp(it->second / bx, 1, A);
+  launch_pdl(kernel, dim3(unsigned(bx), unsigned(by)), dim3(nw * 32), size_t(dyn), s, p);
+}
+
+// (A CTA per assignment) a warp's 32 rows (two tiles of 16) of the kN matrices at base[j] (tile of chunk c at + c * 16 U; the second tile
 // chunks * 16 U after the first), for the chunks c = c0, c0 + step, ... (< chunks): the tiles are copied
 // (cp.async, contiguous 16-byte pieces) into the warp's slot of shared memory, then each lane reads its row's unit
 // (gg_vec_kernel's pattern). The first chunk's copies are issued before stage() (the CTA's activation row).
 template <GgType kT, int kN, class Stage>
-__device__ __forceinline__ void moe_row_dots(const uint8_t* const (&base)[kN], int chunks, uint32_t slot,
+__device__ __forceinline__ void moe_row_dots_one(const uint8_t* const (&base)[kN], int chunks, uint32_t slot,
                                              const uint8_t* slot_p, const int8_t* x, const float2* ds, int c0,
                                              int step, bool live, Stage stage, float (&acc)[kN]) {
   constexpr int U = gg_unit_bytes(kT);
@@ -1297,19 +1491,15 @@ __device__ __forceinline__ void moe_row_dots(const uint8_t* const (&base)[kN], i
   }
 }
 
-// A CTA of kMoeWarps warps: kMoeWarps / ks row blocks of 32 rows, each split over ks warps along K (ks = the
-// chunks, at most kMoeWarps: a power of 2); the ks partials are summed in warp order through shared memory. The
-// CTA's activation row (one assignment) is staged in shared memory; dynamic shared memory: the warps' tile slots
+// A CTA per assignment (up to kMoeOwnMax assignments: a single sequence's verify and decode), the same arithmetic as
+// gg_moe_kernel: kMoeWarps / ks row blocks of 32 rows, each split over ks warps along K, the ks partials summed in
+// warp order. The CTA's activation row is staged in shared memory; dynamic shared memory: the warps' tile slots
 // (kN * 32 U bytes each).
-constexpr int kMoeWarps = 8, kMoeMaxK = 4096;
-__host__ __device__ constexpr int moe_ks(int chunks) {
-  return chunks >= 8 ? 8 : chunks >= 4 ? 4 : chunks >= 2 ? 2 : 1;
-}
 struct MoeAct {
   __align__(16) int8_t x[kMoeMaxK];
   float2 ds[kMoeMaxK / kQ8Block];
 };
-__device__ __forceinline__ void moe_stage(MoeAct& m, const int8_t* x, const float2* ds, int K) {
+__device__ __forceinline__ void moe_stage_one(MoeAct& m, const int8_t* x, const float2* ds, int K) {
   for (int i = threadIdx.x; i < K / 16; i += blockDim.x)
     reinterpret_cast<uint4*>(m.x)[i] = reinterpret_cast<const uint4*>(x)[i];
   for (int i = threadIdx.x; i < K / kQ8Block; i += blockDim.x) m.ds[i] = ds[i];
@@ -1334,8 +1524,8 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_gate_up_kernel(GgMoePar
   const int64_t off = int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
   const uint8_t* const base[2] = {p.w0 + off, p.w1 + off};
   uint8_t* slot = smem + warp * 2 * 32 * U;
-  moe_row_dots<kT, 2>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
-    moe_stage(act, p.a + int64_t(tok) * p.K, p.ds + int64_t(tok) * (p.K / kQ8Block), p.K);
+  moe_row_dots_one<kT, 2>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
+    moe_stage_one(act, p.a + int64_t(tok) * p.K, p.ds + int64_t(tok) * (p.K / kQ8Block), p.K);
   }, acc);
   red[warp][0][lane] = acc[0], red[warp][1][lane] = acc[1];
   __syncthreads();
@@ -1374,8 +1564,8 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_kernel(GgMoeParams
   float acc[1] = {0.f};
   const uint8_t* const base[1] = {p.w0 + int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U};
   uint8_t* slot = smem + warp * 32 * U;
-  moe_row_dots<kT, 1>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
-    moe_stage(act, p.a + int64_t(a) * p.K, p.ds + int64_t(a) * (p.K / kQ8Block), p.K);
+  moe_row_dots_one<kT, 1>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
+    moe_stage_one(act, p.a + int64_t(a) * p.K, p.ds + int64_t(a) * (p.K / kQ8Block), p.K);
   }, acc);
   red[warp][lane] = acc[0];
   __syncthreads();
@@ -1387,7 +1577,7 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_kernel(GgMoeParams
 
 // CTAs of up to kMoeWarps warps (fewer when the tile slots, slot bytes per warp, do not fit), rows / 32 row blocks.
 template <class K>
-void moe_launch(K kernel, int slot, int A, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
+void moe_launch_one(K kernel, int slot, int A, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
   constexpr int kDyn = 99 * 1024 - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
   static thread_local std::vector<const void*> set;  // (kernels whose shared memory limit was raised)
   if (std::find(set.begin(), set.end(), reinterpret_cast<const void*>(kernel)) == set.end()) {
@@ -1499,11 +1689,16 @@ void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a,
   if (A == 0) return;
   Q27_CHECK(I % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_gate_up: I a multiple of 256, K of 256");
   GgMoeParams p{};
-  p.K = K, p.rows = I, p.topk = topk, p.a = a, p.ds = ds, p.eids = eids, p.w0 = wg, p.w1 = wu;
+  p.A = A, p.K = K, p.rows = I, p.topk = topk, p.a = a, p.ds = ds, p.eids = eids, p.w0 = wg, p.w1 = wu;
   p.ebytes = gg_tiled_bytes(type, I, K), p.hq = hq, p.hds = hds;
   switch (type) {
 #define Q27_GG_MOE(T) \
-  case T: moe_launch(gg_moe_gate_up_kernel<T>, 2 * 32 * gg_unit_bytes(T), A, I, K / kChunk, s, p); break;
+  case T:                                                                                                         \
+    if (A <= kMoeOwnMax)                                                                                          \
+      moe_launch_one(gg_moe_gate_up_kernel<T>, 2 * 32 * gg_unit_bytes(T), A, I, K / kChunk, s, p);               \
+    else                                                                                                          \
+      moe_launch(gg_moe_kernel<T, true>, 2 * 32 * gg_unit_bytes(T), A, I, K / kChunk, s, p);                      \
+    break;
     Q27_GG_TYPES(Q27_GG_MOE)
 #undef Q27_GG_MOE
   }
@@ -1515,11 +1710,16 @@ void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2
   if (A == 0) return;
   Q27_CHECK(N % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_down: N a multiple of 256, K of 256");
   GgMoeParams p{};
-  p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w;
+  p.A = A, p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w;
   p.ebytes = gg_tiled_bytes(type, N, K), p.y = y;
   switch (type) {
 #define Q27_GG_MOE(T) \
-  case T: moe_launch(gg_moe_down_kernel<T>, 32 * gg_unit_bytes(T), A, N, K / kChunk, s, p); break;
+  case T:                                                                                                         \
+    if (A <= kMoeOwnMax)                                                                                          \
+      moe_launch_one(gg_moe_down_kernel<T>, 32 * gg_unit_bytes(T), A, N, K / kChunk, s, p);                      \
+    else                                                                                                          \
+      moe_launch(gg_moe_kernel<T, false>, 32 * gg_unit_bytes(T), A, N, K / kChunk, s, p);                         \
+    break;
     Q27_GG_TYPES(Q27_GG_MOE)
 #undef Q27_GG_MOE
   }
