@@ -1,12 +1,16 @@
 # Benchmarks
 
-Speed and quality of the default configuration (`docker compose up -d serve` with no settings changed: weights
-`gdnfp4`, KV cache `nvfp4`, DSpine speculative decoding, `MAX_SEQS=8`, `MAX_TOKENS=262144`), and how to reproduce
-each number. The JSON files of the speed numbers are in [results/](results/).
+Speed and quality of the three models QJet runs, and how to reproduce each number. The JSON files of the speed
+numbers are in [results/](results/).
 
-Every speed number through the server, the in-process table by context length and the comparison with other engines
-were measured on the same day (2026-11-23) with v0.7.0, DSpine and DFlash2 (`SPEC=dflash2`) on the same build, and the
-other engines in their latest releases. The video and power limit sections keep their own dates.
+- **Qwen3.8-27B in NVFP4**, the default configuration (`docker compose up -d serve` with no settings changed: weights
+  `gdnfp4`, KV cache `nvfp4`, DSpine speculative decoding, `MAX_SEQS=8`, `MAX_TOKENS=262144`): [Speed](#speed),
+  [Other engines](#other-engines), [Quality](#quality). Every speed number through the server, the in-process table
+  by context length and the comparison with other engines were measured on the same day (2026-11-23) with v0.7.0,
+  DSpine and DFlash2 (`SPEC=dflash2`) on the same build, and the other engines in their latest releases. The video
+  and power limit sections keep their own dates.
+- **Qwen3.8-27B from a GGUF** (unsloth's `UD-Q4_K_XL`, `UD-Q4_K_M`, `UD-IQ3_XXS`): [GGUF weights](#gguf-weights).
+- **Qwen4-35B-A3B** (unsloth's `UD-Q4_K_XL`), measured on 2026-12-08: [Qwen4-35B-A3B](#qwen4-35b-a3b).
 
 ## Conditions
 
@@ -119,14 +123,17 @@ The KV pool holds 601,856 tokens with the defaults (605,504 with `SPEC=dflash2`:
 use the full 262,144-token context; the scheduler admits a new request only when the free KV cache can hold its prompt
 plus 4,096 output tokens, so eight long requests wait in line instead of evicting each other.
 
-### GGUF weights (experimental)
+### GGUF weights
 
 `WEIGHTS=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` runs unsloth's `UD-Q4_K_XL` GGUF ([architecture.md](architecture.md#4-weights)): much closer to the
 BF16 original (see [Quality](#quality)), slower. Measured on 2026-11-24 on `a0e36a3` (after v0.8.1), DSpine, NVFP4 KV
 cache, the same scripts and settings as above
 ([results/20261124-231359-gguf-dspine-decode.json](results/20261124-231359-gguf-dspine-decode.json),
 [results/20261124-231633-gguf-dspine-concurrent.json](results/20261124-231633-gguf-dspine-concurrent.json),
-[results/20261124-pg8-gguf-prefill-decode.json](results/20261124-pg8-gguf-prefill-decode.json)).
+[results/20261124-pg8-gguf-prefill-decode.json](results/20261124-pg8-gguf-prefill-decode.json)). The rows through the
+server by prompt length were added on 2026-12-08 on `c3c1c3c`, which reads the tokenizer and the vision tower from the
+GGUF files instead of the gdnfp4 checkpoint, with the same engine kernels
+([results/20261208-015213-gguf27-prefill-s0.json](results/20261208-015213-gguf27-prefill-s0.json)).
 
 | | `UD-Q4_K_XL` | `gdnfp4` (default, above) |
 | --- | ---: | ---: |
@@ -134,6 +141,8 @@ cache, the same scripts and settings as above
 | Concurrent, sum at C=1 / 4 / 8 (tok/s) | 251–252 / 713–738 / 982–997 | 318 / 872–899 / 1,339–1,399 |
 | Prefill at 19K / 73K / 194K (tok/s) | 4,008 / 3,633 / 2,984 | 12,170 / 9,272 / 6,149 |
 | Time to first token, 19K / 73K / 194K | 4.74 / 20.1 / 65.0 s | 1.56 / 7.87 / 31.6 s |
+| Prefill through the server, 19.5K / 73K / 152K (tok/s, cold; 2026-12-08) | 3,985 / 3,654 / 3,203 | 11,669 / 9,135 / 6,852 |
+| Time to first token through the server, 19.5K / 73K / 152K | 4.88 / 20.0 / 47.4 s | 1.67 / 7.99 / 22.2 s |
 | Decode without speculation at 19K / 73K / 194K (tok/s) | 79.8 / 74.9 / 67.2 | 93.0 / 87.0 / 76.7 |
 | KV pool (tokens) | 521,600 | 601,856 |
 
@@ -264,6 +273,86 @@ The JSON files are in [results/](results/): this engine `20261123-*-{dspine,dfla
 - `gdnfp4` also runs on vLLM (`scripts/export_gdnfp4.py` writes a checkpoint it reads); the measurements above use
   NVIDIA's checkpoint, which is what vLLM and SGLang serve by default.
 
+## Qwen4-35B-A3B
+
+`WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` with its defaults: KV cache `fp8` with FP8 indexer keys, the
+DFlash 2 drafter (`QWEN4_SPEC=dflash:7`), `MAX_SEQS=4`, `MAX_TOKENS=262144`, `VISION=host`. Measured on 2026-12-08
+on `c3c1c3c` (the serving image built from the checkout, CUDA 13.3), the same GPU, power limit, host and scripts as
+above. The Qwen3.8-27B column repeats the 2026-11-23 runs of `gdnfp4` with DSpine.
+
+### Speed
+
+| Through the server | Qwen4-35B-A3B | Qwen3.8-27B (`gdnfp4`) |
+| --- | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 669 / 729 / 411 | 407 / 742 / 250 |
+| ... range | 600–671 / 709–764 / 395–437 | 400–422 / 721–749 / 248–254 |
+| Concurrent, sum at C=1 / 4 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 632 / 1,275–1,277 | 318 / 872–899 |
+| Concurrent, wall at C=4 (tok/s) | 1,203–1,206 | |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 15,868 / 15,012 / 14,097 | 11,669 / 9,135 / 6,852 |
+| Time to first token, 19.5K / 73K / 152K | 1.23 / 4.86 / 10.8 s | 1.67 / 7.99 / 22.2 s |
+| Decode after the 19.5K / 73K / 152K-token prompt (tok/s, 256 tokens) | 298 / 282 / 275 | |
+
+The prompts, sampling and timing are those of [One request](#one-request), [Concurrent requests](#concurrent-requests)
+and [Agent sessions and long documents](#agent-sessions-and-long-documents). Decode reads only the 8 experts each
+token routes to (3B active parameters) instead of every weight. With four requests the experts they
+route to differ, so the reads grow with the requests: the sum is twice one request's, not four times. Prefill time
+per token grows little with the position: attention reads at most 2,048 tokens per query (the indexer that picks
+them still scores the whole context, in groups of four tokens).
+
+### Agent sessions and long documents
+
+- **agent** (the scenario above): one session: time to the first token of a later turn 0.67 s (p50), decode
+  672 tok/s (p50), 83% of the reusable prompt tokens from the prefix cache. Four at once: 4.5 s, 167 tok/s each, 22%
+  of the reusable tokens.
+- **longctx**: the follow-up question on the same document takes as long as the first (19.5K: 1.24 s, 73K: 4.87 s,
+  152K: 10.8 s).
+
+Qwen4-35B-A3B's prefix cache keeps finished requests whole in the free parking areas and continues a request whose
+prompt extends one of them ([configuration.md](configuration.md#qwen4-35b-a3b)). It has no checkpoints inside a
+prompt, so a prompt that leaves the cached one before its end (another question after the same document) is
+prefilled from the start, and with four agents at once there is rarely a free parking area to keep a turn in.
+
+### KV cache capacity
+
+12,160 bytes per token (10 attention layers of FP8 K and V, 2 heads of 256, and FP8 indexer keys): the full
+262,144-token context with `MAX_SEQS=4`, the vision tower and DFlash 2, 1.24 GiB of VRAM still free; 243,712 tokens
+with `MAX_SEQS=8`; 148,480 with an f16 KV cache. Other KV types and drafters:
+[configuration.md](configuration.md#qwen4-35b-a3b).
+
+### Qwen4-35B-A3B quality
+
+There is no reference recording of the BF16 model (113.6 GB); the engine is checked against llama.cpp (`db7654fe`) on
+the same GGUF. Next-token distributions over a prefill and over 128 decoded tokens
+(teacher forcing, the top-20 distribution at each position): KL 0.053 (top-1 89.3%) and 0.034 with the default FP8 KV
+cache, 0.050 and 0.029 with f16; llama.cpp's own prefill and decode differ by 0.027. Tasks through the server,
+thinking off, greedy, measured on 2026-12-07 on an earlier build:
+
+| Task | Qwen4-35B-A3B | llama.cpp, same GGUF | Qwen3.8-27B, GGUF `UD-Q4_K_XL` |
+| --- | ---: | ---: | ---: |
+| GSM8K (300 fixed questions) | 95.3% | | 95.7% |
+| BFCL v3 simple / multiple / parallel / parallel_multiple | 90.2 / 90.5 / 63.5 / 73.0% | 89.2 / 90.5 / 59.5 / 75.5% | 97.0 / 96.5 / 78.5 / 81.5% |
+| BFCL v3, all 1,000 | 81.5% | 80.8% | 90.1% |
+| Japanese: JSQuAD / ja-en / en-ja / XL-Sum, LLM-judged | 98.0 / 93.0 / 86.0 / 93.8 | | 99.3 / 96.5 / 92.8 / 100 |
+
+The parallel losses are mostly one call where several are expected, and llama.cpp makes the same ones, so they are
+the model's. The Japanese set says Qwen4-35B-A3B writes Japanese a little worse than Qwen3.8-27B (translation into
+Japanese and summaries most), not that the engine loses quality. The scripts are those of [Tasks](#tasks)
+(`quality_gsm8k.py`, `quality_tools.py`, `quality_ja.py`).
+
+### Reproduce
+
+```bash
+scripts/download-weights.sh --weights unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
+WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL docker compose up -d serve
+uv run scripts/bench_agentic.py --label decode --scenarios decode --decode-reps 3
+uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurrency 1,4 --max-tokens 4096 --reps 2 \
+  --extra-body '{"temperature":1.0,"top_p":0.95,"top_k":20,"presence_penalty":0}'
+uv run scripts/bench_agentic.py --label agent --scenarios agent,longctx
+uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx --longctx-tokens 32000,120000,250000
+```
+
+The runs are [results/](results/) `20261208-*-qwen4-*.json`.
+
 ## Power limit and energy
 
 The same scripts at 400 W and at the card's default 575 W, on the same day (2026-10-27) and the same code (`1b1b430`),
@@ -307,7 +396,7 @@ term before, still `Q27_LM_HEAD_A4X2=0`): [results/20261123-pq21-lm-head.json](r
 | Engine, default (`gdnfp4`, KV nvfp4) vs the BF16 original | 87.9% | 0.0426 | 87.1% | 0.0467 |
 | Engine, `nvidia`, KV nvfp4 vs the BF16 original | 89.4% | 0.0343 | 88.2% | 0.0383 |
 | Engine, `quasar`, KV nvfp4 vs the BF16 original | 87.7% | 0.0462 | 86.8% | 0.0500 |
-| Engine, GGUF `UD-Q4_K_XL` (experimental), KV nvfp4 vs the BF16 original | 94.7% | 0.0099 | | |
+| Engine, GGUF `UD-Q4_K_XL`, KV nvfp4 vs the BF16 original | 94.7% | 0.0099 | | |
 | Engine, GGUF `UD-Q4_K_XL`, KV bf16 vs the BF16 original | 96.0% | 0.0071 | | |
 
 The noise floor of W4A4 rounding, the reference model with a BF16 against an FP8 KV cache, is 89.1% / 0.0359 (one
@@ -354,6 +443,10 @@ Notes:
   CC BY-NC-SA 4.0 and is not redistributed here.
 
 ## Known weak spots
+
+- **Qwen4-35B-A3B's prefix cache** continues a conversation but keeps no checkpoints inside a prompt: another
+  question on the same long document is prefilled again, and four agents at once reuse little
+  ([Agent sessions and long documents](#agent-sessions-and-long-documents-1)).
 
 - **Several long requests decoding at once.** Decode attention is tuned for one long request or several short ones;
   four requests with long contexts each decode slower per request than the bandwidth would allow.

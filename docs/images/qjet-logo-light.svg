@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1020" height="360" viewBox="0 0 1020 360" role="img" aria-labelledby="title desc">
+<title id="title">QJet</title>
+<desc id="desc">QJet. A friendly rounded passenger airliner in pale lavender flying to the left with a gently raised nose, viewed from below. A continuous rounded cockpit windshield gives a gentle expression. Both wings carry engines emitting orange and yellow flames. Transparent background, light surface version. All lettering is outlined.</desc>
+<defs>
+  <linearGradient id="airframe" x1="170" y1="170" x2="170" y2="235" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#D8D2FF"/><stop offset=".55" stop-color="#BEB5F8"/><stop offset="1" stop-color="#A99DEB"/>
+  </linearGradient>
+  <linearGradient id="exhaust" x1="44" y1="0" x2="133" y2="0" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#FF8A32"/><stop offset="1" stop-color="#FFB33D"/>
+  </linearGradient>
+  <!-- One compact engine design is reused on both wings. -->
+  <g id="engine">
+    <path fill="url(#exhaust)" d="M43-7Q64-14 88-5Q102 1 119-7L113 0 133 3 112 7 119 13Q100 6 88 12Q65 19 43 9Z"/>
+    <path fill="#FFD45A" d="M44-3Q65-8 83 0Q92 5 103 3Q84 15 44 5Z"/>
+    <path fill="#FFF2AD" d="M44 0Q61-4 74 3Q61 9 44 5Z"/>
+    <path fill="#8175B6" d="M39-7H47Q50-7 50-3V5Q50 9 47 9H39Z"/>
+    <path fill="#F8F5FF" stroke="#766798" stroke-width="2" d="M0-11H29Q39-11 44-6V7Q40 12 29 12H0Z"/>
+    <path d="M4-7H28Q35-7 38-4" fill="none" stroke="#EDE8FF" stroke-width="2.5"/>
+    <ellipse cx="0" cy=".5" rx="6.5" ry="12" fill="#E4DDFF" stroke="#766798" stroke-width="2"/>
+    <ellipse cx="-1" cy=".5" rx="3.5" ry="7.5" fill="#6E619D"/>
+  </g>
+</defs>
+<g transform="translate(30 -17)"><g id="jet" stroke-linejoin="round" stroke-linecap="round">
+  <!-- A passenger airliner seen from below, with a gently raised nose. -->
+  <g transform="translate(14 45) rotate(-13 190 150)">
+    <path fill="#FAF8FF" stroke="#766798" stroke-width="2.5" d="M166 116 292 55Q305 49 312 60Q319 71 307 81L215 162Z"/>
+    <path fill="#E9E3F8" d="M185 119 295 66Q306 61 301 69L214 148Z"/>
+    <path fill="#FAF8FF" stroke="#766798" stroke-width="2.5" d="M121 162 177 181 174 236Q174 253 164 247Q151 235 134 200Z"/>
+    <path fill="#E9E3F8" d="M135 175 166 187 165 233Q164 241 159 232Z"/>
+    <path fill="#F8F5FF" stroke="#766798" stroke-width="2.5" d="M267 172 297 125Q299 121 307 124L300 183Z"/>
+    <path fill="#B7A9EE" d="M277 169 301 133 295 179Z"/>
+    <path fill="#F8F5FF" stroke="#766798" stroke-width="2.5" d="M285 184 330 160Q342 154 338 163L310 194Z"/>
+    <path fill="#C9BEF4" d="M297 184 333 164 310 190Z"/>
+    <path fill="#D7CEF7" stroke="#766798" stroke-width="2.5" d="M277 194 289 225Q294 234 298 225L301 200Z"/>
+    <!-- Rounded nose, full belly, pale violet livery. -->
+    <path fill="#FCFAFF" stroke="#766798" stroke-width="2.5" d="M24 96Q19 84 39 81Q52 70 77 76C115 81 146 94 176 110L281 168Q303 181 318 195Q325 203 313 204C279 206 234 190 181 177L80 145Q39 132 28 114Q24 106 24 96Z"/>
+    <path fill="#B7A9EE" d="M25 92Q48 85 84 96C131 109 166 127 204 147L296 190 314 199Q289 196 267 186L158 136Q77 100 26 103Z"/>
+    <path fill="#EAE4F7" d="M40 113C66 106 100 127 146 142L238 181Q281 198 311 201C264 199 216 182 179 172L78 140Q47 130 40 118Z"/>
+    <!-- Rounded cockpit glazing and cabin windows share centreline y=98. -->
+    <g id="window-line" fill="#877DAB" transform="rotate(20 100 100)">
+      <!-- A continuous wraparound windshield, separated only by a slim mullion. -->
+      <g id="cockpit-glazing" fill="#9385B8" stroke="#C4B7DF" stroke-width="1.1">
+        <path id="wraparound-windshield" d="M54 98C54 93.5 58 91 63 91H68C73 91 75 92 79 92H84C88 92 90 94 90 98C90 102 88 104 84 104H79C75 104 73 105 69 105H61C57 105 54 102.5 54 98Z"/>
+        <path d="M78 92.5V103.5" fill="none" stroke="#EDE6F7" stroke-width="1.3"/>
+      </g>
+      <!-- Soft glass reflections add life without adding cartoon pupils. -->
+      <path fill="#F5F0FF" d="M58 95.5Q60 93 64 93H68Q70 93 71 94.5Q64 93.5 60 97Q57 98 58 95.5Z"/>
+      <ellipse cx="72.5" cy="101" rx="1.3" ry="1" fill="#DED5EF"/>
+      <path d="M83.5 95Q84.5 93.5 86 94.5" fill="none" stroke="#EDE5FB" stroke-width="1.4"/>
+      <!-- A breathing space separates the face from the cabin window rhythm. -->
+      <rect x="100" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="113" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="126" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="139" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="152" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="165" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="178" y="93" width="5" height="10" rx="2.5"/>
+      <rect x="243" y="94" width="4" height="8" rx="2"/>
+      <rect x="254" y="94" width="4" height="8" rx="2"/>
+      <rect x="265" y="94" width="4" height="8" rx="2"/>
+    </g>
+    <!-- The visible wing underside joins the belly. -->
+    <path fill="#FAF8FF" d="M166 125 211 142 229 158 197 170 153 147Z"/>
+    <path d="M166 125 189 110M213 157 228 146" fill="none" stroke="#766798" stroke-width="2.5"/>
+    <!-- Moderately enlarged nacelles retain the same wing attachment points. -->
+    <path d="M181 112 185 119M130 171 135 181" fill="none" stroke="#A99BCD" stroke-width="5"/>
+    <use href="#engine" transform="translate(171 113) rotate(20) scale(.96)"/>
+    <use href="#engine" transform="translate(120 181) rotate(20) scale(.90)"/>
+  </g>
+  <path d="M328 184H360M338 204H378" fill="none" stroke="#C8BDF0" stroke-width="4"/>
+</g>
+</g>
+<g fill="#282266" transform="translate(465 100)"><!-- Original QJet lettering: geometric curves, even weight and a gentle forward slant. -->
+<g id="qjet-wordmark" transform="translate(21 0) skewX(-8)" fill-rule="evenodd">
+  <path id="letter-Q" d="M80 0C35.8 0 0 35.8 0 80S35.8 160 80 160 160 124.2 160 80 124.2 0 80 0ZM80 22C112 22 138 48 138 80S112 138 80 138 22 112 22 80 48 22 80 22Z"/>
+  <path id="Q-tail" d="M77 111H108L169 174H138Z"/>
+  <path id="letter-J" d="M250 3H274V110C274 142 255 162 225 162 198 162 180 148 174 126L197 119C201 133 211 140 225 140 241 140 250 129 250 110Z"/>
+  <path id="letter-e" d="M408 111H321C324 130 337 140 354 140 369 140 381 135 391 126L406 141C393 154 375 162 354 162 320 162 298 139 298 107 298 76 321 52 352 52 386 52 408 76 408 108ZM322 92H384C380 80 369 73 352 73 337 73 326 80 322 92Z"/>
+  <path id="letter-t" d="M430 23H452V56H486V77H452V124Q452 140 467 140H484V160H464Q430 160 430 126V77H415V56H430Z"/>
+</g>
+</g>
+</svg>

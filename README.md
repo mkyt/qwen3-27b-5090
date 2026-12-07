@@ -1,32 +1,57 @@
-# QJet
+<h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/qjet-logo-dark.svg">
+  <img alt="QJet" src="docs/images/qjet-logo-light.svg" width="340">
+</picture>
+</h1>
 
-**Qwen3.8-27B on one RTX 5090.** QJet is a single-purpose inference engine for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on one NVIDIA RTX 5090
-(32 GB, SM120), written from scratch in C++ / CUDA with a small Python server in front. It serves OpenAI- and
-Anthropic-compatible APIs with images, so coding agents such as Claude Code and Codex can use it as their backend.
-It also serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (experimental) from a GGUF, with an engine
-of its own behind the same server: `WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`
-([docs/configuration.md](docs/configuration.md#qwen4-35b-a3b)). The numbers below are Qwen3.8-27B's.
+**Qwen on one RTX 5090.** QJet is an inference engine for one NVIDIA RTX 5090 (32 GB, SM120) and nothing else,
+written from scratch in C++ / CUDA with a small Python server in front. It serves OpenAI- and Anthropic-compatible
+APIs with images and videos, so coding agents such as Claude Code and Codex can use it as their backend. It runs
+three models, chosen with one setting, `WEIGHTS`:
 
-It is not a general engine: the kernels, the memory plan and the scheduler are written for this one model on this one
-GPU. That buys two things:
+| Model | `WEIGHTS` | Download | Context | Decode, one request: code / JSON / prose (tok/s) | Prefill of a 152K-token prompt (time to first token) |
+| --- | --- | ---: | --- | ---: | ---: |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), NVFP4 (default) | `gdnfp4` | 23 GB | 262,144 tokens, KV cache for 601,856 | 407 / 742 / 250 | 6,852 (22.2 s) |
+| Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 380 / 552 / 213 | 3,203 (47.4 s) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once | 669 / 729 / 411 | 14,097 (10.8 s) |
 
-- **Speed.** Faster than the latest [vLLM](https://github.com/vllm-project/vllm) (v0.34.0), [SGLang](https://github.com/sgl-project/sglang) (v0.5.23) and [NInfer](https://github.com/Neroued/ninfer) (`ebdc67e`, 2026-11-16) on the same card in every scenario measured: 1.2–4.0x the
-  single-request decode, 1.07–1.6x the throughput of eight concurrent requests, and a 152K-token prompt answered in
-  22 s instead of 31–51 s.
-- **The full 262K context with room to spare.** A 602K-token KV cache on a 32 GB card, 2.7–6.1x what the other
-  engines fit in the settings measured, with up to eight requests, images and speculative decoding all enabled at
-  once.
+All three serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
+draft is downloaded with it), a prefix cache for agents' growing conversations, images, videos, tool calls,
+structured output and the full 262K context, with the same API and the same settings.
 
-All numbers are measured on the same day (2026-11-23) at a **400 W power limit** (the card's default is 575 W) with
-the same scripts, this engine at v0.7.0 with its default draft (DSpine); the numbers with `SPEC=dflash2` are in the
-benchmarks too. [docs/benchmarks.md](docs/benchmarks.md) has the conditions, each engine's settings and the
-commands that reproduce them. At 575 W (measured 2026-10-27) the engine is only 1–2% faster for one request and 9–26% faster for prefill
-and eight concurrent requests, while 400 W gives 8–29% more tokens per joule
+- **Qwen3.8-27B in NVFP4** (`gdnfp4`, the default) is the fastest way to run the 27B model:
+  [juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), NVIDIA's NVFP4 checkpoint with
+  its Gated DeltaNet projections quantized to NVFP4 as well. Quantization costs a little: golden KL 0.043 to the BF16
+  original.
+- **Qwen3.8-27B from a GGUF** is the closest to the BF16 original (golden KL 0.0071 for unsloth's `UD-Q4_K_XL`, the
+  same as llama.cpp on the same file), at about 0.85 times the decode and 0.35–0.5 times the prefill of `gdnfp4`. Fine-tunes
+  published as GGUF load the same way, and smaller files leave more room for the KV cache.
+- **Qwen4-35B-A3B** is a mixture of experts with 3B active parameters: the fastest of the three, 2.1x `gdnfp4`'s prefill at
+  152K tokens and 1.6x its decode on code and prose (level on JSON).
+  It needs 32 GB of host RAM (an 11.5 GB n-gram embedding table stays in pinned host memory); it is a little weaker
+  than Qwen3.8-27B at parallel tool calls and Japanese ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
+
+It is not a general engine: the kernels, the memory plan and the scheduler are written for these models on this one
+GPU, and each model has its own engine library over the shared kernels. That buys two things:
+
+- **Speed.** With Qwen3.8-27B, faster than the latest [vLLM](https://github.com/vllm-project/vllm) (v0.34.0),
+  [SGLang](https://github.com/sgl-project/sglang) (v0.5.23) and [NInfer](https://github.com/Neroued/ninfer)
+  (`ebdc67e`, 2026-11-16) on the same card in every scenario measured: 1.2–4.0x the single-request decode,
+  1.07–1.6x the throughput of eight concurrent requests, and a 152K-token prompt answered in 22 s instead of 31–51 s.
+- **The full 262K context with room to spare.** With Qwen3.8-27B, a 602K-token KV cache on a 32 GB card, 2.7–6.1x what
+  the other engines fit in the settings measured, with up to eight requests, images and speculative decoding all
+  enabled at once; Qwen4-35B-A3B keeps 24.7 GB of weights on the card and still fits 262K tokens for four requests.
+
+All numbers are measured at a **400 W power limit** (the card's default is 575 W) with the same scripts:
+[docs/benchmarks.md](docs/benchmarks.md) has the conditions, the dates and versions, each engine's settings and the
+commands that reproduce them. At 575 W (measured 2026-10-27) the engine is only 1–2% faster for one request and
+9–26% faster for prefill and eight concurrent requests, while 400 W gives 8–29% more tokens per joule
 ([Power limit and energy](docs/benchmarks.md#power-limit-and-energy)).
 
-## Fast
+## Qwen3.8-27B against other engines
 
-| On one RTX 5090 at 400 W | This engine (v0.7.0) | NInfer (`ebdc67e`) | SGLang (v0.5.23) | vLLM (v0.34.0) |
+| On one RTX 5090 at 400 W | QJet (v0.7.0) | NInfer (`ebdc67e`) | SGLang (v0.5.23) | vLLM (v0.34.0) |
 | --- | ---: | ---: | ---: | ---: |
 | Decode, one request: code / JSON / prose (tok/s) | **407 / 742 / 250** | 295 / 385 / 202 | 242 / 309 / 176 | 164 / 185 / 131 |
 | Eight concurrent requests, total (tok/s) | **1,339–1,399** (1,364–1,368 with `SPEC=dflash2`) | 1,272–1,296 | 861–869 | 901–906 |
@@ -34,19 +59,22 @@ and eight concurrent requests, while 400 W gives 8–29% more tokens per joule
 | Time to first token, agent turn after a 20K-token history | **0.21 s** | 0.27 s | 0.39 s | 0.41 s |
 | Follow-up question on a 73K-token document | **0.17 s** | 1.55 s | 0.51 s | 0.43 s |
 
+Measured on the same day (2026-11-23), QJet at v0.7.0 with `gdnfp4` and its default draft (DSpine); the numbers with
+`SPEC=dflash2` are in the benchmarks too.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/decode-dark.svg">
-  <img alt="Decode speed of one request (code, JSON, prose) and the total of 1, 4 and 8 concurrent requests for this engine, NInfer, vLLM and SGLang" src="docs/images/decode-light.svg">
+  <img alt="Decode speed of one request (code, JSON, prose) and the total of 1, 4 and 8 concurrent requests for QJet, NInfer, vLLM and SGLang" src="docs/images/decode-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/prefill-depth-dark.svg">
-  <img alt="Prefill speed against the position in the prompt for this engine, NInfer, vLLM and SGLang" src="docs/images/prefill-depth-light.svg">
+  <img alt="Prefill speed against the position in the prompt for QJet, NInfer, vLLM and SGLang" src="docs/images/prefill-depth-light.svg">
 </picture>
 
 In prefill, the deeper into the prompt, the wider the gap: every engine's time per prompt token grows in a straight line with
-the position, and attention, the growing part, costs this engine 0.91 µs per 1K tokens of position against 1.42
-(NInfer), 3.0 (vLLM) and 3.1 (SGLang). Between 73K and 152K tokens of a prompt this engine prefills 5,579 tok/s,
+the position, and attention, the growing part, costs QJet 0.91 µs per 1K tokens of position against 1.42
+(NInfer), 3.0 (vLLM) and 3.1 (SGLang). Between 73K and 152K tokens of a prompt QJet prefills 5,579 tok/s,
 1.4–2.5x the others' 3,907 (NInfer `ebdc67e`), 2,346 (vLLM v0.34.0) and 2,239 (SGLang v0.5.23).
 
 - **Speculative decoding** with the [DSpine](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) block drafter (blocks of up to
@@ -60,12 +88,14 @@ the position, and attention, the growing part, costs this engine 0.91 µs per 1K
   ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), GPTQ from the BF16 original;
   the attention projections stay FP8 because quantizing them cost parallel tool calls): decode reads 14 GiB of
   weights per step, and the GEMMs and attention run on FP4 / FP8 tensor-core MMAs.
+- **GGUF weights as llama.cpp stores them**: the blocks are copied bit for bit and run on int8 tensor cores, with the
+  tokenizer and chat template from the file's header ([GGUF files](docs/configuration.md#gguf-files)).
 - **Prefix cache** of the recurrent (GDN) state in host memory, so an agent's growing conversation and repeated
   questions on a long document are prefilled once.
 
 ## Long context on a 32 GB card
 
-| | This engine (v0.7.0) | NInfer (`ebdc67e`) | SGLang (v0.5.23) | vLLM (v0.34.0) |
+| Qwen3.8-27B | QJet (v0.7.0) | NInfer (`ebdc67e`) | SGLang (v0.5.23) | vLLM (v0.34.0) |
 | --- | ---: | ---: | ---: | ---: |
 | KV cache (tokens) | **601,856** | about 220,000 | 214,219 | 169,491 |
 | Longest context of one request | **262,144** (the model's limit) | 131,072 | 196,608 | 160,000 |
@@ -97,8 +127,40 @@ Long prompts stay fast and accurate:
 
 Needle retrieval finds 16 of 16 facts at 190K tokens and 58 of 64 at 256K.
 
+## Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) runs from unsloth's GGUF with an engine of its own
+(`libqwen4.so`) behind the same server: 40 layers of Gated DeltaNet and Qwen Sparse Attention (an indexer picks the
+2,048 tokens each query reads), 256 experts of which 8 run per token, and a 10-million-row n-gram embedding table.
+
+| On one RTX 5090 at 400 W, through the server | Qwen4-35B-A3B | Qwen3.8-27B (`gdnfp4`) |
+| --- | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s) | **669 / 729 / 411** | 407 / 742 / 250 |
+| Concurrent requests, total: 1 / 4 (tok/s) | **632 / 1,275–1,277** | 318 / 872–899 |
+| Prefill of 19K / 73K / 152K tokens (tok/s) | **15,868 / 15,012 / 14,097** | 11,669 / 9,135 / 6,852 |
+| Time to first token for a 152K-token prompt | **10.8 s** | 22.2 s |
+| Requests at once, at the full 262,144-token context | 4 by default (8: 243,712 tokens) | 8 |
+
+Measured on 2026-12-08 (Qwen4-35B-A3B on `c3c1c3c`, its defaults; Qwen3.8-27B: the 2026-11-23 runs above), the same
+scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
+
+- **Weights.** 24.7 GB on the GPU as unsloth's `UD-Q4_K_XL` stores them (the experts in Q4_K to Q6_K, the other
+  projections in Q8_0), run on int8 tensor cores without requantizing.
+- **The n-gram table stays in host memory.** Its 11.5 GB (IQ4_NL) are pinned in RAM, and the GPU reads the 16 rows a
+  token needs over PCIe itself, inside the CUDA graph, with no round trip to the host.
+- **A small KV cache.** Only the 10 attention layers keep one, in FP8 with FP8 indexer keys: 12,160 bytes per token,
+  so the full 262K context fits next to the weights with four requests, the vision tower and the drafter.
+- **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
+  (`QWEN4_SPEC=mtp:2`: the model's own MTP layer, better on prose), batched across requests like Qwen3.8-27B's.
+- **What it does not do as well.** Its prefix cache continues a conversation from the previous request (one agent:
+  0.67 s to the first token of a later turn, against 0.21 s) but keeps no checkpoints inside a prompt, so a new
+  question on a long document is prefilled again (4.9 s at 73K, against 0.17 s), and four agents at once reuse
+  little of each other's turns (4.5 s, against 0.24 s). The model is weaker than Qwen3.8-27B at parallel tool calls
+  (BFCL 81.5% against 90.1%, the same as llama.cpp's 80.8% on the same file) and a little at Japanese
+  ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
+
 The full measurements, each engine's settings and the caveats (NInfer's memory sizing under WSL2, for one) are in
-[docs/benchmarks.md](docs/benchmarks.md#other-engines); [docs/architecture.md](docs/architecture.md) explains the
+[docs/benchmarks.md](docs/benchmarks.md); [docs/architecture.md](docs/architecture.md) explains the
 design and [docs/decisions.md](docs/decisions.md) lists the measured reasons behind each choice, including the
 options that were tried and dropped. Task IDs in code comments (such as `P7-8`) refer to entries there.
 
@@ -108,17 +170,19 @@ options that were tried and dropped. Task IDs in code comments (such as `P7-8`) 
 - A recent NVIDIA driver for CUDA 13 (tested with 617.42), and one of:
   - **Linux or WSL2** with Docker and the NVIDIA Container Toolkit, or
   - **Windows** (64-bit, native): nothing else, the [Windows package](#windows-native) brings its own Python.
-- About 25 GB of disk for the weights; 180 MB for the serving image (a 45 MB download) or 28 MB for the Windows package (the development
-  image, for the tests and benchmarks, is 20 GB). At least 16 GB of host RAM: the engine pins about 8 GB (the
-  embedding table, the prefix cache, the vision tower).
+- Host RAM: at least 16 GB for Qwen3.8-27B (the engine pins about 8 GB: the embedding table, the prefix cache, the
+  vision tower); 32 GB for Qwen4-35B-A3B (its n-gram table pins 11.5 GB more).
+- Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 280 MB
+  for the serving image (an 80 MB download) or 60 MB for the Windows package (the development image, for the tests
+  and benchmarks, is 20 GB).
 - To download the weights on Linux: Python 3.10+ (standard library only) or [uv](https://docs.astral.sh/uv/) for
-  `scripts/download-weights.sh`. An interrupted download resumes when the command is run again.
+  `scripts/download-weights.sh`.
 
 ## Quick start
 
 ```bash
-scripts/download-weights.sh                 # gdnfp4 weights and the draft model into ./hf (23 GB)
-docker compose pull serve                   # the serving image from ghcr.io (45 MB download)
+scripts/download-weights.sh                 # Qwen3.8-27B in NVFP4 (gdnfp4) and its draft into ./hf (23 GB)
+docker compose pull serve                   # the serving image from ghcr.io (80 MB download)
 docker compose up -d serve                  # serves 127.0.0.1:8000
 docker compose logs -f serve                # wait for "engine ready"; the log shows the memory plan
 ```
@@ -128,14 +192,13 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
   -d '{"model": "qwen3.8-27b", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
-`./hf` can be a symlink if the weights should live on another disk.
-
-To get a newer version later, see [Updating](#updating).
+Another model: [Models and downloads](#models-and-downloads). A newer version: [Updating](#updating). The Windows
+package needs no Docker: [Windows (native)](#windows-native).
 
 The serving image ([Dockerfile](Dockerfile), published by [a workflow](.github/workflows/image.yml)) compiles the
-engine in the CUDA devel image and keeps only the result on a distroless base (glibc and libstdc++): the CUDA runtime library (the driver comes
-from the NVIDIA Container Toolkit), `libq27.so`, Python and the server's three packages (`frontend/requirements.txt`:
-tokenizers, jinja2, pillow). No compiler, PyTorch or transformers. `docker compose up -d --build serve` builds it from the checkout instead (about 2 minutes the first
+engine libraries in the CUDA devel image and keeps only the result on a distroless base (glibc and libstdc++): the CUDA runtime library (the driver comes
+from the NVIDIA Container Toolkit), `libq27.so` and `libqwen4.so`, Python and the server's three packages (`frontend/requirements.txt`:
+tokenizers, jinja2, pillow). No compiler, PyTorch or transformers. `docker compose up -d --build serve` builds it from the checkout instead (a few minutes the first
 time, then only the engine sources that changed), e.g. after changing the code.
 
 `scripts/serve.sh up` does the same and waits until the server answers (`up --idle`: the server only, no VRAM until
@@ -145,36 +208,63 @@ or in `shell:startup` (`serve.cmd idle` there, to start with the logon without t
 container in the WSL distro the checkout is in, opens the stats page, and keeps the distro running while the
 container runs (WSL shuts an idle distro down, and Docker with it).
 
-### Updating
+## Models and downloads
+
+`WEIGHTS` names the weights for both the download and the server. Put it in `.env` next to `compose.yaml` (in
+`settings.ini` for the Windows package) so that every later command uses it:
+
+| Model | `WEIGHTS` | Downloads (into `./hf`) | Size |
+| --- | --- | --- | ---: |
+| Qwen3.8-27B, NVFP4 | `gdnfp4` (the default) | the gdnfp4 checkpoint (19.5 GB) and the DSpine draft (4.1 GB) | 23 GB |
+| Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` | the one GGUF file (17.7 GB), `mmproj-BF16.gguf` (the vision tower, 0.9 GB) and the DSpine draft | 22.7 GB |
+| Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
+
+```bash
+scripts/download-weights.sh --weights unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
+echo 'WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL' >> .env
+docker compose up -d serve                  # recreates the container with the new WEIGHTS
+```
+
+- **Resuming and checking.** An interrupted download resumes when the command is run again; every file is checked
+  against its SHA-256 before it takes its final name, and files already there are not downloaded again. Before it
+  downloads anything, the script reads the checkpoint's headers (a few MB) and refuses weights the engine cannot run,
+  so a wrong name fails in seconds rather than after 20 GB. `--dry-run` lists the files without downloading them.
+- **Where the weights go.** `./hf` is a Hugging Face cache (`hub/models--<org>--<name>/`), so it can be shared with
+  other tools; make it a symlink first to keep the weights on another disk. Several models can be there at once: the
+  stats page switches among the downloaded weights of the model the server started with, and another model takes a
+  restart of the server with its `WEIGHTS`.
+- **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
+  a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
+  as GGUF too; of Qwen4-35B-A3B, `UD-IQ1_S` to `UD-Q4_K_XL`
+  ([GGUF files](docs/configuration.md#gguf-files), [Qwen4-35B-A3B](docs/configuration.md#qwen4-35b-a3b)).
+- **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](#other-checkpoints).
+- **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
+- **Removing weights.** Delete the model's folder `hf/hub/models--<org>--<name>`.
+
+The Windows package downloads the weights of its `WEIGHTS` at the start, with the progress in the tray
+([Windows (native)](#windows-native)).
+
+## Updating
+
+Updating never downloads the weights again: they stay in `./hf` (or the Windows package's folder). Replacing the
+server ends the requests in progress and reloads the engine.
+
+### Docker
 
 Docker keeps using the image it already has until you ask for a newer one: `docker compose up -d serve` or
 `docker compose restart serve` alone does not update anything. Run these in the folder of the checkout:
 
 ```bash
 git pull                      # the newest compose.yaml and scripts
-docker compose pull serve     # download the newest image (45 MB at most)
+docker compose pull serve     # download the newest image (80 MB at most)
 docker compose up -d serve    # replace the running container with one from the new image
 docker compose logs -f serve  # wait for "engine ready", then Ctrl+C (the server keeps running)
 ```
-
-- **From a checkout of the name before v0.10.0 (qwen3-27b-5090):** the project was renamed QJet, and with it the
-  repository (GitHub forwards the old URL, so `git pull` keeps working), the image (`ghcr.io/mkyt/qjet`; the old name
-  still gets the same images for now), the compose project and the container (`qjet`). Remove the old container once,
-  before the commands above, or the new one cannot take the port. The weights in `./hf` stay.
-
-  ```bash
-  docker rm -f qwen3-27b-5090
-  git remote set-url origin https://github.com/mkyt/qjet  # optional: GitHub forwards the old URL
-  ```
 
 `scripts/serve.sh update` does the last three steps in one and returns once the server answers; the engine may still be
 loading then (`/health` turns 200 when it is ready). From Windows, run `serve.cmd update` the same way. Run `git pull`
 first in either case.
 
-- **What to expect:** the weights in `./hf` stay where they are and are not downloaded again. Replacing the container
-  ends the requests in progress and reloads the engine.
-  Updating from a version before DSpine became the default draft: run `scripts/download-weights.sh` to add it (4.1 GB);
-  until then the server keeps using DFlash2 and says so in its log.
 - **Which version is running:** this prints the commit of the image you have, to compare with the
   [commits](https://github.com/mkyt/qjet/commits/main). (The output is empty for an image built here with
   `--build`.)
@@ -183,9 +273,9 @@ first in either case.
   docker image inspect ghcr.io/mkyt/qjet:latest --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
   ```
 
-- **Where the image comes from:** from v0.5.0, every image that GitHub Actions publishes carries a signed build
-  provenance attestation, which the [GitHub CLI](https://cli.github.com/) checks against this repository (it prints
-  the workflow and commit that built it):
+- **Where the image comes from:** every image that GitHub Actions publishes carries a signed build provenance
+  attestation, which the [GitHub CLI](https://cli.github.com/) checks against this repository (it prints the workflow
+  and commit that built it):
 
   ```bash
   gh attestation verify oci://ghcr.io/mkyt/qjet:latest --repo mkyt/qjet
@@ -194,27 +284,58 @@ first in either case.
 - **Going back to another version:** set `SERVE_TAG` to a release version or `sha-<commit>` (the
   [package](https://github.com/mkyt/qjet/pkgs/container/qjet) lists them) on both commands. It only
   applies to the command it is on, so a later `docker compose up -d serve` without it uses `latest` again.
+  Versions before v0.10.0 are under the old image name: `docker compose` from a checkout of that version
+  (`git checkout v0.9.0`) finds them.
 
   ```bash
-  SERVE_TAG=0.1.0 docker compose pull serve
-  SERVE_TAG=0.1.0 docker compose up -d serve
+  SERVE_TAG=0.10.0 docker compose pull serve
+  SERVE_TAG=0.10.0 docker compose up -d serve
   ```
 
 - **Freeing disk space:** each update leaves the previous image behind, without a name.
   `docker image prune` deletes such images, including those of other projects, and asks first.
 
-The [Windows package](#windows-native) has no image: run `update.cmd` in its folder (from v0.3.1), which downloads the
-latest [release](https://github.com/mkyt/qjet/releases), quits the tray app and replaces the program. The
-settings and the weights stay ([docs/configuration.md](docs/configuration.md#updating), also by hand).
+### Windows package
 
-### Windows (native)
+Run `update.cmd` in the package's folder (from v0.3.1): it downloads the latest
+[release](https://github.com/mkyt/qjet/releases), checks its SHA-256, quits the tray app, replaces the program and
+starts the tray app again. `settings.ini`, the weights and the log stay ([docs/configuration.md](docs/configuration.md#updating):
+other versions, and by hand).
+
+### From a version before v0.10.0
+
+The project was called qwen3-27b-5090 before v0.10.0. The repository, the image, the container and the Windows
+package now have the name QJet; the old names keep working for a while, but the update needs one step more.
+
+- **Docker:** GitHub forwards the repository's old URL, so `git pull` works in the old checkout. The container is now
+  called `qjet` and the image `ghcr.io/mkyt/qjet` (the old image name still gets the same images for now). Remove the
+  old container once, before the commands of [Docker](#docker) above, or the new one cannot take the port:
+
+  ```bash
+  docker rm -f qwen3-27b-5090
+  git remote set-url origin https://github.com/mkyt/qjet  # optional: GitHub forwards the old URL
+  ```
+
+  `.env` and `./hf` stay as they are. Switches of the shared engine code were renamed from `Q27_*` to `QJET_*`
+  (such as `QJET_LOAD_THREADS`, `QJET_LIB`); the old names still work, with a warning in the log.
+- **Windows package:** `update.cmd` of v0.3.1 and later updates to it like to any release. The zip is now
+  `qjet-<version>-windows-x64.zip` and the tray app `qjet-tray.exe`; the folder keeps its name, the old
+  `qwen3-27b-tray.exe` is moved away, and a ticked **Start at logon** moves to the new name at the first start.
+- **Draft model:** updating from a version before DSpine became the default draft (v0.5.0), run
+  `scripts/download-weights.sh` to add it (4.1 GB); until then the server keeps using DFlash2 and says so in its log.
+  The Windows package downloads it at its next start.
+- **Qwen3.8-27B GGUF:** before v0.10.0 a GGUF also needed the gdnfp4 checkpoint (for the tokenizer and the vision
+  tower). It now takes both from the GGUF and its `mmproj-BF16.gguf`: run the download of the GGUF once more to add
+  the mmproj file (0.9 GB); gdnfp4 can then be deleted if you only serve the GGUF.
+
+## Windows (native)
 
 The same engine and server also run on Windows itself, without WSL2 or Docker, and as fast: decode measured
 326.6 / 1,393 tok/s (one / eight requests) natively against 325.4 / 1,386 under WSL2 on the same day, and the output
 is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (60 MB,
-attached to the [releases](https://github.com/mkyt/qjet/releases) from the first versioned one;
-`scripts/windows/package.ps1` builds it from a checkout), holds `q27.dll` and `qwen4.dll` (Qwen4-35B-A3B: `WEIGHTS` in
-`settings.ini`, see `settings.example.ini`), the embeddable Python from python.org with the server's packages, and
+attached to the [releases](https://github.com/mkyt/qjet/releases);
+`scripts/windows/package.ps1` builds it from a checkout), holds the engine libraries `q27.dll` (Qwen3.8-27B) and
+`qwen4.dll` (Qwen4-35B-A3B), the embeddable Python from python.org with the server's packages, and
 the tray app `qjet-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
 
 Unzip it anywhere and run `qjet-tray.exe`: an icon appears in the notification area, its color and tooltip show
@@ -222,22 +343,24 @@ the state, and its menu starts and stops the server, changes its settings, opens
 the start at logon. The
 server then takes no VRAM until the first request and frees it after 30 minutes without one
 ([docs/configuration.md](docs/configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
-first start. To check the download, compare the zip's SHA-256 with the release's, or, from v0.5.0, check its signed
+first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
 qjet-v0.10.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 `app\engine\build\q27.dll` and `qwen4.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
-the weights (23 GB, into the folder; an interrupted download resumes), then the server listens on http://127.0.0.1:8000
-and the browser opens its stats page.
+the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
+http://127.0.0.1:8000 and the browser opens its stats page. For another model, set `WEIGHTS` in `settings.ini`
+(copied from `settings.example.ini`, or **Settings** in the tray menu) to one of
+[Models and downloads](#models-and-downloads) before the start; its weights are downloaded then.
 
-The package is portable: its settings (`settings.ini`, see `settings.example.ini`), weights and log stay in its folder, so
+The package is portable: its settings (`settings.ini`), weights and log stay in its folder, so
 it needs one you can write to. Versions before the tray app downloaded the weights to
 `%USERPROFILE%\.cache\huggingface`: set `HF_HOME` there in `settings.ini` to use them instead of downloading again
 ([docs/configuration.md](docs/configuration.md#windows-package)). Reading the weights from a Windows disk is also
 faster natively (about 5.8 GB/s against 2.6–2.8 GB/s from WSL2's `/mnt`).
 
-### Stats page
+## Stats page
 
 http://127.0.0.1:8000/ui shows the server live: GPU utilization and power, VRAM by owner (weights, KV cache, state,
 activations, CUDA runtime), each running request's context and prefill / decode speed, and a log of the requests
@@ -246,7 +369,7 @@ restarts it with other settings (weights, KV cache type, speculative decoding, v
 context limit, VRAM budget), showing for every choice the context it leaves before anything is loaded
 ([docs/configuration.md](docs/configuration.md#start-settings)).
 
-### Chat page
+## Chat page
 
 http://127.0.0.1:8000/chat is a simple chat page to try the model without installing a client: streaming, the
 reasoning folded away, Markdown and code, images and videos (attach, paste or drop), thinking off or at a chosen
@@ -256,10 +379,11 @@ effort, and each reply's speed. Conversations stay in the browser. For more, use
 ## Clients
 
 - **OpenAI-compatible** (chat completions, completions, Responses): base URL `http://127.0.0.1:8000/v1`, any API key,
-  model `qwen3.8-27b`. Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
+  model `qwen3.8-27b` (`qwen4-35b-a3b` for Qwen4-35B-A3B; the server takes any model name and answers with the one
+  it runs). Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
   `chat_template_kwargs.enable_thinking` are honored.
 - **Anthropic-compatible** (messages, count_tokens), e.g. Claude Code:
-  `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b` (and the same for the small / fast model),
+  `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b` (or `qwen4-35b-a3b`; the same for the small / fast model),
   `CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144`.
 - **Codex** (Responses API): a provider with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"`.
 - Send the previous turns' reasoning back: the chat template renders it, and the prefix cache only hits when it is there.
@@ -315,8 +439,8 @@ to change it. The most useful ones:
 | `MAX_TOKENS` | 262144 | Context limit of one request |
 | `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
 | `KV_DTYPE` | `nvfp4` (`fp8` for Qwen4-35B-A3B) | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` (f16 for Qwen4-35B-A3B) |
-| `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF named as llama.cpp names it (experimental: `ORG/NAME:QUANT` or a `.gguf` file, [GGUF files](docs/configuration.md#gguf-files); unsloth's `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` is closer to the BF16 original, prefill about 0.35 times and decode about 0.85 times as fast, [benchmarks](docs/benchmarks.md#gguf-weights-experimental)), another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
-| `SPEC` | `dspine` | `dspine`, `dflash2` or `none` |
+| `WEIGHTS` | `gdnfp4` | The model and its weights ([Models and downloads](#models-and-downloads)): `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF of Qwen3.8-27B or Qwen4-35B-A3B named as llama.cpp names it (`ORG/NAME:QUANT` or a `.gguf` file), another checkpoint of Qwen3.8-27B on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
+| `SPEC` | `dspine` | `dspine`, `dflash2` or `none` (Qwen4-35B-A3B: its drafter, DFlash 2 or MTP with `QWEN4_SPEC`, or `none`) |
 | `VISION` | `host` | `host`, `fp8`, `bf16` (vision tower placement) or `off` |
 
 [docs/configuration.md](docs/configuration.md) lists every setting. By default the server accepts connections from this PC
@@ -354,22 +478,17 @@ with its own chat template. On the golden prompts its KL to the BF16 model is
 weights (KV pool 393,920 tokens) and 289–291 / 1,299–1,310 tok/s (one / eight requests; gdnfp4 322 / 1,383–1,396 on
 the same build).
 
-A GGUF goes the same way, named as llama.cpp's `-hf` names it ([GGUF files](docs/configuration.md#gguf-files)): the
-script downloads the one file and its mmproj GGUF (the vision tower), after checking its header (the model, block
-types the engine runs, the vocabulary); the tokenizer and chat template come from the GGUF itself.
-
-```bash
-python3 scripts/download_weights.py --weights unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL
-WEIGHTS=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL docker compose up -d serve
-```
+GGUF files of the model and its fine-tunes: [Models and downloads](#models-and-downloads).
 
 ## Correctness and quality
 
 The engine is checked against a PyTorch reference implementation of the model (`reference/`): the next-token
 distributions over 35,328 positions of Japanese and English prose and code (the "golden" set, `bench/golden/`) agree
 with the reference at least as closely as the reference agrees with itself under a different KV cache type (KL 0.036).
-Against the BF16 original the default configuration is at KL 0.043; GSM8K, BFCL v3, long-context needle retrieval and
-a Japanese set are in [docs/benchmarks.md](docs/benchmarks.md).
+Against the BF16 original the default configuration is at KL 0.043 (0.0071 with unsloth's `UD-Q4_K_XL` GGUF);
+GSM8K, BFCL v3, long-context needle retrieval and a Japanese set are in [docs/benchmarks.md](docs/benchmarks.md).
+Qwen4-35B-A3B is checked against llama.cpp on the same GGUF (next-token distributions of the prefill and of decoding)
+and against a reference of each part written from the model's definition ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
 
 ```bash
 scripts/download-weights.sh --dev           # also NVIDIA's checkpoint, used by the reference model and the tests
@@ -414,7 +533,9 @@ The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.
 ## Repository layout
 
 ```
-engine/       the engine: CUDA kernels, model runner, speculative decoding, prefix cache, vision tower, C API
+engine/       the engine: src/common/ the shared kernels (GEMMs, attention, GDN, GGUF blocks, sampling, video) and
+              runtime (memory, loaders, C API); src/models/qwen38_27b/ and src/models/qwen4/ each model's forward
+              pass, loader, drafts and vision tower, built as libq27.so and libqwen4.so
 frontend/     the HTTP server (OpenAI / Anthropic APIs, chat template, tool-call parsing, scheduler)
 reference/    PyTorch reference model, golden recordings
 scripts/      weight download, end-to-end tests, benchmarks, quality evaluations, building gdnfp4;
@@ -422,7 +543,7 @@ scripts/      weight download, end-to-end tests, benchmarks, quality evaluations
 windows/tray/ the tray app of the Windows package (Win32, C++)
 tools/        memory plan / roofline calculator, draft vocabulary builder
 micro/        microbenchmarks of the GPU (bandwidth, MMA peaks, PCIe)
-Dockerfile    the serving image (libq27.so, the server and three Python packages; 180 MB, ghcr.io/mkyt/qjet)
+Dockerfile    the serving image (the engine libraries, the server and three Python packages; 280 MB, ghcr.io/mkyt/qjet)
 dev/          the development image (CUDA, PyTorch for the reference and the tests)
 bench/        golden prompts, draft vocabulary, test images
 docs/         architecture, decisions, configuration, benchmarks
@@ -432,6 +553,6 @@ docs/         architecture, decisions, configuration, benchmarks
 
 MIT ([LICENSE](LICENSE)). The
 model weights (Qwen3.8-27B, NVIDIA's NVFP4 checkpoint, DSpine, DFlash2, the gdnfp4 build) are Apache-2.0 and are downloaded,
-not distributed here; other checkpoints carry their own licenses. The Windows package also contains Python and its
+not distributed here; other checkpoints (the GGUF files, Qwen4-35B-A3B and its drafter) carry their own licenses. The Windows package also contains Python and its
 packages under their own licenses (in the package). The golden prompt texts are public domain or from this repository
 ([bench/golden/sources/README.md](bench/golden/sources/README.md)).

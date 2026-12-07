@@ -19,11 +19,14 @@ Contents:
 11. [Vision tower](#11-vision-tower)
 12. [API server](#12-api-server)
 13. [Correctness](#13-correctness)
+14. [Qwen4-35B-A3B](#14-qwen4-35b-a3b)
 
 ## 1. Goals
 
-- Run Qwen3.8-27B on one RTX 5090 with prefill and decode close to the hardware's limits (memory bandwidth for
-  decode, tensor-core throughput at the power limit for prefill).
+- Run Qwen3.8-27B (from NVFP4 checkpoints or GGUF files) and Qwen4-35B-A3B (from GGUF files) on one RTX 5090 with
+  prefill and decode close to the hardware's limits (memory bandwidth for decode, tensor-core throughput at the
+  power limit for prefill). Sections 2 to 13 describe Qwen3.8-27B; [§14](#14-qwen4-35b-a3b) what differs for
+  Qwen4-35B-A3B.
 - Waste no VRAM, so that one request can use the model's full 262,144-token context and several requests can run
   at once.
 - Serve one person's coding agents: a main agent and a few sub-agents, long contexts that grow turn by turn,
@@ -31,7 +34,7 @@ Contents:
 - Make every setting that trades quality for speed or capacity an option, and make it the default only after it
   passes the same quality tests as the checkpoint ([§13](#13-correctness), [benchmarks.md](benchmarks.md)).
 
-Out of scope: other models and GPUs, more than one GPU, KV cache on disk, more than eight concurrent requests.
+Out of scope: other GPUs, models other than these two (a new one gets its own forward pass, [§3](#3-processes)), more than one GPU, KV cache on disk, more than eight concurrent requests.
 
 ## 2. The model and the GPU
 
@@ -76,7 +79,7 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
     |  ctypes (engine/python/q27lib.py, C API in engine/src/common/capi.cc + models/<model>/capi.cc)
     v
  libq27.so            C++20 / CUDA, no PyTorch: weights, memory plan, kernels, speculative decoding,
-                      prefix cache, vision tower
+ (libqwen4.so)        prefix cache, vision tower; one library per model
 ```
 
 - **Two processes.** A CUDA error kills only the engine process: the server answers 503, starts a new engine and
@@ -89,9 +92,9 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   `tokenizer.json`, the chat template renders with jinja2 as transformers sets it up, images are
   resized with PIL and normalized on the GPU, and videos are read and decoded by the engine library itself
   (NVDEC; `frontend/requirements.txt`; `frontend/tests/test_tokenizer.py` and `test_videoproc.py` compare prompts,
-  ids, image grids and video frames with transformers). The serving image (`Dockerfile`) is therefore 180 MB (a 45 MB
-  download): a distroless base (glibc and libstdc++), the CUDA runtime library, `libq27.so`, Python and those
-  packages (1.21 GB on the nvidia/cuda base image, 456 MB of it the forward-compatibility driver package, which
+  ids, image grids and video frames with transformers). The serving image (`Dockerfile`) is therefore about 280 MB (an
+  80 MB download): a distroless base (glibc and libstdc++), the CUDA runtime library, `libq27.so` and `libqwen4.so`,
+  Python and those packages (1.21 GB on the nvidia/cuda base image, 456 MB of it the forward-compatibility driver package, which
   GeForce GPUs do not use; 350 MB on ubuntu:24.04).
 - **The scheduler is Python.** A speculative step takes 12 to 25 ms; the scheduler's decisions take microseconds by
   comparison, and the engine queues the next step before the host reads the previous one ([§6](#6-a-decode-step)).
@@ -99,11 +102,12 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   quantization, GDN, attention, sampling), the loaders of safetensors and GGUF files, the memory pools, video
   decoding and the model-independent part of the C API. `engine/src/models/<model>/` holds a model's forward pass,
   weight loader, drafts and the rest of its C API, and is built into its own library (Qwen3.8-27B: `libq27.so`,
-  `q27.dll`) with the common code linked in. A model's dimensions are a type (`struct Qwen38_27B` of static constexpr
+  `q27.dll`; Qwen4-35B-A3B: `libqwen4.so`, `qwen4.dll`) with the common code linked in. A model's dimensions are a type (`struct Qwen38_27B` of static constexpr
   members) that the shared kernels take as a template argument, so each library's kernels are compiled for its sizes;
   those kernels are headers (`common/*.cuh`) that the model's directory instantiates. The forward pass is written per
   model, with no generic layer graph, so a model's fusions stay its own. The frontend loads the library of the
-  checkpoint's `config.json` `model_type` (`engine/python/q27lib.py`).
+  checkpoint's `config.json` `model_type`, or of a GGUF file's `general.architecture` (`engine/python/q27lib.py`);
+  one server process runs one model.
 
 ## 4. Weights
 
@@ -135,7 +139,7 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   KV cache.
 - **The draft model** (DFlash2, BF16 on disk) is quantized to NVFP4 while loading, with per-row scales and
   per-token dynamic activation scales ([§7](#7-speculative-decoding)).
-- **GGUF weights (`WEIGHTS=ORG/NAME:QUANT` or a `.gguf` file, experimental).** The text model can come from a llama.cpp GGUF of Qwen3.8-27B
+- **GGUF weights (`WEIGHTS=ORG/NAME:QUANT` or a `.gguf` file).** The text model can come from a llama.cpp GGUF of Qwen3.8-27B
   (unsloth's `UD-Q4_K_XL`: Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL and IQ4_XS mixed per layer, 5.1 bits per weight on
   average; the smaller files add Q2_K and the i-quants IQ1_S to IQ3_S, all of them run) without requantizing: the loader (`Q27_GGUF`) copies the blocks bit for bit into tiles of 16 rows x 256
   values (`gg_tile`), undoes llama.cpp's reordering of the value heads by permuting rows (for `ssm_out`, whose input
@@ -569,3 +573,48 @@ and computes plainly.
   and without speculation agree (chi-square tests over 2,000 samples each).
 - **Quality options** (weights, KV cache type, attention numerics) are judged on the BF16 original's distributions
   (golden), GSM8K, BFCL, needle retrieval, a Japanese set and images ([benchmarks.md](benchmarks.md#quality)).
+
+## 14. Qwen4-35B-A3B
+
+`engine/src/models/qwen4/` (`libqwen4.so`) runs Qwen4-35B-A3B from unsloth's GGUF files. It shares the server, the
+scheduler, the memory budget, the GGUF block kernels, GDN, sampling, the grammar masks, the vision tower's loader
+(`common/mmproj.cc`) and video decoding with Qwen3.8-27B; the forward pass, the KV layout, the prefix cache and the
+drafters are its own.
+
+**The model.** Hidden size 2048, 40 layers: three GDN layers and one Qwen Sparse Attention (QSA) layer, ten times.
+QSA has 16 query and 2 KV heads of 256; an indexer (4 heads of 128) scores the context in groups of four tokens and
+each query attends to the best 2,048 tokens only. Every layer's MLP is a mixture of 256 experts of which 8 run per
+token, plus a shared expert. The residual stream is four streams of 2048 mixed by learned hyper-connections around
+every attention and MLP. An n-gram embedding table (bigrams and trigrams, 10 million rows) adds to the token
+embedding. The BF16 checkpoint is 113.6 GB.
+
+**Where it lives.**
+
+| Part | Format | Where |
+| --- | --- | --- |
+| Experts and the other projections | the GGUF's blocks as they are (`UD-Q4_K_XL`: experts Q4_K to Q6_K, the other projections Q8_0), int8 tensor cores with q8_1 activations as for Qwen3.8-27B's GGUF | 24.7 GB of VRAM |
+| n-gram embedding table | IQ4_NL, 11.5 GB | pinned host memory; the GPU reads the 16 rows a token needs (72 bytes each) over PCIe, inside the CUDA graph, on a side stream during prefill |
+| KV cache | `KV_DTYPE` (FP8 by default) for K and V, FP8 indexer keys (`QWEN4_IDX_DTYPE`) | 10 layers, 12,160 bytes per token with FP8: 262,144 tokens with four requests |
+| Recurrent state | GDN and the convolutions of the 30 GDN layers | 88 MiB per request, parked as with Qwen3.8-27B |
+| Drafter | DFlash 2 (RadixArk) or the MTP layer of llama.cpp's MTP GGUF (`QWEN4_SPEC`), one of them loaded | 0.8 GB or 2 GB |
+
+The table is the reason this model fits on a 32 GB card: in VRAM it would leave no room for a KV cache. A token
+reads only 16 of its rows, so PCIe carries little, and reading it from the GPU with no round trip keeps decode in
+one CUDA graph.
+
+**Steps.** Decode and speculative verify run batched steps over the requests in decode, as with Qwen3.8-27B (each
+request's tokens and logprobs are the same as alone). The experts each request routes to differ, so a step's MoE
+reads grow with the requests: a step of four takes about 2.3 times one request's. Prefill runs in chunks; at 16K
+tokens about half of its time is the dense and grouped MoE GEMMs (power-bound at 400 W), the rest the norms and
+hyper-connections, QSA, GDN and the table reads.
+
+**Prefix cache.** A finished request stays whole, KV pages and recurrent state, in a free parking area; a request
+whose prompt extends it (the next turn of a conversation) continues from its end. Unlike Qwen3.8-27B's
+([§9](#9-prefix-cache)), there are no checkpoints inside a prompt, so a prompt that leaves the cached one earlier is
+prefilled from the start.
+
+**Correctness.** There is no reference recording of the BF16 model; the engine is compared with llama.cpp on the same
+GGUF (next-token distributions of a prefill and of decoding: KL 0.053 and 0.034 with the FP8 KV cache, where
+llama.cpp's own prefill and decode differ by 0.027) and each part with a reference written from the model's
+definition. The bit-for-bit invariants of [§13](#13-correctness) (speculative and plain decoding, a request in a
+batch and alone, parking) are tested by `scripts/qwen4_test.py`.

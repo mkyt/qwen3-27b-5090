@@ -1,0 +1,118 @@
+{
+  "label": "qwen4-concurrent",
+  "model": "qwen4-35b-a3b",
+  "started": "2026-12-08T01:47:17.435658",
+  "args": {
+    "base_url": "http://127.0.0.1:8000",
+    "label": "qwen4-concurrent",
+    "prompts": "reason",
+    "concurrency": "1,4",
+    "max_tokens": 4096,
+    "reps": 2,
+    "extra_body": "{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"presence_penalty\":0}"
+  },
+  "results": {
+    "reason": [
+      {
+        "concurrency": 1,
+        "tokens": [
+          4096
+        ],
+        "finish": [
+          "length"
+        ],
+        "ttft": [
+          0.028
+        ],
+        "stream_tps": [
+          632.52
+        ],
+        "sum_stream_tps": 632.52,
+        "window_s": 6.47,
+        "wall_s": 6.5,
+        "wall_tps": 629.89
+      },
+      {
+        "concurrency": 1,
+        "tokens": [
+          4096
+        ],
+        "finish": [
+          "length"
+        ],
+        "ttft": [
+          0.028
+        ],
+        "stream_tps": [
+          632.23
+        ],
+        "sum_stream_tps": 632.23,
+        "window_s": 6.48,
+        "wall_s": 6.51,
+        "wall_tps": 629.65
+      },
+      {
+        "concurrency": 4,
+        "tokens": [
+          4096,
+          4096,
+          4096,
+          4096
+        ],
+        "finish": [
+          "length",
+          "length",
+          "length",
+          "length"
+        ],
+        "ttft": [
+          0.145,
+          0.112,
+          0.06,
+          0.028
+        ],
+        "stream_tps": [
+          304.8,
+          321.44,
+          315.81,
+          335.33
+        ],
+        "sum_stream_tps": 1277.38,
+        "window_s": 12.1,
+        "wall_s": 13.58,
+        "wall_tps": 1206.42
+      },
+      {
+        "concurrency": 4,
+        "tokens": [
+          4096,
+          4096,
+          4096,
+          4096
+        ],
+        "finish": [
+          "length",
+          "length",
+          "length",
+          "length"
+        ],
+        "ttft": [
+          0.152,
+          0.028,
+          0.105,
+          0.059
+        ],
+        "stream_tps": [
+          304.17,
+          318.91,
+          316.08,
+          335.48
+        ],
+        "sum_stream_tps": 1274.64,
+        "window_s": 12.11,
+        "wall_s": 13.62,
+        "wall_tps": 1203.25
+      }
+    ]
+  }
+}
