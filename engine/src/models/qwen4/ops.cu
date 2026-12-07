@@ -100,23 +100,29 @@ __global__ void mm_rows_kernel(const bf16* mm, const int32_t* ids, int V, int K,
   for (int c = threadIdx.x; c < K; c += blockDim.x) o[c] = __bfloat162float(src[c]);
 }
 
-__global__ void iq4nl_rows_kernel(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K,
-                                  float* out) {
+// Rows ids[0..n) of an IQ4_NL table (row_bytes a multiple of 8, the table 8-byte aligned) to fp32. The table may be
+// in pinned host memory (the n-gram table, read over PCIe): a CTA first copies its rows to shared memory in 8-byte
+// words (one load per word, the warp's loads to consecutive words), then decodes from there. (Reading the blocks
+// byte by byte from host memory took a PCIe round trip per byte: 0.28 GB/s.)
+constexpr int kIq4StageBytes = 4608;
+__global__ void __launch_bounds__(256) iq4nl_rows_kernel(const uint8_t* src, int64_t row_bytes, const int32_t* ids,
+                                                         int n, int K, int rows_per_cta, float* out) {
   pdl_trigger();
   pdl_wait();
-  const int nb = K / 32;
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= int64_t(n) * nb) return;
-  const int r = int(i / nb), b = int(i % nb);
-  const uint8_t* p = src + int64_t(ids[r]) * row_bytes + b * 18;
-  const unsigned short dh = (unsigned short)(p[0] | (p[1] << 8));
-  const float d = __half2float(__ushort_as_half(dh));
-  float* o = out + int64_t(r) * K + b * 32;
-#pragma unroll
-  for (int j = 0; j < 16; j++) {
-    const uint8_t q = p[2 + j];
-    o[j] = d * kIq4nl[q & 15];
-    o[j + 16] = d * kIq4nl[q >> 4];
+  __shared__ __align__(16) uint8_t st[kIq4StageBytes];
+  const int r0 = blockIdx.x * rows_per_cta, rows = min(rows_per_cta, n - r0);
+  const int wpr = int(row_bytes / 8);
+  for (int w = threadIdx.x; w < rows * wpr; w += blockDim.x) {
+    const int r = w / wpr, wi = w % wpr;
+    reinterpret_cast<uint2*>(st)[w] = reinterpret_cast<const uint2*>(src + int64_t(ids[r0 + r]) * row_bytes)[wi];
+  }
+  __syncthreads();
+  for (int o = threadIdx.x; o < rows * K; o += blockDim.x) {
+    const int r = o / K, col = o % K, j = col % 32;
+    const uint8_t* p = st + r * row_bytes + (col / 32) * 18;
+    const float d = __half2float(*reinterpret_cast<const __half*>(p));
+    const uint8_t q = p[2 + j % 16];
+    out[int64_t(r0 + r) * K + col] = d * kIq4nl[j < 16 ? q & 15 : q >> 4];
   }
 }
 
@@ -1768,9 +1774,12 @@ void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, fl
 }
 
 void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s) {
-  Q27_CHECK(K % 32 == 0, "iq4nl_rows: K a multiple of 32");
+  Q27_CHECK(K % 32 == 0 && row_bytes == K / 32 * 18 && row_bytes % 8 == 0 && row_bytes <= kIq4StageBytes &&
+                reinterpret_cast<uintptr_t>(src) % 8 == 0,
+            "iq4nl_rows: K a multiple of 128, rows of K / 32 blocks, an 8-byte aligned table");
   if (n == 0) return;
-  launch_pdl(iq4nl_rows_kernel, dim3(blocks(int64_t(n) * (K / 32), 256)), dim3(256), 0, s, src, row_bytes, ids, n, K, out);
+  const int rpc = int(kIq4StageBytes / row_bytes);
+  launch_pdl(iq4nl_rows_kernel, dim3((n + rpc - 1) / rpc), dim3(256), 0, s, src, row_bytes, ids, n, K, rpc, out);
   Q27_CUDA(cudaGetLastError());
 }
 
