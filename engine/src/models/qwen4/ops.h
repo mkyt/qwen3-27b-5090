@@ -159,14 +159,20 @@ void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const flo
 // KvType::BF16, E4M3, NVFP4; FP8_NVFP4: K E4M3, V NVFP4).
 void kv_store(const float* k, const float* v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
               cudaStream_t s);
+// The indexer's keys in the cache (QWEN4_IDX_DTYPE): raw and pooled F32, both BF16, or raw E4M3 and pooled BF16.
+enum class IdxType : int { F32 = 0, BF16 = 1, FP8 = 2 };
+constexpr size_t idx_raw_bytes(IdxType t) { return t == IdxType::F32 ? 4 : t == IdxType::BF16 ? 2 : 1; }
+constexpr size_t idx_pooled_bytes(IdxType t) { return t == IdxType::F32 ? 4 : 2; }
 // The indexer's raw keys k [T][128] -> raw [L][128] at pos0; then the groups that became complete, g in
-// [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w).
-void idx_store(const float* k, const Rows& R, float* raw, const float* w, float eps, float* pooled, cudaStream_t s);
+// [pos0 / 4, (pos0 + T) / 4): pooled[g] = RoPE_{4g}(RMSNorm(mean of raw[4g .. 4g+3]) * w). (The raw keys are read
+// only here: a group's pooled key is made once its four cells are written.)
+void idx_store(const float* k, const Rows& R, void* raw, const float* w, float eps, void* pooled, IdxType it,
+               cudaStream_t s);
 // Selection of the groups token t (position pos0 + t) attends: all its complete groups when they are at most 512,
 // else the 512 best by sum_h relu(q[t][h] . pooled[g]). sel [T][512] ascending, nsel [T]. L: max_tokens.
 // ws: qsa_select_ws_bytes(T, L).
-void qsa_select(const float* q, const float* pooled, const Rows& R, int L, int32_t* sel, int32_t* nsel, float* ws,
-                cudaStream_t s);
+void qsa_select(const float* q, const void* pooled, IdxType it, const Rows& R, int L, int32_t* sel, int32_t* nsel,
+                float* ws, cudaStream_t s);
 size_t qsa_select_ws_bytes(int T, int L);
 // out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
 // sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart). The result as q8_1 (qo [T][4096],

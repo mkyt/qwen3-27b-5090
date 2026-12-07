@@ -209,7 +209,7 @@ class Qwen4Model {
   struct State {  // per layer
     int gi = -1;              // GDN: index among the GDN layers (the conv / ssm states: conv(gi, copy), ssm(gi, copy))
     uint8_t *kc = nullptr, *vc = nullptr;  // QSA [L][2] rows of kv_row_bytes (KV_DTYPE: f16, FP8, NVFP4)
-    float *idx_raw = nullptr, *idx_pooled = nullptr;  // QSA [L][128], [L / 4 + 1][128]
+    void *idx_raw = nullptr, *idx_pooled = nullptr;  // QSA [L][128], [L / 4][128] as idx_type_
   };
 
   void load(const std::string& model_path, const std::string& table_path);
@@ -270,6 +270,7 @@ class Qwen4Model {
   int vrows_ = kSpecMax;      // rows of the kept GDN inputs per layer (the lanes' rows packed)
   int nlanes_ = 1;            // MAX_SEQS
   KvType kv_type_ = KvType::BF16;
+  qw4::IdxType idx_type_ = qw4::IdxType::F32;  // the indexer's keys (QWEN4_IDX_DTYPE)
   std::vector<size_t> region_off_;  // offsets of seq_regions in an area
   int* lane_pos_d_ = nullptr;   // [kMaxLanes]: a parked lane's position (slot z)
   int* lane_pos_h_ = nullptr;   // (pinned)
@@ -584,7 +585,8 @@ class Qwen4Model {
   bf16* xbf_ = nullptr;
   float* rtmp_ = nullptr;
   // Output
-  static constexpr int kLogitRows = 128;
+  // (the most rows a step's logits take: a batched verify, kMaxBatchRows; forward_topk's positions go in pieces)
+  static constexpr int kLogitRows = kMaxBatchRows;
   float* logits_ = nullptr;
   int32_t* top_i_ = nullptr;
   float* top_l_ = nullptr;

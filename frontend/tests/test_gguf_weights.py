@@ -173,6 +173,11 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     tok = Tokenizer(d, template=gg)
     assert tok.render([{"role": "user", "content": "ab"}]) == "ab|<|im_end|>" and tok.encode("ab") == [2]
     assert paths.qwen4_drafts(gg).split(",")[0] == str(snap / "MTP" / "mtp-q4-Q8_0.gguf")
+    # (the server loads the drafter QWEN4_SPEC names alone; unset: DFlash 2, here not downloaded, so the MTP GGUF)
+    mtp = str(snap / "MTP" / "mtp-q4-Q8_0.gguf")
+    assert paths.qwen4_drafts(gg, "dflash") is None and paths.qwen4_drafts(gg, "mtp") == mtp
+    assert paths.qwen4_spec_drafts(gg, "") == mtp and paths.qwen4_spec_drafts(gg, "mtp:2") == mtp
+    assert paths.qwen4_spec_drafts(gg, "none") is None and paths.qwen4_spec_drafts(gg, "dflash:7") is None
     (snap / "Q4" / "q4-Q4-00002-of-00002.gguf").unlink()
     assert "n-gram table" in launch.gguf_check(w)
 

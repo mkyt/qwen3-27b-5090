@@ -14,7 +14,7 @@ import os
 import threading
 
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, PROFILES, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
-                           model_type, qwen4_drafts, snapshot, unreadable_repos)
+                           model_type, qwen4_spec_drafts, snapshot, unreadable_repos)
 from tokenizer import fingerprint
 
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "none"), "vision": ("host", "fp8", "bf16", "off"),
@@ -34,8 +34,9 @@ GiB = 1 << 30
 # Engine settings whose library default (q27lib.Engine, for the tests and scripts) is not the server's, set when
 # unset: the server starts the same with or without compose.yaml, which lists them too (tests/test_parsing.py).
 # MAX_TOKENS is an upper bound the engine lowers to what the VRAM budget fits (e.g. with MAX_SEQS=8); the prefix
-# cache keeps 4 GiB of pinned state checkpoints.
-ENGINE_ENV_DEFAULTS = {"MAX_TOKENS_FIT": "1", "STATE_HOST_CACHE": "4"}
+# cache keeps 4 GiB of pinned state checkpoints. Qwen4-35B-A3B keeps its indexer's keys as FP8 (raw) / BF16
+# (pooled): its quality gate as with FP32 keys (KL 0.053 / 0.034 against 0.053 / 0.033), 27% less KV per token.
+ENGINE_ENV_DEFAULTS = {"MAX_TOKENS_FIT": "1", "STATE_HOST_CACHE": "4", "QWEN4_IDX_DTYPE": "fp8"}
 # The variables the settings start from (server.py).
 ENV_NAMES = {"weights": "WEIGHTS", "kv_dtype": "KV_DTYPE", "spec": "SPEC", "vision": "VISION", "max_seqs": "MAX_SEQS",
              "max_tokens": "MAX_TOKENS", "vram_budget_gib": "VRAM_BUDGET_GIB", "act_a4x2": "Q27_ACT_A4X2"}
@@ -266,10 +267,10 @@ class Launch:
         model, kv_dtype = str(path), s["kv_dtype"]
         if qwen4:
             # Qwen4-35B-A3B (libqwen4): the GGUF, the KV as KV_DTYPE (bf16: f16), MAX_SEQS - 1 parking areas, the
-            # vision tower of the mmproj GGUF next to it (VISION as Qwen3.8-27B's); both drafters when spec is not none
-            # (DFlash 2 by default, QWEN4_SPEC picks).
+            # vision tower of the mmproj GGUF next to it (VISION as Qwen3.8-27B's); the drafter QWEN4_SPEC names
+            # (DFlash 2 by default) when spec is not none, only that one (the other's VRAM goes to the KV).
             model = str(gg)
-            draft = qwen4_drafts(gg) if s["spec"] != "none" else None
+            draft = qwen4_spec_drafts(gg) if s["spec"] != "none" else None
             env.update(Q27_GGUF=None)
         return dict(self.base, model=model, model_dir=str(path), model_type="qwen4_moe" if qwen4 else "qwen3_5",
                     weights=s["weights"], draft=str(draft) if draft else None,

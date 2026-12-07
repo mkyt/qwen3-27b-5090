@@ -904,19 +904,52 @@ __global__ void kv_store_kernel(const float* k, const float* v, int ldv, const _
   kv_put<VF>(kv_at<VF>(vc, cell, h), v[int64_t(t) * ldv + h * D + d], d);
 }
 
-__global__ void idx_raw_kernel(const float* k, int T, const __grid_constant__ Rows R, float* raw) {
+// The indexer's keys (IdxType): raw keys as F32, BF16 or E4M3 (RF), pooled keys F32 (IdxType::F32) or BF16 (PF).
+template <int RF>
+__device__ __forceinline__ void raw_put(void* raw, int64_t i, float x) {
+  if constexpr (RF == int(IdxType::F32)) static_cast<float*>(raw)[i] = x;
+  else if constexpr (RF == int(IdxType::BF16)) static_cast<bf16*>(raw)[i] = __float2bfloat16_rn(x);
+  else static_cast<uint8_t*>(raw)[i] = to_kv<uint8_t>(x);
+}
+template <int RF>
+__device__ __forceinline__ float raw_get(const void* raw, int64_t i) {
+  if constexpr (RF == int(IdxType::F32)) return static_cast<const float*>(raw)[i];
+  else if constexpr (RF == int(IdxType::BF16)) return __bfloat162float(static_cast<const bf16*>(raw)[i]);
+  else return from_kv(static_cast<const uint8_t*>(raw)[i]);
+}
+template <int PF>
+__device__ __forceinline__ void pooled_put(void* p, int64_t i, float x) {
+  if constexpr (PF == int(IdxType::F32)) static_cast<float*>(p)[i] = x;
+  else static_cast<bf16*>(p)[i] = __float2bfloat16_rn(x);
+}
+// Elements i .. i + 3 (i a multiple of 4).
+template <int PF>
+__device__ __forceinline__ float4 pooled4(const void* p, int64_t i) {
+  if constexpr (PF == int(IdxType::F32)) {
+    return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + i);
+  } else {
+    const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const bf16*>(p) + i);
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+  }
+}
+
+template <int RF>
+__global__ void idx_raw_kernel(const float* k, int T, const __grid_constant__ Rows R, void* raw) {
   pdl_trigger();
   pdl_wait();
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= int64_t(T) * M::kIdxDim) return;
   const RowAt ra = row_at(R, int(i / M::kIdxDim));
-  raw[pcell(ra.pt, ra.p) * M::kIdxDim + i % M::kIdxDim] = k[i];
+  raw_put<RF>(raw, pcell(ra.pt, ra.p) * M::kIdxDim + i % M::kIdxDim, k[i]);
 }
 
 // Block per (possibly new group, lane) (k / 4 + 1 blocks a lane: those past the complete ones return), kIdxDim
 // threads.
-__global__ void idx_pool_kernel(const float* raw, const __grid_constant__ Rows R, const float* w, float eps,
-                                float* pooled) {
+template <int RF, int PF>
+__global__ void idx_pool_kernel(const void* raw, const __grid_constant__ Rows R, const float* w, float eps,
+                                void* pooled) {
   pdl_trigger();
   pdl_wait();
   __shared__ float xs[M::kIdxDim];
@@ -924,15 +957,15 @@ __global__ void idx_pool_kernel(const float* raw, const __grid_constant__ Rows R
   const int* pt = R.pt[z];
   const Mrope& mr = R.mr[z];
   if (g >= (pos0 + R.k[z]) / M::kGroup) return;
-  const float* r = raw + pcell(pt, g * M::kGroup) * M::kIdxDim + d;  // (a group's cells are consecutive)
+  const int64_t r = pcell(pt, g * M::kGroup) * M::kIdxDim + d;  // (a group's cells are consecutive)
   float s = 0.f;
 #pragma unroll
-  for (int i = 0; i < M::kGroup; i++) s += r[i * M::kIdxDim];
+  for (int i = 0; i < M::kGroup; i++) s += raw_get<RF>(raw, r + i * M::kIdxDim);
   const float m = s / M::kGroup;
   const float inv = rsqrtf(block_sum(m * m) / M::kIdxDim + eps);
   xs[d] = m * inv * w[d];
   __syncthreads();
-  pooled[pgroup(pt, g) * M::kIdxDim + d] = rope_at(xs, d, g * M::kGroup, mr);
+  pooled_put<PF>(pooled, pgroup(pt, g) * M::kIdxDim + d, rope_at(xs, d, g * M::kGroup, mr));
 }
 
 __device__ __forceinline__ uint32_t order_key(float s) {
@@ -962,7 +995,8 @@ __device__ int block_scan(int v, int* total) {
 // Block per token (row t0 + blockIdx.x of the call), kSelThreads threads. ws: a row of `stride` floats per block.
 // Grid (groups / 64, T): warp w of a CTA scores groups 64 x + 8 w .. + 7 of token t (those it has complete):
 // order_key(sum_h relu(q[t][h] . pooled[g]) / sqrt(D)) -> keys row t (ws + t * stride).
-__global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const float* pooled,
+template <int PF>
+__global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const void* pooled,
                                                         const __grid_constant__ Rows R, float* ws, int64_t stride) {
   pdl_trigger();
   pdl_wait();
@@ -980,7 +1014,7 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const fl
   uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(t) * stride);
 #pragma unroll 2
   for (int g = g0; g < min(n, g0 + 8); g++) {
-    const float4 k4 = *reinterpret_cast<const float4*>(pooled + pgroup(pt, g) * D + lane * 4);
+    const float4 k4 = pooled4<PF>(pooled, pgroup(pt, g) * D + lane * 4);
     float score = 0.f;
 #pragma unroll
     for (int h = 0; h < M::kIdxHeads; h++) {
@@ -994,7 +1028,8 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const fl
 // Many tokens: the scores as a tiled fp32 GEMM (as linear_kernel) of the rows (token, head) = q [T][4][128] against
 // the pooled keys [g][128]: tiles of 32 tokens x 4 heads by 64 groups; a thread's 8 rows are 2 tokens' 4 heads, so
 // it sums the heads' relu itself. Keys of row t0 + i go to ws + i * stride (groups the token has complete only).
-__global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, const float* pooled, int t0, int T,
+template <int PF>
+__global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, const void* pooled, int t0, int T,
                                                              const int* posp, float* ws, int64_t stride,
                                                              const int* pt) {
   pdl_trigger();
@@ -1012,9 +1047,9 @@ __global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, con
   const int R = T * H;
   const float* xp0 = q + int64_t(t0 * H + min(r0 + lr, R - 1)) * D + lc;
   const float* xp1 = q + int64_t(t0 * H + min(r0 + lr + 64, R - 1)) * D + lc;
-  const float* kp = pooled + pgroup(pt, min(g0 + lr, nmax - 1)) * D + lc;
+  const int64_t kp = pgroup(pt, min(g0 + lr, nmax - 1)) * D + lc;
   float4 ra = *reinterpret_cast<const float4*>(xp0), rb = *reinterpret_cast<const float4*>(xp1);
-  float4 rw = *reinterpret_cast<const float4*>(kp);
+  float4 rw = pooled4<PF>(pooled, kp);
   auto store = [&](int buf) {
     xs[buf][lc + 0][lr] = ra.x, xs[buf][lc + 1][lr] = ra.y, xs[buf][lc + 2][lr] = ra.z, xs[buf][lc + 3][lr] = ra.w;
     xs[buf][lc + 0][lr + 64] = rb.x, xs[buf][lc + 1][lr + 64] = rb.y;
@@ -1032,7 +1067,7 @@ __global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, con
       const int k = (st + 1) * kLinBK;
       ra = *reinterpret_cast<const float4*>(xp0 + k);
       rb = *reinterpret_cast<const float4*>(xp1 + k);
-      rw = *reinterpret_cast<const float4*>(kp + k);
+      rw = pooled4<PF>(pooled, kp + k);
     }
 #pragma unroll
     for (int c = 0; c < kLinBK; c++) {
@@ -1069,7 +1104,8 @@ __global__ void __launch_bounds__(256) qsa_score_many_kernel(const float* q, con
 }
 
 // Few tokens: the scores (order keys) of the groups computed by many CTAs first (qsa_score_kernel, keys true).
-__global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(const float* q, const float* pooled, int t0,
+template <int PF>
+__global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(const float* q, const void* pooled, int t0,
                                                                  const __grid_constant__ Rows R, int32_t* sel,
                                                                  int32_t* nsel, float* ws, int64_t stride,
                                                                  bool keys_in) {
@@ -1093,7 +1129,7 @@ __global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(const float* q,
   uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(blockIdx.x) * stride);
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   for (int g = keys_in ? n : warp; g < n; g += kSelThreads / 32) {
-    const float4 k4 = *reinterpret_cast<const float4*>(pooled + pgroup(pt, g) * D + lane * 4);
+    const float4 k4 = pooled4<PF>(pooled, pgroup(pt, g) * D + lane * 4);
     float score = 0.f;
 #pragma unroll
     for (int h = 0; h < M::kIdxHeads; h++) {
@@ -1952,13 +1988,28 @@ void kv_store(const float* k, const float* v, int ldv, const Rows& R, uint8_t* k
   Q27_CUDA(cudaGetLastError());
 }
 
-void idx_store(const float* k, const Rows& R, float* raw, const float* w, float eps, float* pooled, cudaStream_t s) {
+// The kernel template of an IdxType: f(RF, PF) with the raw / pooled formats as integral constants.
+template <class F>
+void idx_dispatch(IdxType t, F&& f) {
+  constexpr int F32 = int(IdxType::F32), B16 = int(IdxType::BF16), E4 = int(IdxType::FP8);
+  switch (t) {
+    case IdxType::F32: f(std::integral_constant<int, F32>{}, std::integral_constant<int, F32>{}); break;
+    case IdxType::BF16: f(std::integral_constant<int, B16>{}, std::integral_constant<int, B16>{}); break;
+    case IdxType::FP8: f(std::integral_constant<int, E4>{}, std::integral_constant<int, B16>{}); break;
+  }
+}
+
+void idx_store(const float* k, const Rows& R, void* raw, const float* w, float eps, void* pooled, IdxType it,
+               cudaStream_t s) {
   const int T = R.rows();
   if (T == 0) return;
-  launch_pdl(idx_raw_kernel, dim3(blocks(int64_t(T) * M::kIdxDim, 256)), dim3(256), 0, s, k, T, R, raw);
-  Q27_CUDA(cudaGetLastError());
-  launch_pdl(idx_pool_kernel, dim3(R.kmax() / M::kGroup + 1, R.n), dim3(M::kIdxDim), 0, s, raw, R, w, eps, pooled);
-  Q27_CUDA(cudaGetLastError());
+  idx_dispatch(it, [&](auto RF, auto PF) {
+    launch_pdl(idx_raw_kernel<RF>, dim3(blocks(int64_t(T) * M::kIdxDim, 256)), dim3(256), 0, s, k, T, R, raw);
+    Q27_CUDA(cudaGetLastError());
+    launch_pdl(idx_pool_kernel<RF, PF>, dim3(R.kmax() / M::kGroup + 1, R.n), dim3(M::kIdxDim), 0, s,
+               static_cast<const void*>(raw), R, w, eps, pooled);
+    Q27_CUDA(cudaGetLastError());
+  });
 }
 
 namespace {
@@ -1970,16 +2021,17 @@ size_t qsa_select_ws_bytes(int T, int L) {
   return std::max(row, std::min(size_t(T) * row, kSelWsBytes));
 }
 
-void qsa_select(const float* q, const float* pooled, const Rows& R, int L, int32_t* sel, int32_t* nsel, float* ws,
-                cudaStream_t s) {
+template <int PF>
+void qsa_select_t(const float* q, const void* pooled, const Rows& R, int L, int32_t* sel, int32_t* nsel, float* ws,
+                  cudaStream_t s) {
   const int T = R.rows();
   if (T == 0) return;
   const int64_t stride = L / M::kGroup + 1;  // floats per row (the groups of the longest row, and one)
   const int rows = int(std::max<int64_t>(1, std::min<int64_t>(T, int64_t(kSelWsBytes) / (stride * 4))));
   if (R.kmax() <= kAttnSplitMax && T <= rows) {  // few tokens: the scores by many CTAs, then the selections
-    launch_pdl(qsa_score_kernel, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(T)), dim3(256), 0, s, q, pooled, R,
-               ws, stride);
-    launch_pdl(qsa_select_kernel, dim3(T), dim3(kSelThreads), 0, s, q, pooled, 0, R, sel, nsel, ws, stride, true);
+    launch_pdl(qsa_score_kernel<PF>, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(T)), dim3(256), 0, s, q,
+               pooled, R, ws, stride);
+    launch_pdl(qsa_select_kernel<PF>, dim3(T), dim3(kSelThreads), 0, s, q, pooled, 0, R, sel, nsel, ws, stride, true);
     return;
   }
   Q27_CHECK(R.n == 1, "qsa_select: many tokens of one sequence only");
@@ -1987,13 +2039,18 @@ void qsa_select(const float* q, const float* pooled, const Rows& R, int L, int32
   const int* pt = R.pt[0];
   for (int t0 = 0; t0 < T; t0 += rows) {  // many tokens: the scores as a GEMM (qsa_score_many_kernel), then selections
     const int n = std::min(rows, T - t0);
-    launch_pdl(qsa_score_many_kernel, dim3(unsigned((L / M::kGroup + kLinBN - 1) / kLinBN),
+    launch_pdl(qsa_score_many_kernel<PF>, dim3(unsigned((L / M::kGroup + kLinBN - 1) / kLinBN),
                                            unsigned((n * M::kIdxHeads + kLinBM - 1) / kLinBM)),
                dim3(256), 0, s, q, pooled, t0, n, pos, ws, stride, pt);
     Q27_CUDA(cudaGetLastError());
-    launch_pdl(qsa_select_kernel, dim3(n), dim3(kSelThreads), 0, s, q, pooled, t0, R, sel, nsel, ws, stride, true);
+    launch_pdl(qsa_select_kernel<PF>, dim3(n), dim3(kSelThreads), 0, s, q, pooled, t0, R, sel, nsel, ws, stride, true);
     Q27_CUDA(cudaGetLastError());
   }
+}
+
+void qsa_select(const float* q, const void* pooled, IdxType it, const Rows& R, int L, int32_t* sel, int32_t* nsel,
+                float* ws, cudaStream_t s) {
+  idx_dispatch(it, [&](auto, auto PF) { qsa_select_t<PF>(q, pooled, R, L, sel, nsel, ws, s); });
 }
 
 void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,

@@ -89,21 +89,37 @@ def qwen4_tokenizer(gguf=None) -> pathlib.Path:
     return gguf_model_dir(gguf or qwen4_model()) / "tokenizer.json"
 
 
-def qwen4_drafts(gguf=None) -> str | None:
+def qwen4_drafts(gguf=None, kind=None) -> str | None:
     """The drafters of a Qwen4-35B-A3B GGUF (default the tested one) downloaded, as the engine takes them
-    (comma-separated: llama.cpp's MTP GGUF of its repository, the DFlash 2 directory), or None."""
+    (comma-separated: llama.cpp's MTP GGUF of its repository, the DFlash 2 directory), or None. kind "mtp" or
+    "dflash": that drafter only (each takes VRAM from the KV: the MTP GGUF about 0.9 GiB and a KV layer, DFlash 2
+    about 0.7 GiB)."""
     gguf = pathlib.Path(gguf or qwen4_model())
     out = []
-    for d in (gguf.parent, gguf.parent.parent):
-        found = sorted(d.glob("mtp-*.gguf")) + sorted(d.glob("*/mtp-*.gguf"))
-        if found:
-            out.append(str(found[0]))
-            break
-    try:
-        out.append(str(snapshot(*QWEN4_DFLASH2)))
-    except FileNotFoundError:
-        pass
+    if kind in (None, "mtp"):
+        for d in (gguf.parent, gguf.parent.parent):
+            found = sorted(d.glob("mtp-*.gguf")) + sorted(d.glob("*/mtp-*.gguf"))
+            if found:
+                out.append(str(found[0]))
+                break
+    if kind in (None, "dflash"):
+        try:
+            out.append(str(snapshot(*QWEN4_DFLASH2)))
+        except FileNotFoundError:
+            pass
     return ",".join(out) or None
+
+
+def qwen4_spec_drafts(gguf=None, spec=None) -> str | None:
+    """The drafter a server of a Qwen4-35B-A3B GGUF loads for QWEN4_SPEC (`spec`, default the variable): the one it
+    names (dflash:D, mtp:D), none for none; unset: DFlash 2, or the MTP GGUF when DFlash 2 is not downloaded."""
+    spec = os.environ.get("QWEN4_SPEC", "") if spec is None else spec
+    name = spec.split(":")[0]
+    if name == "none":
+        return None
+    if name in ("dflash", "mtp"):
+        return qwen4_drafts(gguf, name)
+    return qwen4_drafts(gguf, "dflash") or qwen4_drafts(gguf, "mtp")
 
 
 def gguf_model_type(path) -> str | None:
