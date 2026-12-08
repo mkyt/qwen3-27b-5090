@@ -600,6 +600,11 @@ class Qwen4Model {
   int8_t *exq_ = nullptr, *ehq_ = nullptr, *shq_ = nullptr;  // shq_: the shared expert's hidden (side stream)
   float2 *exds_ = nullptr, *ehds_ = nullptr, *shds_ = nullptr;
   int4* etiles_ = nullptr;  // gg_moe_grouped's tile table
+  // The shared expert as the one expert of gg_moe_grouped_vec_* (batched steps): the identity map [kMaxBatchRows] and
+  // a tile table per row count T, at sh_tiles_ + sh_toff_[T] (built once: they depend on T only).
+  int32_t* sh_map_ = nullptr;
+  int4* sh_tiles_ = nullptr;
+  std::vector<int> sh_toff_;
   // PLE
   int32_t* prow_ = nullptr;
   float *pemb_ = nullptr, *pkey_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr;
