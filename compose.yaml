@@ -81,6 +81,7 @@ services:
       SPEC: ${SPEC:-}                              # dspine (default; tencent/Qwen3.8-27B-DSpine-b16) | dflash2 | none
       QWEN4_SPEC: ${QWEN4_SPEC:-}                  # Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (default dflash:7) | mtp:D | none (SPEC=none loads none)
       QWEN4_IDX_DTYPE: ${QWEN4_IDX_DTYPE:-fp8}     # Qwen4-35B-A3B: the indexer's keys in the KV, fp8 (raw E4M3, pooled BF16) | bf16 | fp32 (the library's default)
+      QWEN4_PLE_IO: ${QWEN4_PLE_IO:-}              # Qwen4-35B-A3B: the n-gram table in pinned RAM (ram, default; 11.5 GB) | read from its file on demand (ssd; ~0.7 GB of RAM, decode 5-9% slower)
       Q27_DRAFT_BLOCK: ${Q27_DRAFT_BLOCK:-}        # DSpine: rows of a single sequence's draft block, 2..16 (default 16)
       Q27_DRAFT_WINDOW: ${Q27_DRAFT_WINDOW:-}      # DSpine: context window of the draft, 256..8192 (default 2048; trained 8192)
       Q27_SPEC_ADAPT: ${Q27_SPEC_ADAPT:-}          # DSpine: 1 (default) = 16 or 8 rows from the recent acceptance, 0 = always 16

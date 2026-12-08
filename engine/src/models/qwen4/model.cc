@@ -101,6 +101,9 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   Q27_CUDA(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
+  Q27_CUDA(cudaStreamCreateWithFlags(&sp_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_pfork_, cudaEventDisableTiming));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_pjoin_, cudaEventDisableTiming));
   const std::string mf = model_file(gguf);
   model_file_ = mf;
   load(mf, table_file(mf));
@@ -134,6 +137,7 @@ Qwen4Model::~Qwen4Model() {
   for (auto& g : lgraphs_)
     if (g.second) cudaGraphExecDestroy(g.second);
   if (table_host_) cudaFreeHost(table_host_);
+  ple_io_.reset();  // (after the sync above: no kernel waits for it any more)
   for (char* p : slot_mem_)
     if (p) cudaFreeHost(p);
   if (h_io_) cudaFreeHost(h_io_);
@@ -142,7 +146,10 @@ Qwen4Model::~Qwen4Model() {
   for (void* p : host_allocs_) cudaFreeHost(p);
   if (ev_fork_) cudaEventDestroy(ev_fork_);
   if (ev_join_) cudaEventDestroy(ev_join_);
+  if (ev_pfork_) cudaEventDestroy(ev_pfork_);
+  if (ev_pjoin_) cudaEventDestroy(ev_pjoin_);
   if (s2_) cudaStreamDestroy(s2_);
+  if (sp_) cudaStreamDestroy(sp_);
   if (s_) cudaStreamDestroy(s_);
 }
 
@@ -261,13 +268,20 @@ const bf16* Qwen4Model::load_bf16(const SafeTensors& f, const std::string& name,
   return d;
 }
 
-void Qwen4Model::load_table(const SafeTensors& f) {
+void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
   const std::string name = "per_layer_token_embd.weight";
   const TensorInfo& info = f.info(name);
   Q27_CHECK(info.ggml == int(GgType::kIQ4NL) && info.shape.size() == 2 && info.shape[0] == M::kPleRows &&
                 info.shape[1] == M::kPleHeadDim,
             name + ": expected IQ4_NL [160003584][128] (unsloth's table file)");
   table_row_bytes_ = info.row_bytes;
+  const char* io = getenv("QWEN4_PLE_IO");
+  const std::string mode = io && *io ? io : "ram";
+  Q27_CHECK(mode == "ram" || mode == "ssd", "QWEN4_PLE_IO: ram or ssd");
+  if (mode == "ssd") {  // (PleIo opens it once the largest forward is known)
+    table_path_ = path, table_offset_ = info.offset;
+    return;
+  }
   const size_t bytes = size_t(info.nbytes);
   Q27_CUDA(cudaHostAlloc(&table_host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
   table_bytes_ = bytes;
@@ -350,7 +364,7 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   log("qwen4: weights loaded in %.1f s", s);
   f.drop_cache_all();  // (the device copies are the ones kept: no 25 GB of page cache beside the pinned table)
-  load_table(ft);
+  load_table(ft, table_path);
 }
 
 // rows x cols of a GGUF block type from host memory (rb bytes a row) into a new tiled matrix l.
@@ -608,6 +622,19 @@ void Qwen4Model::alloc_buffers() {
   etiles_ = dalloc_t<int4>(gg_moe_tiles(int(A), M::kExperts));
 
   prow_ = dalloc_t<int32_t>(size_t(C) * M::kPleHeads);
+  if (!table_path_.empty()) {
+    const int n = C * M::kPleHeads;
+    ple_io_ = std::make_unique<PleIo>(table_path_, table_offset_, M::kPleRows, int(table_row_bytes_), n, ple_ids_);
+    table_ = ple_io_->stage_dev();
+    table_bytes_ = ple_io_->host_bytes();
+    std::vector<int32_t> iota(static_cast<size_t>(n));
+    for (int i = 0; i < n; i++) iota[size_t(i)] = i;
+    iota_d_ = dalloc_t<int32_t>(size_t(n));
+    Q27_CUDA(cudaMemcpy(iota_d_, iota.data(), size_t(n) * 4, cudaMemcpyHostToDevice));
+    ple_seq_d_ = dalloc_t<unsigned>(1);
+    Q27_CUDA(cudaMemset(ple_seq_d_, 0, 4));
+    log("qwen4: n-gram table read from %s (%s)", table_path_.c_str(), ple_io_->describe().c_str());
+  }
   pemb_ = dalloc_t<float>(size_t(C) * kD);
   xbf_ = dalloc_t<bf16>(size_t(C) * kD);
   rtmp_ = dalloc_t<float>(size_t(C) * kRouterPad);
@@ -815,19 +842,47 @@ void Qwen4Model::up_mix(const LinearGg& up, const float* norm, int T) {
 }
 
 // The PLE rows (from the n-gram table in host memory, over PCIe) on the side stream from the start of the forward.
+// QWEN4_PLE_IO=ssd: on a stream of their own (sp_), since a host node reads them from the file and s2_'s other work
+// (layer 0's shared expert) must not wait behind it.
 void Qwen4Model::ple_fetch(int T) {
-  fork();
+  cudaStream_t sp = s2_;
+  if (ple_io_) {
+    sp = sp_;
+    Q27_CUDA(cudaEventRecord(ev_pfork_, s_));
+    Q27_CUDA(cudaStreamWaitEvent(sp, ev_pfork_, 0));
+  } else {
+    fork();
+  }
   if (lanes_on_)  // (each lane from its own last two ids; the updated ones are not kept: commit replays them)
     each_lane([&](int, int r0, int k) {
-      qw4::ple_rows(ids_d_ + r0, k, ple_prev_[par_], ple_prev_[1 - par_], ple_ids_, prow_ + r0 * M::kPleHeads, s2_);
+      qw4::ple_rows(ids_d_ + r0, k, ple_prev_[par_], ple_prev_[1 - par_], ple_ids_, prow_ + r0 * M::kPleHeads, sp);
     });
   else
-    qw4::ple_rows(ids_d_, T, ple_prev_[par_], ple_prev_[spec_ ? 1 - par_ : par_], ple_ids_, prow_, s2_);
-  qw4::iq4nl_rows(table_, table_row_bytes_, prow_, T * M::kPleHeads, M::kPleHeadDim, pemb_, s2_);
+    qw4::ple_rows(ids_d_, T, ple_prev_[par_], ple_prev_[spec_ ? 1 - par_ : par_], ple_ids_, prow_, sp);
+  const int n = T * M::kPleHeads;
+  if (ple_io_) {  // (the rows from the file: ple_exchange waits for PleIo's thread; graphs keep it)
+    qw4::ple_exchange(prow_, n, ple_io_->rows_dev(), ple_io_->ctl_dev(), ple_io_->ctl_dev() + 32, ple_seq_d_, sp);
+    qw4::iq4nl_rows(table_, table_row_bytes_, iota_d_, n, M::kPleHeadDim, pemb_, sp);
+    return;
+  }
+  qw4::iq4nl_rows(table_, table_row_bytes_, prow_, n, M::kPleHeadDim, pemb_, sp);
+}
+
+// QWEN4_PLE_IO=ssd: the prompt about to run, for reading its rows ahead (the two tokens before it from hist_).
+void Qwen4Model::ple_hint(const int32_t* ids, int n) {
+  if (!ple_io_ || n <= 1) return;
+  const size_t h = hist_.size();
+  const int32_t prev[2] = {h >= 2 ? hist_[h - 2] : -1, h >= 1 ? hist_[h - 1] : -1};
+  ple_io_->hint(ids, n, prev);
 }
 
 void Qwen4Model::ple(const Layer& L, int T) {
-  join();  // (ple_fetch)
+  if (ple_io_) {  // (ple_fetch)
+    Q27_CUDA(cudaEventRecord(ev_pjoin_, sp_));
+    Q27_CUDA(cudaStreamWaitEvent(s_, ev_pjoin_, 0));
+  } else {
+    join();  // (ple_fetch)
+  }
   // (a batched verify: gemv, every row as a single step's)
   if (T > kTcRows && !lanes_on_) {  // (prefill: x as BF16 on tensor cores)
     qw4::to_bf16(pemb_, kD, T, kD, xbf_, s_);
@@ -1101,6 +1156,7 @@ void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
   }
   std::vector<int32_t> ti(size_t(kLogitRows) * k);
   std::vector<float> tl(size_t(kLogitRows) * k);
+  ple_hint(ids, n);
   for (int c0 = 0, T; c0 < n; c0 += T) {
     const int p0 = pos_;
     T = prefill_cut(std::min(chunk_, n - c0), n - c0 <= chunk_);
@@ -1125,6 +1181,7 @@ void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
 int Qwen4Model::prefill(const int32_t* ids, int n, int budget) {
   drop_pending();
   int done = 0;
+  ple_hint(ids, n);
   while (n - done > chunk_ && done < budget) {  // (ending at the checkpoints the prefill plans)
     const int T = prefill_cut(chunk_, false);
     forward(ids + done, T);

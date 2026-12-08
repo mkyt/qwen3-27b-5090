@@ -5,13 +5,16 @@
 
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <functional>
+#include <thread>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "linear.h"
+#include "ple_io.h"
 #include "ops.h"
 #include "qwen4.h"
 #include "vision.h"
@@ -241,7 +244,7 @@ class Qwen4Model {
   const bf16* load_router(const SafeTensors& f, const std::vector<std::string>& names);
   const float* load_f32(const SafeTensors& f, const std::string& name, int64_t expect);
   const bf16* load_bf16(const SafeTensors& f, const std::string& name, int64_t expect);
-  void load_table(const SafeTensors& f);
+  void load_table(const SafeTensors& f, const std::string& path);
   void alloc_buffers();
   void alloc_context();  // (alloc_buffers' last part: the buffers of max_tokens_, fitted to the free memory)
 
@@ -468,6 +471,8 @@ class Qwen4Model {
   qw4::Mrope mrope() const { return {mrope_tab_, mrope_lim_}; }
   std::vector<void*> host_allocs_;  // (pinned: VISION=host weights, the image table)
   cudaStream_t s_ = nullptr, s2_ = nullptr;  // s2_: independent work beside s_ (fork / join)
+  cudaStream_t sp_ = nullptr;                // QWEN4_PLE_IO=ssd: the PLE rows' fetch (ple_fetch)
+  cudaEvent_t ev_pfork_ = nullptr, ev_pjoin_ = nullptr;
   cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
   void fork();
   void join();
@@ -481,8 +486,15 @@ class Qwen4Model {
   const float* out_norm_ = nullptr;
   LinearGg out_down_, out_up_, lm_head_;
   void* table_host_ = nullptr;      // the n-gram table, mapped pinned host memory
-  const uint8_t* table_ = nullptr;  // its device pointer
+  const uint8_t* table_ = nullptr;  // its device pointer (QWEN4_PLE_IO=ssd: the rows of one forward, stage_host_)
   int64_t table_row_bytes_ = 0;
+  // QWEN4_PLE_IO=ssd: the table stays in its file (ple_io.h); the rows' decode reads the staging rows in order.
+  std::unique_ptr<PleIo> ple_io_;
+  std::string table_path_;  // (set by load_table)
+  int64_t table_offset_ = 0;
+  int32_t* iota_d_ = nullptr;
+  unsigned* ple_seq_d_ = nullptr;
+  void ple_hint(const int32_t* ids, int n);
   qw4::PleIds ple_ids_{};
   int* pos_d_ = nullptr;            // pos_ on the device (the kernels read the position from here)
   // Parking areas (seqs.cc)

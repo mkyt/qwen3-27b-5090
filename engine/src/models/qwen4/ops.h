@@ -86,6 +86,11 @@ void ple_out(float* h, const float* gated, const float* normed, const float* his
 // hist_out from prev, hist (ple_rows' and ple_out's updates for n tokens).
 void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_out, const float* normed,
                 const float* hist, float* hist_out, cudaStream_t s);
+// QWEN4_PLE_IO=ssd: hands the n row ids to the host through mapped pinned memory (host_rows, then n in req[1] and
+// the next sequence number of *seq in req[0]) and returns once the host has put the same number in done[0] (its
+// rows are then in the staging rows). No host node: on WSL2 one costs about 0.9 ms a step.
+void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req, const unsigned* done,
+                  unsigned* seq, cudaStream_t s);
 
 // ---- GDN (key heads 16, value heads 32; the GGUF's value heads in tiled order: head j * 16 + g reads key head g)
 // conv[t][c] = silu(sum_i w[c][i] x[t + i - 3]) over [state (3) | qkv[t][c]] (qkv rows ld apart), then from it

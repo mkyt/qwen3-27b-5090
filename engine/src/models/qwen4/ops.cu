@@ -643,6 +643,24 @@ __global__ void ple_rows_kernel(const int32_t* ids, int T, const int32_t* prev, 
   }
 }
 
+__global__ void ple_exchange_kernel(const int32_t* rows, int n, int32_t* host_rows, unsigned* req,
+                                    const unsigned* done, unsigned* seq) {
+  for (int i = threadIdx.x; i < n; i += blockDim.x) host_rows[i] = rows[i];
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const unsigned q = *seq + 1;
+  *seq = q;
+  volatile unsigned* r = req;
+  r[1] = unsigned(n);
+  __threadfence_system();
+  r[0] = q;
+  __threadfence_system();
+  const volatile unsigned* d = done;
+  while (d[0] != q) __nanosleep(500);
+  __threadfence_system();
+}
+
 __global__ void ple_prev_kernel(const int32_t* ids, int T, const int32_t* prev, int32_t* prev_out) {
   pdl_trigger();
   pdl_wait();
@@ -2016,6 +2034,12 @@ void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_ou
   launch_pdl(ple_prev_kernel, dim3(1), dim3(1), 0, s, ids, n, prev, prev_out);
   Q27_CUDA(cudaGetLastError());
   launch_pdl(ple_hist_kernel, dim3(blocks(kHD, 256)), dim3(256), 0, s, normed, hist, hist_out, n);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req, const unsigned* done,
+                  unsigned* seq, cudaStream_t s) {
+  ple_exchange_kernel<<<1, 1024, 0, s>>>(rows, n, host_rows, req, done, seq);
   Q27_CUDA(cudaGetLastError());
 }
 

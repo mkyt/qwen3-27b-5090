@@ -37,6 +37,7 @@ add_library(qjet_common OBJECT
   src/common/json.cc
   src/common/safetensors.cc
   src/common/prefetch.cc
+  src/common/row_reader.cc
   src/common/memory.cc
   src/common/kernels.cu
   src/common/gemm_mma.cu
@@ -89,6 +90,7 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/seqs.cc
   src/models/qwen4/lanes.cc
   src/models/qwen4/vision.cc
+  src/models/qwen4/ple_io.cc
   src/models/qwen4/capi.cc
 )
 

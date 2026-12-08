@@ -121,6 +121,7 @@ int32_t Qwen4Model::sample_next(const int32_t* ids, int n) {
     Q27_CUDA(cudaStreamSynchronize(s_));
     commit(1);
   } else {
+    ple_hint(ids, n);
     int T = 0;
     for (int c0 = 0; c0 < n; c0 += T) {
       T = prefill_cut(std::min(chunk_, n - c0), n - c0 <= chunk_);
@@ -305,8 +306,9 @@ std::string Qwen4Model::memory_report() const {
   snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_,
            dev_bytes_);
   std::string r = buf;
-  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\tn-gram table (pinned)\t%zu\nslots\t%zu\t%zu\n",
-           table_bytes_, table_bytes_, slot_mem_.size(), area_bytes_);
+  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\t%s\t%zu\nslots\t%zu\t%zu\n", table_bytes_,
+           ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_,
+           slot_mem_.size(), area_bytes_);
   return r + buf;
 }
 
