@@ -280,6 +280,32 @@ class Qwen4Model {
   // KV arrays (kv_va_, address ranges reserved up to kv_cap_pages_) map more. kv_shrink (at reset) unmaps the free
   // pages at the top again and fills released chunks with the most used experts in RAM. Between steps only; the
   // kernels read the tables and the KV at the same addresses, so the graphs stay valid.
+  // Without QWEN4_EXPERTS_RAM_GIB (ex_home_) the experts keep the file's layout instead (each layer's three tensors
+  // back to back in ex_va_, mapped in pages of kExPage) and a layer reads them directly, with no table, while none of
+  // its matrices is lent. A matrix (layer, e, m) has a home slot (the same id) in its tensor; while the layer reads
+  // its table, a slot may hold another matrix of the same tensor (ex_occ_). Lending unmaps the pages whose
+  // occupants are used least (they move to pinned host memory); ex_adapt then swaps hot matrices in host memory with
+  // cold ones in slots, matrix by matrix; reclaiming maps pages back and fills their slots with the owner or the
+  // hottest matrix of the tensor in host memory. A layer with nothing in host memory puts every matrix back home
+  // and stops reading its table (ex_home_tables); a layer that starts or stops reading it drops the graphs.
+  static constexpr size_t kExPage = size_t(2) << 20;
+  bool ex_home_ = false;
+  std::vector<size_t> ex_mbase_;  // [kLayers * 3] tensor (layer, matrix)'s offset in ex_va_
+  std::vector<int> ex_occ_;       // [slot = (layer * kExperts + e) * 3 + m] the matrix in it (-1: none)
+  std::vector<int> ex_where_;     // [matrix] its slot (-1: host memory)
+  std::vector<int> ex_lnram_;     // [kLayers] its matrices in host memory
+  std::vector<char> ex_ltab_;     // [kLayers] the layer reads its table (moe)
+  std::vector<std::vector<int>> ex_page_mats_;  // [page] the slots on it
+  // ex_home_: each layer's experts renumbered by the calibration's use (0: the most used), so the least used are at
+  // the tensors' ends and lending takes whole pages of them. The routing writes the new numbers (moe_route's perm);
+  // ex_orig_ maps back (the calibration, QWEN4_ROUTE_STATS).
+  std::vector<int32_t*> ex_perm_d_;  // [kLayers] device [kExperts]: original -> new
+  std::vector<int> ex_perm_, ex_orig_;  // [kLayers * kExperts]
+  bool ex_home_lend();
+  bool ex_home_reclaim();
+  void ex_home_adapt(int mode);  // (the counts read)
+  bool ex_home_tables();         // ex_ltab_ from ex_lnram_ (layers back home first); whether one changed
+  uint8_t* ex_home(int slot) const;  // a slot's place in ex_va_
   static constexpr size_t kExChunk = size_t(64) << 20;
   static constexpr int kKvUnit = 64;   // pages the pool grows and shrinks by
   bool lend_on_ = false;

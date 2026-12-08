@@ -192,7 +192,9 @@ size_t qsa_attention_ws_bytes(int T, int lane_rows = 0);
 // ---- MoE
 // Router: probs = softmax(logits [T][256], rows ld apart); ids / w [T][8]: the top 8 (descending), w normalized to
 // sum 1.
-void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s);
+// perm (or null): ids[] = perm[expert] (the experts renumbered; the softmax and the top-k in the original order).
+void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s,
+               const int32_t* perm = nullptr);
 // Routing statistics (QWEN4_ROUTE_STATS): counts [kExperts] += the A assignments eids [A]; uni[0] += the distinct
 // experts among them, uni[1] += 1.
 void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long* uni, cudaStream_t s);

@@ -584,6 +584,7 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ex_tab_h_), size_t(L) * 3 * E * sizeof(void*), cudaHostAllocDefault));
   memset(ex_tab_h_, 0, size_t(L) * 3 * E * sizeof(void*));
   const char* ad = getenv("QWEN4_EXPERTS_ADAPT");
+  ex_home_ = lend_on_ && bytes == 0;  // (lending only: the file's layout, tables only where something is lent)
   ex_adapt_ = !(ad && *ad == '0');
   if (ad && strchr(ad, ':')) {  // every:swaps for both, or the speculative single sequence's then the rest's
     int v[4];
@@ -595,11 +596,13 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
   if (ex_adapt_)
     log("qwen4: experts swapped every %d steps, at most %d at a time (speculative, one sequence); %d, %d (others)",
         ex_every_[0], ex_max_swaps_[0], ex_every_[1], ex_max_swaps_[1]);
-  if (ex_adapt_) {
-    ex_cnt_ = dalloc_t<uint32_t>(size_t(L) * E);
-    Q27_CUDA(cudaMemset(ex_cnt_, 0, size_t(L) * E * 4));
-    Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ex_cnt_h_), size_t(L) * E * 4, cudaHostAllocDefault));
-    ex_score_.assign(size_t(L) * E, 0.f);
+  if (ex_adapt_ || ex_home_) {  // (ex_stage_: the swaps' and ex_home_tables' bounce buffer)
+    if (ex_adapt_) {
+      ex_cnt_ = dalloc_t<uint32_t>(size_t(L) * E);
+      Q27_CUDA(cudaMemset(ex_cnt_, 0, size_t(L) * E * 4));
+      Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ex_cnt_h_), size_t(L) * E * 4, cudaHostAllocDefault));
+      ex_score_.assign(size_t(L) * E, 0.f);
+    }
     int64_t mx = 0;
     for (int i = 0; i < L; i++)
       for (const char* nm : kExpertMats) {
@@ -613,7 +616,42 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
     log("qwen4: %d of %d experts (%.2f GiB) in pinned host memory (QWEN4_EXPERTS_RAM_GIB), %.2f%% of the "
         "calibration's assignments",
         n, L * E, bytes / 1073741824.0, 100.0 * share / L);
-  if (lend_on_) {  // the VRAM experts packed into chunks, the least used first (order: by the calibration)
+  if (ex_home_) {
+    lend_max_ = size_t(lend * 1073741824.0);
+    ex_perm_.assign(size_t(L) * E, 0), ex_orig_.assign(size_t(L) * E, 0);
+    for (int i = 0; i < L; i++) {
+      std::vector<int> by(E);
+      for (int e = 0; e < E; e++) by[size_t(e)] = e;
+      std::stable_sort(by.begin(), by.end(), [&](int a, int b) { return kExpertFreq[i][a] > kExpertFreq[i][b]; });
+      for (int n = 0; n < E; n++) ex_orig_[size_t(i) * E + n] = by[size_t(n)], ex_perm_[size_t(i) * E + by[size_t(n)]] = n;
+      ex_perm_d_.push_back(dalloc_t<int32_t>(E));
+      Q27_CUDA(cudaMemcpy(ex_perm_d_.back(), &ex_perm_[size_t(i) * E], E * 4, cudaMemcpyHostToDevice));
+    }
+    ex_mbase_.assign(size_t(L) * 3, 0);
+    size_t off = 0;
+    for (int i = 0; i < L; i++)
+      for (int m = 0; m < 3; m++) ex_mbase_[size_t(i) * 3 + m] = off, off += (size_t(ex_eb_[i][m]) * E + 255) / 256 * 256;
+    ex_va_ = std::make_unique<VmmArea>();
+    ex_va_->reserve(off, kExPage);
+    ex_va_->resize(off);
+    ex_page_mats_.assign(ex_va_->chunks(), {});
+    for (int i = 0; i < L; i++)
+      for (int e = 0; e < E; e++)
+        for (int m = 0; m < 3; m++) {
+          const size_t b = ex_mbase_[size_t(i) * 3 + m] + size_t(e) * size_t(ex_eb_[i][m]);
+          for (size_t p = b / kExPage; p <= (b + size_t(ex_eb_[i][m]) - 1) / kExPage; p++)
+            ex_page_mats_[p].push_back((i * E + e) * 3 + m);
+        }
+    ex_occ_.resize(size_t(L) * E * 3);
+    for (size_t k = 0; k < ex_occ_.size(); k++) ex_occ_[k] = int(k);
+    ex_where_ = ex_occ_;
+    ex_lnram_.assign(L, 0);
+    ex_ltab_.assign(L, 0);
+    ex_hfree_.assign(size_t(L) * 3, {});
+    log("qwen4: the KV pool may take up to %.2f GiB from the experts (QWEN4_EXPERTS_LEND), in pages of %zu MiB "
+        "(the experts in their own layout: no table while nothing is lent)",
+        lend, kExPage >> 20);
+  } else if (lend_on_) {  // the VRAM experts packed into chunks, the least used first (order: by the calibration)
     lend_max_ = size_t(lend * 1073741824.0);
     std::vector<int> vram;
     for (const auto& [fr, i, e] : order)
@@ -674,6 +712,16 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
       Q27_CUDA(cudaMalloc(&ex_scratch_, ex_scratch_bytes_));
     }
     tile_rows(f, name, rows, cols, info.row_bytes, l.type, rows, ex_scratch_);  // (synchronized)
+    if (ex_home_) {  // (the whole tensor at its place; the table points into it for when the layer reads it)
+      uint8_t* home = ex_va_->base() + ex_mbase_[size_t(i) * 3 + m];
+      for (int e = 0; e < E; e++)  // (expert e at its new number's place)
+        Q27_CUDA(cudaMemcpyAsync(home + int64_t(ex_perm_[size_t(i) * E + e]) * eb, ex_scratch_ + int64_t(e) * eb,
+                                 size_t(eb), cudaMemcpyDeviceToDevice, s_));
+      Q27_CUDA(cudaStreamSynchronize(s_));
+      l.w = home;
+      for (int e = 0; e < E; e++) tab[size_t(m) * E + e] = home + int64_t(e) * eb;
+      continue;
+    }
     dtag(kPoolWeights, "routed experts");
     uint8_t* dev = lend_on_ ? nullptr : static_cast<uint8_t*>(dalloc(size_t(E - nram) * size_t(eb)));
     dtag(kPoolWeights, "main model");
@@ -731,6 +779,7 @@ void Qwen4Model::ex_adapt(int mode) {
   Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, size_t(L) * E * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, size_t(L) * E * 4, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));  // (and every earlier copy of a round: the mirror may change)
+  if (ex_home_) return ex_home_adapt(mode);
   struct Swap {
     float gain;
     int layer, hot, cold;
@@ -791,7 +840,7 @@ void Qwen4Model::graphs_drop() {
 }
 
 float Qwen4Model::ex_key(int id) const {
-  const float f = kExpertFreq[id / M::kExperts][id % M::kExperts];
+  const float f = kExpertFreq[id / M::kExperts][ex_orig_.empty() ? id % M::kExperts : ex_orig_[size_t(id)]];
   return (ex_score_.empty() ? 0.f : ex_score_[size_t(id)]) + 1000.f * f;
 }
 
@@ -843,8 +892,186 @@ void Qwen4Model::ex_stage_reclaim() {
   log("qwen4: the prefill staging buffers (%.0f MiB) back from the KV pool", want / 1048576.0);
 }
 
+uint8_t* Qwen4Model::ex_home(int slot) const {
+  const int i = slot / 3 / M::kExperts, e = slot / 3 % M::kExperts, m = slot % 3;
+  return ex_va_->base() + ex_mbase_[size_t(i) * 3 + m] + size_t(e) * size_t(ex_eb_[i][m]);
+}
+
+bool Qwen4Model::ex_home_tables() {
+  constexpr int E = M::kExperts;
+  bool changed = false;
+  for (int i = 0; i < M::kLayers; i++) {
+    const bool want = ex_lnram_[size_t(i)] > 0;
+    if (!want && ex_ltab_[size_t(i)]) {  // every matrix of the layer in a slot: each back into its own (cycles)
+      bool moved = false;
+      for (int m = 0; m < 3; m++) {
+        const size_t eb = size_t(ex_eb_[i][m]);
+        for (int e = 0; e < E; e++) {
+          const int s = (i * E + e) * 3 + m;
+          while (ex_occ_[size_t(s)] != s) {  // (the occupant x of s goes home to slot x, x's occupant comes to s)
+            const int x = ex_occ_[size_t(s)], y = ex_occ_[size_t(x)];
+            Q27_CUDA(cudaMemcpyAsync(ex_stage_, ex_home(x), eb, cudaMemcpyDeviceToDevice, s_));
+            Q27_CUDA(cudaMemcpyAsync(ex_home(x), ex_home(s), eb, cudaMemcpyDeviceToDevice, s_));
+            Q27_CUDA(cudaMemcpyAsync(ex_home(s), ex_stage_, eb, cudaMemcpyDeviceToDevice, s_));
+            ex_occ_[size_t(x)] = x, ex_where_[size_t(x)] = x, ex_occ_[size_t(s)] = y, ex_where_[size_t(y)] = s;
+            moved = true;
+          }
+        }
+        for (int e = 0; e < E; e++) ex_tab_h_[size_t(i) * 3 * E + size_t(m) * E + e] = ex_home((i * E + e) * 3 + m);
+      }
+      if (moved) ex_tab_upload(i);  // (synchronizes)
+    }
+    if (ex_ltab_[size_t(i)] != char(want)) ex_ltab_[size_t(i)] = char(want), changed = true;
+  }
+  return changed;
+}
+
+bool Qwen4Model::ex_home_lend() {
+  constexpr int E = M::kExperts;
+  const size_t want = kExChunk / kExPage;
+  if (ex_lent_ + kExChunk > lend_max_) return false;
+  std::vector<std::pair<float, int>> cand;  // mapped pages by the use of their occupants
+  for (size_t p = 0; p < ex_page_mats_.size(); p++) {
+    if (!ex_va_->mapped(p)) continue;
+    float s = 0;
+    for (int slot : ex_page_mats_[p])
+      if (ex_occ_[size_t(slot)] >= 0) s += ex_key(ex_occ_[size_t(slot)] / 3);
+    cand.emplace_back(s, int(p));
+  }
+  if (cand.size() < want) return false;
+  std::partial_sort(cand.begin(), cand.begin() + ptrdiff_t(want), cand.end());
+  try {  // (the occupants of the pages, about a chunk and their ends, and the end of the last host chunk)
+    host_ram_check(3 * kExChunk, "QWEN4_EXPERTS_LEND");
+  } catch (const std::exception& e) {
+    log("qwen4: no expert lent to the KV: %s", e.what());
+    return false;
+  }
+  Q27_CUDA(cudaDeviceSynchronize());  // (no work in flight reads the pages)
+  const bool first = ex_nram_ == 0;
+  std::vector<char> touched(M::kLayers, 0);
+  for (size_t k = 0; k < want; k++)
+    for (int slot : ex_page_mats_[size_t(cand[k].second)]) {
+      const int mat = ex_occ_[size_t(slot)];
+      if (mat < 0) continue;
+      const int i = mat / 3 / E, e = mat / 3 % E, m = mat % 3;
+      uint8_t* h = ex_host_place(i, m);  // (mapped pinned memory: the same address on both sides, UVA)
+      Q27_CUDA(cudaMemcpy(h, ex_home(slot), size_t(ex_eb_[i][m]), cudaMemcpyDeviceToHost));
+      ex_tab_h_[size_t(i) * 3 * E + size_t(m) * E + e] = h;
+      ex_occ_[size_t(slot)] = -1, ex_where_[size_t(mat)] = -1, touched[size_t(i)] = 1;
+      ex_lnram_[size_t(i)]++, ex_nram_++;
+    }
+  for (int i = 0; i < M::kLayers; i++)
+    if (touched[size_t(i)]) ex_tab_upload(i);
+  for (size_t k = 0; k < want; k++) ex_va_->unmap(size_t(cand[k].second));
+  if (first && ex_cnt_) Q27_CUDA(cudaMemset(ex_cnt_, 0, size_t(M::kLayers) * E * 4));
+  if (ex_home_tables() || first) graphs_drop();  // (a layer reads its table now; the steps count the routing)
+  ex_lent_ += want * kExPage, ex_lends_++;
+  return true;
+}
+
+bool Qwen4Model::ex_home_reclaim() {
+  constexpr int E = M::kExperts;
+  std::vector<std::pair<float, int>> cand;  // unmapped pages, those whose owners are in host memory and used first
+  for (size_t p = 0; p < ex_page_mats_.size(); p++) {
+    if (ex_va_->mapped(p)) continue;
+    float s = 0;
+    for (int slot : ex_page_mats_[p])
+      if (ex_where_[size_t(slot)] < 0) s -= ex_key(slot / 3);
+    cand.emplace_back(s, int(p));
+  }
+  if (cand.empty()) return false;
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  const size_t n = std::min(cand.size(), std::min(kExChunk, fr > vram_keep_ ? fr - vram_keep_ : 0) / kExPage);
+  if (!n) return false;
+  std::partial_sort(cand.begin(), cand.begin() + ptrdiff_t(n), cand.end());
+  Q27_CUDA(cudaDeviceSynchronize());
+  for (size_t k = 0; k < n; k++) ex_va_->map(size_t(cand[k].second));
+  std::vector<char> touched(M::kLayers, 0);
+  for (size_t k = 0; k < n; k++)
+    for (int slot : ex_page_mats_[size_t(cand[k].second)]) {
+      if (ex_occ_[size_t(slot)] >= 0) continue;
+      const int i = slot / 3 / E, m = slot % 3;
+      const size_t b = size_t(ex_home(slot) - ex_va_->base()), eb = size_t(ex_eb_[i][m]);
+      bool all = true;  // (every page the slot spans is mapped)
+      for (size_t p = b / kExPage; p <= (b + eb - 1) / kExPage && all; p++) all = ex_va_->mapped(p);
+      if (!all) continue;
+      int mat = ex_where_[size_t(slot)] < 0 ? slot : -1;  // the owner, else the tensor's hottest in host memory
+      for (int e = 0; e < E && mat != slot; e++) {
+        const int c = (i * E + e) * 3 + m;
+        if (ex_where_[size_t(c)] < 0 && (mat < 0 || ex_key(c / 3) > ex_key(mat / 3))) mat = c;
+      }
+      if (mat < 0) continue;
+      const int e = mat / 3 % E;
+      const uint8_t*& t = ex_tab_h_[size_t(i) * 3 * E + size_t(m) * E + e];
+      uint8_t* h = const_cast<uint8_t*>(t);
+      Q27_CUDA(cudaMemcpy(ex_home(slot), h, eb, cudaMemcpyDefault));
+      ex_hfree_[size_t(i) * 3 + m].push_back(h);
+      t = ex_home(slot);
+      ex_occ_[size_t(slot)] = mat, ex_where_[size_t(mat)] = slot, touched[size_t(i)] = 1;
+      ex_lnram_[size_t(i)]--, ex_nram_--;
+    }
+  for (int i = 0; i < M::kLayers; i++)
+    if (touched[size_t(i)]) ex_tab_upload(i);
+  if (ex_home_tables() || !ex_nram_) graphs_drop();  // (a layer reads its experts directly again; no counting)
+  ex_lent_ -= n * kExPage, ex_reclaims_++;
+  return true;
+}
+
+void Qwen4Model::ex_home_adapt(int mode) {
+  constexpr int L = M::kLayers, E = M::kExperts;
+  struct Swap {
+    float gain;
+    int hot, cold;  // matrices: in host memory, in a slot
+  };
+  std::vector<Swap> cand;
+  for (int i = 0; i < L; i++) {
+    float* sc = &ex_score_[size_t(i) * E];
+    const uint32_t* c = ex_cnt_h_ + size_t(i) * E;
+    for (int e = 0; e < E; e++) {
+      ex_seen_ += c[e];
+      int r = 0;
+      for (int m = 0; m < 3; m++) r += ex_where_[size_t((i * E + e) * 3 + m)] < 0;
+      ex_seen_ram_ += c[e] * r / 3;
+      sc[e] = sc[e] * kAdaptDecay + float(c[e]);
+    }
+    if (!ex_lnram_[size_t(i)]) continue;
+    for (int m = 0; m < 3; m++) {
+      int hot = -1, cold = -1;
+      for (int e = 0; e < E; e++) {
+        const bool ram = ex_where_[size_t((i * E + e) * 3 + m)] < 0;
+        if (ram && (hot < 0 || sc[e] > sc[hot])) hot = e;
+        if (!ram && (cold < 0 || sc[e] < sc[cold])) cold = e;
+      }
+      if (hot >= 0 && cold >= 0 && sc[hot] >= 2.f && sc[hot] > 1.5f * sc[cold] + 1.f)
+        cand.push_back({sc[hot] - sc[cold], (i * E + hot) * 3 + m, (i * E + cold) * 3 + m});
+    }
+  }
+  std::sort(cand.begin(), cand.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+  if (int(cand.size()) > 3 * ex_max_swaps_[mode]) cand.resize(size_t(3 * ex_max_swaps_[mode]));  // (3 a expert)
+  std::vector<char> touched(L, 0);
+  for (const Swap& w : cand) {
+    const int i = w.hot / 3 / E, m = w.hot % 3, slot = ex_where_[size_t(w.cold)];
+    const size_t eb = size_t(ex_eb_[i][m]);
+    const uint8_t** tab = ex_tab_h_ + size_t(i) * 3 * E + size_t(m) * E;
+    uint8_t* v = ex_home(slot);
+    uint8_t* r = const_cast<uint8_t*>(tab[w.hot / 3 % E]);  // mapped host memory
+    Q27_CUDA(cudaMemcpyAsync(ex_stage_, v, eb, cudaMemcpyDeviceToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(v, r, eb, cudaMemcpyDefault, s_));
+    Q27_CUDA(cudaMemcpyAsync(r, ex_stage_, eb, cudaMemcpyDefault, s_));
+    tab[w.hot / 3 % E] = v, tab[w.cold / 3 % E] = r;
+    ex_occ_[size_t(slot)] = w.hot, ex_where_[size_t(w.hot)] = slot, ex_where_[size_t(w.cold)] = -1;
+    touched[size_t(i)] = 1, ex_swaps_++;
+  }
+  for (int i = 0; i < L; i++)
+    if (touched[size_t(i)])
+      Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[i].etab), ex_tab_h_ + size_t(i) * 3 * E,
+                               size_t(3) * E * sizeof(void*), cudaMemcpyHostToDevice, s_));
+}
+
 bool Qwen4Model::ex_lend_chunk() {
   constexpr int E = M::kExperts;
+  if (ex_home_) return lend_on_ && ex_home_lend();
   if (!lend_on_ || ex_lent_ + kExChunk > lend_max_) return false;
   int best = -1;
   float bk = 0;
@@ -889,6 +1116,7 @@ bool Qwen4Model::ex_lend_chunk() {
 
 bool Qwen4Model::ex_reclaim_chunk() {
   constexpr int E = M::kExperts;
+  if (ex_home_) return ex_home_reclaim();
   int k = -1;
   for (size_t c = 0; c < ex_chunk_items_.size() && k < 0; c++)
     if (!ex_va_->mapped(c)) k = int(c);
@@ -1424,6 +1652,14 @@ void Qwen4Model::route_stats_dump() {
   Q27_CUDA(cudaMemcpy(c.data(), rstat_, nc * 4, cudaMemcpyDeviceToHost));
   Q27_CUDA(cudaMemcpy(u.data(), runi_, nu * 8, cudaMemcpyDeviceToHost));
   if (std::all_of(c.begin(), c.end(), [](uint32_t v) { return v == 0; })) return;
+  if (!ex_orig_.empty()) {  // (counted by the new numbers: back to the original ones)
+    std::vector<uint32_t> o(c.size());
+    for (size_t k = 0; k < c.size(); k++) {
+      const size_t li = k / M::kExperts % M::kLayers;
+      o[(k / M::kExperts) * M::kExperts + size_t(ex_orig_[li * M::kExperts + k % M::kExperts])] = c[k];
+    }
+    c.swap(o);
+  }
   std::ofstream o(rstat_path_, std::ios::app);
   o << "{\"counts\":[";
   for (size_t i = 0; i < nc; i++) o << (i ? "," : "") << c[i];
@@ -1661,7 +1897,8 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   } else {
     qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
   }
-  qw4::moe_route(rlog_, kRouter, T, eids_, ew_, s_);
+  qw4::moe_route(rlog_, kRouter, T, eids_, ew_, s_,
+                 !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr);
   if (ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_)  // (graphs_drop when ex_nram_ turns 0 or not)
     qw4::moe_count(eids_, T * E, ex_cnt_ + size_t(layer) * M::kExperts, nullptr, s_);
   if (rstat_ && layer >= 0) {
@@ -1675,7 +1912,8 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     mm(L.sh_down, ehq_, ehds_, T, sh_);
   }
   const int A = T * E;
-  const uint8_t* const* tg = L.etab;  // (the experts' placement, or null)
+  // (the experts' placement, or null; ex_home_: only while some of the layer's matrices are lent)
+  const uint8_t* const* tg = ex_home_ && layer >= 0 && layer < M::kLayers && !ex_ltab_[layer] ? nullptr : L.etab;
   const uint8_t* const* tu = tg ? tg + M::kExperts : nullptr;
   const uint8_t* const* td = tg ? tg + 2 * M::kExperts : nullptr;
   if (vec) {  // few tokens: the experts read on the device
