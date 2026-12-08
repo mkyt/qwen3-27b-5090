@@ -177,7 +177,7 @@ void qsa_select(const float* q, const void* pooled, IdxType it, const Rows& R, i
 size_t qsa_select_ws_bytes(int T, int L);
 // out[t][h][:] = softmax over the selected cells (+ the incomplete group) of q k / 16, times V, times
 // sigmoid(gate): q [T][16][256], gate qg[t][h * 512 + 256 + d] (rows ldg apart). The result as q8_1 (qo [T][4096],
-// ds [T][128]).
+// ds [T][128]). Null sel and nsel select every causal cell in the split kernel.
 void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
                    const int32_t* sel, const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws,
                    cudaStream_t s);

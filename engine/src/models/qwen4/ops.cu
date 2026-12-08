@@ -1307,7 +1307,7 @@ constexpr int kAttnSplitMax = 16;  // tokens up to which qsa_attention splits
 constexpr int kAttnTile = 32;
 constexpr int kKRow = M::kHeadDim + 8;  // K tile row in halves (padded: lanes reading rows j are conflict-free)
 
-template <int KF, int VF>
+template <int KF, int VF, bool kAll>
 __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                              const int32_t* sel, const int32_t* nsel,
                                                              const __grid_constant__ Rows R, int splits, float* part) {
@@ -1322,9 +1322,9 @@ __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, con
   const RowAt ra = row_at(R, t);
   const int* pt = ra.pt;
   const int h = kvh * rep + warp, p = ra.p, n = (p + 1) / G;
-  const int ns = nsel[t], nsc = ns * G, nc = nsc + (p + 1 - n * G);
+  const int ns = kAll ? n : nsel[t], nsc = ns * G, nc = nsc + (p + 1 - n * G);
   const int per = (nc + splits - 1) / splits, c0 = sp * per, c1 = min(nc, c0 + per);
-  const int32_t* st = sel + int64_t(t) * M::kSelGroups;
+  const int32_t* st = kAll ? nullptr : sel + int64_t(t) * M::kSelGroups;
   for (int i = threadIdx.x; i < rep * D; i += 256) qs[i / D][i % D] = q[(int64_t(t) * M::kHeads + kvh * rep) * D + i];
   const float scale = rsqrtf(float(D));
   float acc[8] = {};
@@ -1333,7 +1333,12 @@ __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, con
     __syncthreads();  // (the previous tile is read; qs written)
     if (threadIdx.x < kAttnTile) {
       const int i = i0 + threadIdx.x;
-      cid[threadIdx.x] = i >= c1 ? -1 : int(pcell(pt, i < nsc ? st[i / G] * G + i % G : n * G + (i - nsc)));
+      int cell = -1;
+      if (i < c1) {
+        const int logical = kAll ? i : (i < nsc ? st[i / G] * G + i % G : n * G + (i - nsc));
+        cell = int(pcell(pt, logical));
+      }
+      cid[threadIdx.x] = cell;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < 2 * kAttnTile * (D / 8); i += 256) {
@@ -2208,11 +2213,11 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
   const int splits = R.kmax() <= kAttnSplitMax ? kAttnSplits : 1;  // (as each lane alone)
   if (splits > 1) {
     kv_dispatch(kv, [&](auto KF, auto VF) {
-      launch_pdl(qsa_attn_split_kernel<KF, VF>, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, R,
-                 splits, ws);
+      auto kernel = sel ? qsa_attn_split_kernel<KF, VF, false> : qsa_attn_split_kernel<KF, VF, true>;
+      launch_pdl(kernel, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, R, splits, ws);
     });
   } else {
-    Q27_CHECK(R.n == 1, "qsa_attention: many tokens of one sequence only");
+    Q27_CHECK(R.n == 1 && sel, "qsa_attention: many tokens require an index selection for a single sequence");
     const int* pos = R.pos[0];
     const int* pt = R.pt[0];
     kv_dispatch(kv, [&](auto KF, auto VF) {

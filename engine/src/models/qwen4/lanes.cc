@@ -300,8 +300,12 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     lane_bind(z);
   }
   const int topk_mode = any_greedy ? -1 : (all_simple && batch_k > 0 ? batch_k : 0);
-  // The verify: one graph per layout (the lanes' sequences, slots, rows and topk_mode).
-  std::vector<int> key = {par_, R, topk_mode};
+  lanes_select_all_ = std::all_of(lanes_.begin(), lanes_.end(), [&](const Lane& l) {
+    const int pos = l.area < 0 ? pos_ : areas_[l.area].h.pos;
+    return (pos + l.k) / M::kGroup <= M::kSelGroups;
+  });
+  // The verify graph also depends on whether the indexer must rank any groups.
+  std::vector<int> key = {par_, R, topk_mode, lanes_select_all_};
   for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
   static const int lane_moe_max = [] {
     if (const char* e = getenv("QWEN4_MOE_VEC_MAX"); e && *e) return atoi(e);

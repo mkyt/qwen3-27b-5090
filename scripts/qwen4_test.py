@@ -448,7 +448,8 @@ def first_diff(a, b):
 
 def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=None):
     struct, conv, prose = prompts()
-    longp = ((prose + struct + conv) * 4)[:2600]
+    # D crosses the attention selection budget during decode while the other lanes remain below it.
+    longp = ((prose + struct + conv) * 4)[:2032]
     seqs = {"A": (struct, dict(ignore_eos=True)),
             "B": (conv, b_kw or dict(temperature=0.8, seed=5, presence=0.5, logprobs=2, ignore_eos=True)),
             "C": (prose, dict(logprobs=1, ignore_eos=True)),
