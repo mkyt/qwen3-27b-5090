@@ -601,11 +601,11 @@ class Engine:
         return out.value
 
     def cache_stats(self):
-        out = (ctypes.c_int64 * 16)()  # (a library that writes fewer leaves the rest 0)
+        out = (ctypes.c_int64 * 24)()  # (room to spare: a library that writes fewer leaves the rest 0)
         self._check(lib().q27_cache_stats(self.h, out), "q27_cache_stats")
         keys = ("lookups", "hits", "prompt_tokens", "cached_tokens", "saved", "evicted", "checkpoints", "free_pages",
                 "checkpoint_only_pages", "pool_pages", "park_pages", "slots_allocated", "ram_pages", "moved_to_ram",
-                "back_from_ram")
+                "back_from_ram", "pool_mapped_pages", "experts_lent_mib")
         return dict(zip(keys, out))
 
     def memory_report(self):

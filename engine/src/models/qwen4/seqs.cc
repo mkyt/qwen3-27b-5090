@@ -169,7 +169,7 @@ void Qwen4Model::area_free(Area& A, bool pages) {
   A.kind = kFree;
 }
 
-bool Qwen4Model::evict_one(bool pages) {
+bool Qwen4Model::evict_one(bool pages, bool drop) {
   auto lru = [&](bool on_device) {
     auto best = ckpts_.end();
     for (auto it = ckpts_.begin(); it != ckpts_.end(); ++it)
@@ -190,6 +190,7 @@ bool Qwen4Model::evict_one(bool pages) {
       return true;
     }
   }
+  if (!drop) return false;
   for (int p : it->h.pt) page_unref(p);
   kvh_free_.insert(kvh_free_.end(), it->hp.begin(), it->hp.end());
   slot_used_[it->slot] = false;

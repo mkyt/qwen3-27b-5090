@@ -8,6 +8,7 @@
 #include <string>
 
 #include "common.h"
+#include "memory.h"
 #include "model.h"
 #include "spec.h"  // (common: topk_rows)
 
@@ -296,19 +297,29 @@ void Qwen4Model::bias_set(const int32_t* ids, const float* vals, int n, int eos_
 void Qwen4Model::cache_stats(int64_t* out) const {
   // lookups, hits, prompt tokens, cached tokens, saved, evicted, checkpoints, free KV pages, pages only checkpoints
   // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page); then
-  // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, checkpoints moved there, brought back
-  const int64_t v[15] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
-                         cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()), ckpt_pages(), pool_pages_, 0,
+  // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, checkpoints moved there, brought back; then (QWEN4_EXPERTS_LEND)
+  // the pages the pool has now and the MiB of experts lent to it. With lending the pool's pages and the free ones
+  // count the pages it can still grow by.
+  const int64_t grow = lend_on_ ? kv_cap_pages_ - pool_pages_ : 0;
+  const int64_t v[17] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
+                         cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()) + grow, ckpt_pages(),
+                         pool_pages_ + grow, 0,
                          int64_t(std::count_if(slot_mem_.begin(), slot_mem_.end(), [](char* m) { return m != nullptr; })),
-                         int64_t(kvh_chunks_.size()) * kKvhChunk - int64_t(kvh_free_.size()), kvh_moved_, kvh_back_};
+                         int64_t(kvh_chunks_.size()) * kKvhChunk - int64_t(kvh_free_.size()), kvh_moved_, kvh_back_,
+                         pool_pages_, int64_t(ex_lent_ >> 20)};
   memcpy(out, v, sizeof v);
 }
 
 std::string Qwen4Model::memory_report() const {
   char buf[256];
-  snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_,
+  const size_t vmm = vmm_bytes();
+  snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_ + vmm,
            dev_bytes_);
   std::string r = buf;
+  if (vmm) {
+    snprintf(buf, sizeof buf, "item\tdevice\texperts and KV pool lending VRAM (QWEN4_EXPERTS_LEND, now)\t%zu\n", vmm);
+    r += buf;
+  }
   snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\t%s\t%zu\n", table_bytes_ + ex_host_bytes_,
            ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_);
   r += buf;
@@ -323,7 +334,13 @@ std::string Qwen4Model::memory_report() const {
 void Qwen4Model::device_memory(int64_t* out) const {
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(free_at_start_), out[3] = int64_t(dev_bytes_);
+  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(free_at_start_), out[3] = int64_t(dev_bytes_ + vmm_bytes());
+}
+
+size_t Qwen4Model::vmm_bytes() const {
+  size_t b = ex_va_ ? ex_va_->mapped_bytes() : 0;
+  for (const auto& a : kv_va_) b += a->mapped_bytes();
+  return b;
 }
 
 }  // namespace q27

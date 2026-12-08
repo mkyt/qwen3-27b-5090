@@ -61,6 +61,32 @@ class Pool {
   void map_chunk(size_t i);
 };
 
+// Device memory at fixed addresses whose chunks are mapped and released one by one (CUDA's virtual memory
+// management): Qwen4's KV pool grows into the memory its experts give back (QWEN4_EXPERTS_LEND). The caller makes
+// sure no work in flight touches a chunk it releases.
+class VmmArea {
+ public:
+  static bool supported();  // VMM on this device (and QJET_KV_VMM not 0)
+  VmmArea() = default;
+  ~VmmArea();
+  VmmArea(const VmmArea&) = delete;
+  VmmArea& operator=(const VmmArea&) = delete;
+  void reserve(size_t bytes, size_t chunk);  // the address range, rounded up to whole chunks; nothing mapped
+  void map(size_t i);                        // chunk i backed by fresh memory (contents undefined)
+  void unmap(size_t i);
+  void resize(size_t bytes);  // chunks [0, ceil(bytes / chunk)) mapped, the ones above released
+  bool mapped(size_t i) const { return handles_[i] != 0; }
+  size_t chunk() const { return chunk_; }
+  size_t chunks() const { return handles_.size(); }
+  size_t mapped_bytes() const;
+  unsigned char* base() const { return base_; }
+
+ private:
+  unsigned char* base_ = nullptr;
+  size_t chunk_ = 0;
+  std::vector<unsigned long long> handles_;
+};
+
 struct Budget {
   size_t free_at_start = 0;   // cudaMemGetInfo free before any allocation
   size_t total = 0;

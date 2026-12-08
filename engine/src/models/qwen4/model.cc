@@ -155,6 +155,10 @@ Qwen4Model::~Qwen4Model() {
   for (cudaEvent_t e : {ev_copied_[0], ev_copied_[1], ev_used_[0], ev_used_[1]})
     if (e) cudaEventDestroy(e);
   if (kvh_moved_) log("qwen4: %lld checkpoints moved to host RAM, %lld brought back", (long long)kvh_moved_, (long long)kvh_back_);
+  if (kv_grows_ || ex_lends_)
+    log("qwen4: the KV pool grew %lld times and shrank %lld; %lld expert chunks lent, %lld taken back", (long long)kv_grows_,
+        (long long)kv_shrinks_, (long long)ex_lends_, (long long)ex_reclaims_);
+  for (uint8_t* c : ex_hextra_) cudaFreeHost(c);
   for (char* m : kvh_chunks_) cudaFreeHost(m);
   if (ex_cnt_h_) cudaFreeHost(ex_cnt_h_);
   if (ex_scratch_) cudaFree(ex_scratch_);
@@ -527,15 +531,23 @@ const char* const kExpertMats[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight"
 void Qwen4Model::plan_experts(const SafeTensors& f) {
   const char* env = getenv("QWEN4_EXPERTS_RAM_GIB");
   const double gib = env && *env ? atof(env) : 0.0;
-  if (gib <= 0) return;
+  const char* le = getenv("QWEN4_EXPERTS_LEND");
+  const double lend = le && *le ? atof(le) : 0.0;
+  if (lend > 0) {
+    lend_on_ = VmmArea::supported();
+    if (!lend_on_) log("qwen4: QWEN4_EXPERTS_LEND needs CUDA virtual memory management, missing here: no lending");
+  }
+  if (gib <= 0 && !lend_on_) return;
   constexpr int L = M::kLayers, E = M::kExperts;
   std::vector<int64_t> eb(L, 0);  // one expert's bytes (gate + up + down) per layer
   for (int i = 0; i < L; i++)
-    for (const char* n : kExpertMats) {
+    for (int m = 0; m < 3; m++) {
+      const char* n = kExpertMats[m];
       const TensorInfo& info = f.info("blk." + std::to_string(i) + "." + n);
       Q27_CHECK(info.ggml >= 0 && gg_supported(info.ggml) && info.shape.size() == 3 && info.shape[0] == E,
                 std::string(n) + ": expected [256][rows][cols] of a supported GGUF block type");
-      eb[i] += gg_tiled_bytes(GgType(info.ggml), info.shape[1], info.shape[2]);
+      ex_eb_[i][m] = gg_tiled_bytes(GgType(info.ggml), info.shape[1], info.shape[2]);
+      eb[i] += ex_eb_[i][m];
     }
   std::vector<std::tuple<float, int, int>> order;  // (frequency, layer, expert): the least used first
   for (int i = 0; i < L; i++)
@@ -550,9 +562,11 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
     if (bytes >= want) break;
     ex_ram_[size_t(i) * E + e] = 1, bytes += size_t(eb[i]), n++, share += fr;
   }
-  host_ram_check(bytes, "QWEN4_EXPERTS_RAM_GIB");
-  Q27_CUDA(cudaHostAlloc(&ex_host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-  ex_host_bytes_ = bytes;
+  if (bytes) {
+    host_ram_check(bytes, "QWEN4_EXPERTS_RAM_GIB");
+    Q27_CUDA(cudaHostAlloc(&ex_host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    ex_host_bytes_ = bytes;
+  }
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ex_tab_h_), size_t(L) * 3 * E * sizeof(void*), cudaHostAllocDefault));
   memset(ex_tab_h_, 0, size_t(L) * 3 * E * sizeof(void*));
   const char* ad = getenv("QWEN4_EXPERTS_ADAPT");
@@ -580,9 +594,43 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
       }
     ex_stage_ = static_cast<uint8_t*>(dalloc(size_t(mx)));
   }
-  log("qwen4: %d of %d experts (%.2f GiB) in pinned host memory (QWEN4_EXPERTS_RAM_GIB), %.2f%% of the calibration's "
-      "assignments",
-      n, L * E, bytes / 1073741824.0, 100.0 * share / L);
+  ex_nram_ = n;
+  if (n)
+    log("qwen4: %d of %d experts (%.2f GiB) in pinned host memory (QWEN4_EXPERTS_RAM_GIB), %.2f%% of the "
+        "calibration's assignments",
+        n, L * E, bytes / 1073741824.0, 100.0 * share / L);
+  if (lend_on_) {  // the VRAM experts packed into chunks, the least used first (order: by the calibration)
+    lend_max_ = size_t(lend * 1073741824.0);
+    std::vector<int> vram;
+    for (const auto& [fr, i, e] : order)
+      if (!ex_ram_[size_t(i) * E + e]) vram.push_back(i * E + e);
+    std::vector<char> placed(vram.size(), 0);
+    ex_vslot_.assign(size_t(L) * E, 0);
+    ex_chunk_items_.assign(1, {});
+    size_t off = 0, waste = 0;
+    for (size_t next = 0; next < vram.size();) {
+      bool put = false;  // (first fit among the next unplaced ones: the layers' expert sizes differ)
+      for (size_t j = next, seen = 0; j < vram.size() && seen < 256; j++) {
+        if (placed[j]) continue;
+        seen++;
+        const size_t b = size_t(eb[vram[j] / E]);
+        if (off + b > kExChunk) continue;
+        ex_vslot_[vram[j]] = (ex_chunk_items_.size() - 1) * kExChunk + off;
+        ex_chunk_items_.back().push_back(vram[j]);
+        off += b, placed[j] = 1, put = true;
+        break;
+      }
+      if (!put) waste += kExChunk - off, off = 0, ex_chunk_items_.emplace_back();
+      while (next < vram.size() && placed[next]) next++;
+    }
+    ex_va_ = std::make_unique<VmmArea>();
+    ex_va_->reserve(ex_chunk_items_.size() * kExChunk, kExChunk);
+    for (size_t k = 0; k < ex_chunk_items_.size(); k++) ex_va_->map(k);
+    ex_hfree_.assign(size_t(L) * 3, {});
+    log("qwen4: the KV pool may take up to %.2f GiB from the experts (QWEN4_EXPERTS_LEND); %zu experts in VRAM in "
+        "%zu chunks of %zu MiB (%.0f MiB unused at the chunks' ends)",
+        lend, vram.size(), ex_chunk_items_.size(), kExChunk >> 20, waste / 1048576.0);
+  }
 }
 
 bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
@@ -590,11 +638,12 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
   if (ex_ram_.empty() || i >= M::kLayers) return false;
   const uint8_t* ram = &ex_ram_[size_t(i) * E];
   const int nram = int(std::count(ram, ram + E, uint8_t(1)));
-  if (nram == 0) return false;
+  if (nram == 0 && !lend_on_) return false;
   LinearGg* const ls[3] = {&L.gate_e, &L.up_e, &L.down_e};
   std::vector<const uint8_t*> tab(3 * E);
   if (ex_hbase_.empty()) ex_hbase_.assign(M::kLayers, nullptr), ex_hlen_.assign(M::kLayers, 0);
-  ex_hbase_[i] = ex_host_ + ex_host_used_;  // (the layer's experts in RAM follow one another from here)
+  if (nram) ex_hbase_[i] = ex_host_ + ex_host_used_;  // (the layer's experts in RAM follow one another from here)
+  int64_t moff = 0;  // (lending: matrix m's offset in an expert's slot)
   for (int m = 0; m < 3; m++) {
     const std::string name = "blk." + std::to_string(i) + "." + kExpertMats[m];
     const TensorInfo& info = f.info(name);
@@ -611,8 +660,8 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
       Q27_CUDA(cudaMalloc(&ex_scratch_, ex_scratch_bytes_));
     }
     tile_rows(f, name, rows, cols, info.row_bytes, l.type, rows, ex_scratch_);  // (synchronized)
-    uint8_t* dev = static_cast<uint8_t*>(dalloc(size_t(E - nram) * size_t(eb)));
-    l.w = dev;
+    uint8_t* dev = lend_on_ ? nullptr : static_cast<uint8_t*>(dalloc(size_t(E - nram) * size_t(eb)));
+    l.w = lend_on_ ? ex_va_->base() : dev;
     int j = 0;
     for (int e = 0; e < E; e++) {
       const uint8_t* src = ex_scratch_ + int64_t(e) * eb;
@@ -625,16 +674,17 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
         Q27_CUDA(cudaHostGetDevicePointer(&dp, dst, 0));
         tab[size_t(m) * E + e] = static_cast<const uint8_t*>(dp);
       } else {
-        uint8_t* dst = dev + int64_t(j++) * eb;
+        uint8_t* dst = lend_on_ ? ex_va_->base() + ex_vslot_[size_t(i) * E + e] + moff : dev + int64_t(j++) * eb;
         Q27_CUDA(cudaMemcpy(dst, src, size_t(eb), cudaMemcpyDeviceToDevice));
         tab[size_t(m) * E + e] = dst;
       }
     }
+    moff += eb;
   }
   auto* t = dalloc_t<const uint8_t*>(tab.size());
   Q27_CUDA(cudaMemcpy(t, tab.data(), tab.size() * sizeof(tab[0]), cudaMemcpyHostToDevice));
   memcpy(ex_tab_h_ + size_t(i) * 3 * E, tab.data(), tab.size() * sizeof(tab[0]));
-  ex_hlen_[i] = size_t(ex_host_ + ex_host_used_ - ex_hbase_[i]);
+  if (nram) ex_hlen_[i] = size_t(ex_host_ + ex_host_used_ - ex_hbase_[i]);
   L.etab = t;
   return true;
 }
@@ -661,7 +711,7 @@ void Qwen4Model::ex_stage_issue(int k) {
 
 void Qwen4Model::ex_adapt(int mode) {
   constexpr int L = M::kLayers, E = M::kExperts;
-  if (!ex_adapt_ || ++ex_tick_ % ex_every_[mode]) return;
+  if (!ex_adapt_ || !ex_nram_ || ++ex_tick_ % ex_every_[mode]) return;
   Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, size_t(L) * E * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, size_t(L) * E * 4, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));  // (and every earlier copy of a round: the mirror may change)
@@ -701,11 +751,192 @@ void Qwen4Model::ex_adapt(int mode) {
       tab[m * E + w.hot] = v, tab[m * E + w.cold] = r;
     }
     ex_ram_[size_t(w.layer) * E + w.hot] = 0, ex_ram_[size_t(w.layer) * E + w.cold] = 1;
+    if (lend_on_) {  // (the hot expert now has the cold one's slot)
+      auto& items = ex_chunk_items_[size_t(tab[w.hot] - ex_va_->base()) / kExChunk];
+      *std::find(items.begin(), items.end(), w.layer * E + w.cold) = w.layer * E + w.hot;
+    }
     Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[w.layer].etab), tab, size_t(3) * E * sizeof(void*),
                              cudaMemcpyHostToDevice, s_));
-    if (ex_stage_on_) ex_ptab_upload(w.layer);
+    if (ex_stage_on_ && ex_k_[w.layer] >= 0) ex_ptab_upload(w.layer);
     ex_swaps_++;
   }
+}
+
+// ---------------------------------------------------------------- lending VRAM between experts and KV
+
+void Qwen4Model::graphs_drop() {
+  Q27_CUDA(cudaDeviceSynchronize());
+  auto drop = [](auto& m) {
+    for (auto& g : m)
+      if (g.second) cudaGraphExecDestroy(g.second);
+    m.clear();
+  };
+  drop(graphs_), drop(vgraphs_), drop(cgraphs_), drop(mgraphs_), drop(dgraphs_), drop(lgraphs_);
+}
+
+float Qwen4Model::ex_key(int id) const {
+  const float f = kExpertFreq[id / M::kExperts][id % M::kExperts];
+  return (ex_score_.empty() ? 0.f : ex_score_[size_t(id)]) + 1000.f * f;
+}
+
+void Qwen4Model::ex_tab_upload(int i) {
+  constexpr int E = M::kExperts;
+  Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[i].etab), ex_tab_h_ + size_t(i) * 3 * E,
+                           size_t(3) * E * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  if (ex_stage_on_ && ex_k_[i] >= 0) ex_ptab_upload(i);  // (synchronizes)
+  Q27_CUDA(cudaStreamSynchronize(s_));
+}
+
+uint8_t* Qwen4Model::ex_host_place(int i, int m) {
+  auto& fl = ex_hfree_[size_t(i) * 3 + m];
+  if (!fl.empty()) {
+    uint8_t* p = fl.back();
+    fl.pop_back();
+    return p;
+  }
+  const size_t b = size_t(ex_eb_[i][m]);
+  if (ex_hextra_.empty() || ex_hextra_used_ + b > kExChunk) {
+    uint8_t* c = nullptr;
+    Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&c), kExChunk, cudaHostAllocMapped | cudaHostAllocPortable));
+    ex_hextra_.push_back(c);
+    ex_hextra_used_ = 0;
+  }
+  uint8_t* p = ex_hextra_.back() + ex_hextra_used_;
+  ex_hextra_used_ += b;
+  return p;
+}
+
+bool Qwen4Model::ex_lend_chunk() {
+  constexpr int E = M::kExperts;
+  if (!lend_on_ || ex_lent_ + kExChunk > lend_max_) return false;
+  int best = -1;
+  float bk = 0;
+  for (size_t k = 0; k < ex_chunk_items_.size(); k++) {
+    if (!ex_va_->mapped(k) || ex_chunk_items_[k].empty()) continue;
+    float s = 0;
+    for (int id : ex_chunk_items_[k]) s += ex_key(id);
+    if (best < 0 || s < bk) best = int(k), bk = s;
+  }
+  if (best < 0) return false;
+  try {  // (at most two more host chunks: the experts of one chunk, and the end of the last one)
+    host_ram_check(2 * kExChunk, "QWEN4_EXPERTS_LEND");
+  } catch (const std::exception& e) {
+    log("qwen4: no expert lent to the KV: %s", e.what());
+    return false;
+  }
+  Q27_CUDA(cudaDeviceSynchronize());  // (no work in flight reads the chunk)
+  if (ex_cnt_ && !ex_nram_) {  // (the first expert in RAM: the graphs now count the routing)
+    Q27_CUDA(cudaMemset(ex_cnt_, 0, size_t(M::kLayers) * E * 4));
+    graphs_drop();
+  }
+  std::vector<char> touched(M::kLayers, 0);
+  for (int id : ex_chunk_items_[size_t(best)]) {
+    const int i = id / E, e = id % E;
+    const uint8_t** tab = ex_tab_h_ + size_t(i) * 3 * E;
+    for (int m = 0; m < 3; m++) {
+      uint8_t* h = ex_host_place(i, m);
+      Q27_CUDA(cudaMemcpy(h, tab[m * E + e], size_t(ex_eb_[i][m]), cudaMemcpyDeviceToHost));
+      void* dp = nullptr;
+      Q27_CUDA(cudaHostGetDevicePointer(&dp, h, 0));
+      tab[m * E + e] = static_cast<const uint8_t*>(dp);
+    }
+    ex_ram_[size_t(id)] = 1, touched[size_t(i)] = 1, ex_nram_++;
+  }
+  ex_chunk_items_[size_t(best)].clear();
+  for (int i = 0; i < M::kLayers; i++)
+    if (touched[size_t(i)]) ex_tab_upload(i);
+  ex_va_->unmap(size_t(best));
+  ex_lent_ += kExChunk, ex_lends_++;
+  return true;
+}
+
+bool Qwen4Model::ex_reclaim_chunk() {
+  constexpr int E = M::kExperts;
+  int k = -1;
+  for (size_t c = 0; c < ex_chunk_items_.size() && k < 0; c++)
+    if (!ex_va_->mapped(c)) k = int(c);
+  if (k < 0) return false;
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  if (fr < kExChunk + vram_keep_) return false;
+  std::vector<std::pair<float, int>> cand;  // the experts in RAM, the most used first
+  for (int id = 0; id < M::kLayers * E; id++)
+    if (ex_ram_[size_t(id)]) cand.emplace_back(-ex_key(id), id);
+  std::sort(cand.begin(), cand.end());
+  Q27_CUDA(cudaDeviceSynchronize());
+  ex_va_->map(size_t(k));
+  std::vector<char> touched(M::kLayers, 0);
+  size_t off = 0;
+  for (const auto& [nk, id] : cand) {
+    const int i = id / E, e = id % E;
+    const size_t sb = size_t(ex_eb_[i][0] + ex_eb_[i][1] + ex_eb_[i][2]);
+    if (off + sb > kExChunk) continue;
+    uint8_t* slot = ex_va_->base() + size_t(k) * kExChunk + off;
+    off += sb;
+    const uint8_t** tab = ex_tab_h_ + size_t(i) * 3 * E;
+    size_t mo = 0;
+    for (int m = 0; m < 3; m++) {
+      uint8_t* h = const_cast<uint8_t*>(tab[m * E + e]);
+      Q27_CUDA(cudaMemcpy(slot + mo, h, size_t(ex_eb_[i][m]), cudaMemcpyDefault));
+      ex_hfree_[size_t(i) * 3 + m].push_back(h);
+      tab[m * E + e] = slot + mo;
+      mo += size_t(ex_eb_[i][m]);
+    }
+    ex_ram_[size_t(id)] = 0, touched[size_t(i)] = 1, ex_nram_--;
+    ex_chunk_items_[size_t(k)].push_back(id);
+  }
+  for (int i = 0; i < M::kLayers; i++)
+    if (touched[size_t(i)]) ex_tab_upload(i);
+  if (!ex_nram_) graphs_drop();  // (none in RAM any more: no counting)
+  ex_lent_ -= kExChunk, ex_reclaims_++;
+  return true;
+}
+
+bool Qwen4Model::kv_grow() {
+  if (!lend_on_ || pool_pages_ >= kv_cap_pages_) return false;
+  const int to = std::min(kv_cap_pages_, pool_pages_ + kKvUnit);
+  size_t need = 0;
+  for (size_t a = 0; a < kv_va_.size(); a++) {
+    const size_t c = kv_va_[a]->chunk(), want = (size_t(to) * kv_bpp_[a] + c - 1) / c * c;
+    need += want > kv_va_[a]->mapped_bytes() ? want - kv_va_[a]->mapped_bytes() : 0;
+  }
+  const size_t lent0 = ex_lent_;
+  for (;;) {
+    size_t fr = 0, tot = 0;
+    Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+    if (fr >= need + vram_keep_) break;
+    if (!ex_lend_chunk()) return false;
+  }
+  for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(to) * kv_bpp_[a]);
+  for (int p = pool_pages_; p < to; p++) free_pages_.insert(free_pages_.end(), p);
+  log("qwen4: KV pool %d -> %d pages (%d tokens)%s, %.2f GiB of experts in RAM lent", pool_pages_, to,
+      to * qw4::kPageTokens, ex_lent_ > lent0 ? " with VRAM from the experts" : "", ex_lent_ / 1073741824.0);
+  pool_pages_ = to, kv_grows_++;
+  return true;
+}
+
+void Qwen4Model::kv_shrink() {
+  if (!lend_on_) return;
+  bool synced = false;
+  const int pool0 = pool_pages_;
+  const size_t lent0 = ex_lent_;
+  while (pool_pages_ > kv_base_pages_) {  // (the top unit back when it is free and another unit's worth is)
+    const int lo = kv_base_pages_ + (pool_pages_ - kv_base_pages_ - 1) / kKvUnit * kKvUnit, n = pool_pages_ - lo;
+    if (int(free_pages_.size()) < n + kKvUnit) break;
+    const auto top = free_pages_.lower_bound(lo);
+    if (int(std::distance(top, free_pages_.end())) != n) break;
+    if (!synced) {
+      Q27_CUDA(cudaDeviceSynchronize());
+      synced = true;
+    }
+    free_pages_.erase(top, free_pages_.end());
+    for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(lo) * kv_bpp_[a]);
+    pool_pages_ = lo, kv_shrinks_++;
+  }
+  while (ex_lent_ > 0 && ex_reclaim_chunk()) {
+  }
+  if (pool_pages_ != pool0 || ex_lent_ != lent0)
+    log("qwen4: KV pool %d -> %d pages, %.2f GiB of experts lent", pool0, pool_pages_, ex_lent_ / 1073741824.0);
 }
 
 void Qwen4Model::load_layer(const SafeTensors& f, int i, Layer& L) {
@@ -944,7 +1175,35 @@ void Qwen4Model::alloc_context() {
   // the display driver's margin, and room for the CUDA graphs and the kernels' lazy work areas
   const double margin = (m && *m ? atof(m) : 0.6) + 0.5;
   const size_t avail = fr > size_t(margin * 1073741824.0) ? fr - size_t(margin * 1073741824.0) : 0;
-  if (context_bytes(max_tokens_, chunk_, mtp_, kv_type_, idx_type_) > avail) {
+  constexpr size_t P = qw4::kPageTokens;
+  const size_t bpp[4] = {P * M::kKvHeads * kv_row_bytes<M>(kv_type_, true), P * M::kKvHeads * kv_row_bytes<M>(kv_type_, false),
+                         P * M::kIdxDim * qw4::idx_raw_bytes(idx_type_),
+                         P / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_)};  // (kc, vc, idx_raw, idx_pooled)
+  const size_t page_bytes = (bpp[0] + bpp[1] + bpp[2] + bpp[3]) * size_t(M::kAttnLayers + (mtp_ ? 1 : 0));
+  if (lend_on_) {  // the pool starts at what fits (MAX_TOKENS at most) and may grow by lending (kv_grow)
+    constexpr size_t kGran = size_t(2) << 20;
+    const size_t ws = qw4::qsa_select_ws_bytes(std::max(chunk_, vrows_), max_tokens_);
+    const size_t slack = size_t(4 * (M::kAttnLayers + (mtp_ ? 1 : 0))) * kGran;  // (each array: whole 2 MiB chunks)
+    const size_t room = avail > ws + slack ? avail - ws - slack : 0;
+    const int fit = int(room / page_bytes);
+    kv_base_pages_ = std::min(fit, max_tokens_ / int(P));
+    kv_cap_pages_ = fit + int(lend_max_ / page_bytes);
+    if (kv_cap_pages_ * int(P) < max_tokens_) {
+      const char* fit_env = getenv("MAX_TOKENS_FIT");
+      const int L = kv_cap_pages_ * int(P) / 1024 * 1024;
+      Q27_CHECK(fit_env && *fit_env == '1' && L >= std::max(1024, chunk_),
+                "not enough VRAM: a context of " + std::to_string(max_tokens_) + " tokens needs more than the " +
+                    std::to_string(kv_cap_pages_ * int(P)) + " the free VRAM and QWEN4_EXPERTS_LEND give "
+                    "(MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
+      log("qwen4: max_tokens %d is more than the free VRAM and QWEN4_EXPERTS_LEND hold: lowered to %d (MAX_TOKENS_FIT)",
+          max_tokens_, L);
+      max_tokens_ = L;
+    }
+    Q27_CHECK(kv_base_pages_ >= 1, "not enough VRAM for the KV pool");
+    vram_keep_ = size_t((m && *m ? atof(m) : 0.6) * 1073741824.0);
+    log("qwen4: KV pool %d pages (%d tokens), growing to %d (%d tokens) with VRAM from the experts", kv_base_pages_,
+        kv_base_pages_ * int(P), kv_cap_pages_, kv_cap_pages_ * int(P));
+  } else if (context_bytes(max_tokens_, chunk_, mtp_, kv_type_, idx_type_) > avail) {
     const char* fit_env = getenv("MAX_TOKENS_FIT");
     const bool fit = fit_env && *fit_env == '1';
     int L = max_tokens_ / 1024 * 1024;
@@ -957,13 +1216,21 @@ void Qwen4Model::alloc_context() {
     max_tokens_ = L;
   }
   const int L = max_tokens_;  // (a multiple of kPageTokens)
-  pool_pages_ = L / qw4::kPageTokens;
+  pool_pages_ = lend_on_ ? kv_base_pages_ : L / qw4::kPageTokens;
   const size_t cells = size_t(pool_pages_) * qw4::kPageTokens;
+  auto arr = [&](size_t per_page, size_t bytes) -> void* {
+    if (!lend_on_) return dalloc(bytes);
+    kv_va_.push_back(std::make_unique<VmmArea>());
+    kv_va_.back()->reserve(size_t(kv_cap_pages_) * per_page, size_t(2) << 20);
+    kv_va_.back()->resize(size_t(pool_pages_) * per_page);
+    kv_bpp_.push_back(per_page);
+    return kv_va_.back()->base();
+  };
   auto alloc_state = [&](State& S) {
-    S.kc = dalloc_t<uint8_t>(cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, true));
-    S.vc = dalloc_t<uint8_t>(cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, false));
-    S.idx_raw = dalloc(cells * M::kIdxDim * qw4::idx_raw_bytes(idx_type_));
-    S.idx_pooled = dalloc(cells / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_));
+    S.kc = static_cast<uint8_t*>(arr(bpp[0], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, true)));
+    S.vc = static_cast<uint8_t*>(arr(bpp[1], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, false)));
+    S.idx_raw = arr(bpp[2], cells * M::kIdxDim * qw4::idx_raw_bytes(idx_type_));
+    S.idx_pooled = arr(bpp[3], cells / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_));
   };
   for (int i = 0; i < M::kLayers; i++)
     if (M::is_attn(i)) alloc_state(st_[i]);
@@ -974,30 +1241,30 @@ void Qwen4Model::alloc_context() {
   Q27_CUDA(cudaHostAlloc(&pt_host_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
   host_allocs_.push_back(pt_host_);
   free_pages_.clear();
-  for (int p = pool_pages_ - 1; p >= 0; p--) free_pages_.push_back(p);  // (page 0 on top: the first one taken)
-  {
-    constexpr size_t P = qw4::kPageTokens;
-    const size_t layer = P * (M::kKvHeads * (kv_row_bytes<M>(kv_type_, true) + kv_row_bytes<M>(kv_type_, false)) +
-                              M::kIdxDim * qw4::idx_raw_bytes(idx_type_)) +
-                         P / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_);
-    kvh_page_bytes_ = layer * size_t(M::kAttnLayers + (mtp_ ? 1 : 0));
-  }
-  page_refs_.assign(pool_pages_, 0);
+  for (int p = 0; p < pool_pages_; p++) free_pages_.insert(free_pages_.end(), p);
+  kvh_page_bytes_ = page_bytes;
+  page_refs_.assign(lend_on_ ? kv_cap_pages_ : pool_pages_, 0);
   pt_.clear();
 }
 
 int Qwen4Model::page_alloc() {
   while (free_pages_.empty())
-    if (!evict_one()) throw KvFull("qwen4: the KV pool is out of pages");
-  const int p = free_pages_.back();
-  free_pages_.pop_back();
+    if (!kv_more()) throw KvFull("qwen4: the KV pool is out of pages");
+  const int p = *free_pages_.begin();
+  free_pages_.erase(free_pages_.begin());
   page_refs_[p] = 1;
   return p;
 }
 
 void Qwen4Model::page_unref(int p) {
   Q27_CHECK(page_refs_[p] > 0, "qwen4: page reference count below zero");
-  if (--page_refs_[p] == 0) free_pages_.push_back(p);
+  if (--page_refs_[p] == 0) free_pages_.insert(p);
+}
+
+bool Qwen4Model::kv_more() {
+  if (kvh_budget_ && evict_one(true, false)) return true;
+  if (kv_grow()) return true;
+  return evict_one();
 }
 
 void Qwen4Model::page_copy(int dst, int src) {
@@ -1065,7 +1332,7 @@ void Qwen4Model::ensure_pages(int end) {
   const int n0 = int(pt_.size());
   if (n <= n0) return;
   while (int(free_pages_.size()) < n - n0)
-    if (!evict_one()) throw KvFull("qwen4: the KV pool is out of pages");
+    if (!kv_more()) throw KvFull("qwen4: the KV pool is out of pages");
   for (int i = n0; i < n; i++) pt_.push_back(page_alloc());
   // (only entries past the ones queued copies read: a copy still in flight sees its own range unchanged)
   memcpy(pt_host_ + n0, pt_.data() + n0, size_t(n - n0) * sizeof(int));
@@ -1100,6 +1367,7 @@ void Qwen4Model::reset() {
   Q27_CUDA(cudaStreamSynchronize(s_));  // (the work using the pages and pt_host_ done)
   route_stats_dump();
   release_pages();
+  kv_shrink();
   plan_.clear();  // (the checkpoints a prefill planned are its own)
   pos_ = 0, pending_ = 0, mtp_rows_ = 0, spec_k_ = 0;
   mtp_keep_ = true;
@@ -1323,7 +1591,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
   }
   qw4::moe_route(rlog_, kRouter, T, eids_, ew_, s_);
-  if (ex_cnt_ && layer >= 0 && L.etab && T <= moe_vec_max_)
+  if (ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_)  // (graphs_drop when ex_nram_ turns 0 or not)
     qw4::moe_count(eids_, T * E, ex_cnt_ + size_t(layer) * M::kExperts, nullptr, s_);
   if (rstat_ && layer >= 0) {
     const int pre = T > moe_vec_max_ ? 1 : 0;

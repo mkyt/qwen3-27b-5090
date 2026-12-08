@@ -10,6 +10,7 @@
 #include <thread>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,7 @@
 namespace q27 {
 
 class SafeTensors;
+class VmmArea;
 
 class Qwen4Model {
  public:
@@ -245,6 +247,7 @@ class Qwen4Model {
   int ex_every_[2] = {1, 2}, ex_max_swaps_[2] = {32, 16};  // (QWEN4_EXPERTS_ADAPT=every:swaps[:every:swaps])
   static constexpr float kAdaptDecay = 0.85f;
   bool ex_adapt_ = false;
+  int ex_nram_ = 0;  // experts in RAM now (none: ex_adapt does nothing, the steps keep running ahead)
   int ex_tick_ = 0;
   uint32_t *ex_cnt_ = nullptr, *ex_cnt_h_ = nullptr;  // [kLayers][kExperts] (ex_cnt_h_ pinned)
   std::vector<float> ex_score_;
@@ -271,6 +274,37 @@ class Qwen4Model {
   int ex_staged_ = -1;                  // the index in ex_order_ whose copy was issued last in this chunk
   void ex_ptab_upload(int layer);       // (on s_) the prefill table from ex_tab_h_
   void ex_stage_issue(int k);           // copy ex_order_[k]'s block into buffer k % 2 (after its last use)
+  // QWEN4_EXPERTS_LEND=GiB: the KV pool grows past what fits by taking VRAM from the experts. The VRAM experts live
+  // in ex_va_'s chunks of kExChunk (the least used packed together at load, an expert's three matrices back to
+  // back); lending a chunk moves its experts to pinned host memory (ex_host_place) and releases its memory, and the
+  // KV arrays (kv_va_, address ranges reserved up to kv_cap_pages_) map more. kv_shrink (at reset) unmaps the free
+  // pages at the top again and fills released chunks with the most used experts in RAM. Between steps only; the
+  // kernels read the tables and the KV at the same addresses, so the graphs stay valid.
+  static constexpr size_t kExChunk = size_t(64) << 20;
+  static constexpr int kKvUnit = 64;   // pages the pool grows and shrinks by
+  bool lend_on_ = false;
+  size_t lend_max_ = 0, ex_lent_ = 0;  // bytes of expert chunks that may be lent, are lent
+  std::unique_ptr<VmmArea> ex_va_;
+  std::vector<std::vector<int>> ex_chunk_items_;  // [chunk] its experts (layer * kExperts + e)
+  std::vector<size_t> ex_vslot_;                  // [kLayers * kExperts] load: a VRAM expert's offset in ex_va_
+  std::vector<std::vector<uint8_t*>> ex_hfree_;   // [kLayers * 3] free host places of one matrix
+  std::vector<uint8_t*> ex_hextra_;               // pinned host chunks of kExChunk for lent experts
+  size_t ex_hextra_used_ = 0;
+  std::vector<std::unique_ptr<VmmArea>> kv_va_;   // the KV arrays
+  std::vector<size_t> kv_bpp_;                    // their bytes per page
+  int kv_cap_pages_ = 0, kv_base_pages_ = 0;
+  size_t vram_keep_ = 0;  // VRAM left free when the pool grows or experts come back (WDDM_MARGIN_GIB)
+  int64_t kv_grows_ = 0, kv_shrinks_ = 0, ex_lends_ = 0, ex_reclaims_ = 0;
+  float ex_key(int id) const;  // how much expert id is used: the adaptive score, then the calibration
+  bool kv_more();   // a page freed or added: a checkpoint to RAM, the pool grown, a checkpoint dropped (false: none)
+  bool kv_grow();
+  void kv_shrink();
+  bool ex_lend_chunk();
+  bool ex_reclaim_chunk();
+  uint8_t* ex_host_place(int layer, int m);  // pinned host memory for matrix m of one of layer's experts
+  void ex_tab_upload(int layer);             // ex_tab_h_'s row -> the layer's tables (synchronized)
+  size_t vmm_bytes() const;                  // device memory mapped for lending now
+  void graphs_drop();  // every captured graph (the next steps capture again; after a device synchronize)
   void load_mtp(const std::string& path);
   void load_dflash(const std::string& dir);
   void load_draft_vocab();
@@ -596,7 +630,8 @@ class Qwen4Model {
   void area_free(Area& A, bool pages);     // (pages: its pages back to the pool)
   // The least recently used checkpoint; false: none. pages (a page is needed): with QJET_KV_RAM_GIB, a checkpoint on
   // the device moves its pages to host RAM first, else one on the device is dropped (one in RAM frees no page).
-  bool evict_one(bool pages = true);
+  // drop false: only a move to host RAM (false when none is possible).
+  bool evict_one(bool pages = true, bool drop = true);
   // QJET_KV_RAM_GIB: KV pages in pinned host memory, in chunks of kKvhChunk pages allocated as needed up to the budget.
   static constexpr int kKvhChunk = 32;
   std::vector<char*> kvh_chunks_;
@@ -627,7 +662,7 @@ class Qwen4Model {
   void page_unref(int p);
   void page_copy(int dst, int src);  // every layer's cells of page src -> page dst
   int pool_pages_ = 0;
-  std::vector<int> free_pages_;  // (a stack)
+  std::set<int> free_pages_;  // (the lowest taken first: the pages at the top stay free for kv_shrink)
   std::vector<int> pt_;
   int* pt_host_ = nullptr;
   int* pt_d_ = nullptr;
