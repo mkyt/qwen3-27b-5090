@@ -1227,6 +1227,8 @@ struct GgMoeParams {
   int8_t* hq;                   // gate / up: silu(gate) * up as q8_1 [A][rows]
   float2* hds;
   float* y;                     // down: [A][rows]
+  const int4* tiles;            // grouped vec: [max_tiles] {expert, m0, m1, 0}
+  const int32_t* map;           // grouped vec gate / up: [A] token index per grouped row
 };
 
 template <GgType kT>
@@ -1591,6 +1593,142 @@ void moe_launch_one(K kernel, int slot, int A, int rows, int chunks, cudaStream_
   launch_pdl(kernel, dim3(unsigned(rows / 32 / per), unsigned(A)), dim3(nw * 32), size_t(nw * slot), s, p);
 }
 
+// Grouped small-tile fused MoE kernel: each CTA processes one tile of 1..kMoeVecTile tokens assigned to the same
+// expert, loading and decoding each weight chunk ONCE and multiplying against all tokens in the tile.
+constexpr int kMoeVecTile = 4;
+
+template <GgType kT, bool kGateUp, bool kSmemAct>
+__global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMoeParams p) {
+  constexpr int U = gg_unit_bytes(kT), kN = kGateUp ? 2 : 1;
+  __shared__ float red[kMoeWarps][kN][32];
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_trigger();
+  pdl_wait();
+  const int4 tl = p.tiles[blockIdx.y];
+  if (tl.x < 0) return;
+  const int e = tl.x, m0 = tl.y, cnt = min(tl.z - tl.y, kMoeVecTile);
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
+  const int ks = min(moe_ks(chunks), nw), k = blockIdx.x * (nw / ks) + warp / ks, kw = warp % ks;
+  const bool live = 32 * k < p.rows && kw < chunks;
+  int64_t tok[kMoeVecTile];
+#pragma unroll
+  for (int m = 0; m < kMoeVecTile; m++)
+    tok[m] = m < cnt ? (kGateUp ? int64_t(p.map[m0 + m]) : int64_t(m0 + m)) : 0;
+  uint8_t* slot_p = smem + warp * kN * 32 * U;
+  uint8_t* act_base = smem + nw * kN * 32 * U;
+  const int ab = moe_act_bytes(p.K);
+  if constexpr (kSmemAct) {
+    for (int m = 0; m < cnt; m++)
+      moe_stage(act_base + m * ab, p.a + tok[m] * p.K, p.ds + tok[m] * (p.K / kQ8Block), p.K);
+  }
+  const int64_t off = int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
+  const uint8_t* base[kN];
+  base[0] = p.w0 + off;
+  if constexpr (kGateUp) base[kN - 1] = p.w1 + off;
+  const uint32_t slot = uint32_t(__cvta_generic_to_shared(slot_p));
+  if (live) moe_issue<kT, kN>(base, chunks, kw, slot);
+  if constexpr (kSmemAct) {
+    cp_async_wait<0>();
+    __syncthreads();
+  }
+  float acc[kMoeVecTile][kN] = {};
+  if (live) {
+    const uint8_t* mine = slot_p + (lane / 16) * 16 * U + (lane % 16) * U;
+    const int kb = p.K / kQ8Block;
+    for (int c = kw; c < chunks; c += ks) {
+      if (!kSmemAct || c != kw) {
+        cp_async_wait<0>();
+        __syncwarp();
+      }
+      uint32_t w[kN][U / 4];
+#pragma unroll
+      for (int j = 0; j < kN; j++) lds_unit<kT>(w[j], mine + j * 32 * U);
+      __syncwarp();
+      if (c + ks < chunks) moe_issue<kT, kN>(base, chunks, c + ks, slot);
+#pragma unroll
+      for (int u = 0; u < kChunk / 32; u++) {
+#pragma unroll
+        for (int j = 0; j < kN; j++) {
+          const auto rw = decode_row<kT>(w[j], u);
+#pragma unroll
+          for (int m = 0; m < kMoeVecTile; m++) {
+            if (m < cnt) {
+              const int8_t* xs;
+              float2 da;
+              if constexpr (kSmemAct) {
+                const uint8_t* am = act_base + m * ab;
+                xs = reinterpret_cast<const int8_t*>(am) + c * kChunk + 32 * u;
+                da = reinterpret_cast<const float2*>(am + p.K)[c * 8 + u];
+              } else {
+                xs = p.a + tok[m] * p.K + c * kChunk + 32 * u;
+                da = p.ds[tok[m] * kb + c * 8 + u];
+              }
+              acc[m][j] = vec_sub<kT>(rw, xs, da, acc[m][j]);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (int m = 0; m < cnt; m++) {
+#pragma unroll
+    for (int j = 0; j < kN; j++) red[warp][j][lane] = acc[m][j];
+    __syncthreads();
+    if (live && !kw) {
+      const int64_t a = m0 + m;
+      if constexpr (kGateUp) {
+        float g = 0.f, u = 0.f;
+        for (int j = 0; j < ks; j++) g += red[warp + j][0][lane], u += red[warp + j][1][lane];
+        const float v = g / (1.f + expf(-g)) * u;
+        float am = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float d = am / 127.f;
+        const int c = am == 0.f ? 0 : int(roundf(v / d));
+        int sum = c;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        p.hq[a * p.rows + 32 * k + lane] = int8_t(c);
+        if (lane == 0) {
+          const float d16 = __half2float(__float2half_rn(d));
+          p.hds[a * (p.rows / kQ8Block) + k] = make_float2(d16, d16 * float(sum));
+        }
+      } else {
+        float y = 0.f;
+        for (int j = 0; j < ks; j++) y += red[warp + j][0][lane];
+        p.y[a * p.rows + 32 * k + lane] = y;
+      }
+    }
+    if (m + 1 < cnt) __syncthreads();
+  }
+}
+
+template <GgType kT, bool kGateUp>
+void moe_launch_grouped_vec(int slot, int max_tiles, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
+  // Match moe_launch_one's nw/ks across all quant types for bit-exactness; stage activations in smem whenever they fit.
+  constexpr int kMax = 99 * 1024, kRed = kMoeWarps * 2 * 32 * 4;
+  constexpr int kRefDyn = kMax - int(sizeof(MoeAct)) - kRed;
+  int nw = kMoeWarps;
+  while (nw > 1 && nw * slot > kRefDyn) nw /= 2;
+  const int act_bytes = kMoeVecTile * moe_act_bytes(p.K);
+  const bool smem_act = nw * slot + act_bytes + kRed <= kMax;
+  const int dyn = nw * slot + (smem_act ? act_bytes : 0);
+  const auto launch = [&](auto kernel) {
+    static thread_local std::vector<const void*> set;
+    if (std::find(set.begin(), set.end(), reinterpret_cast<const void*>(kernel)) == set.end()) {
+      Q27_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMax - kRed));
+      set.push_back(reinterpret_cast<const void*>(kernel));
+    }
+    const int ks = std::min(moe_ks(chunks), nw), per = nw / ks;
+    Q27_CHECK((rows / 32) % per == 0, "gg_moe_grouped_vec: rows");
+    launch_pdl(kernel, dim3(unsigned(rows / 32 / per), unsigned(max_tiles)), dim3(nw * 32), size_t(dyn), s, p);
+  };
+  if (smem_act)
+    launch(gg_moe_grouped_vec_kernel<kT, kGateUp, true>);
+  else
+    launch(gg_moe_grouped_vec_kernel<kT, kGateUp, false>);
+}
+
 }  // namespace
 
 void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_bytes, uint8_t* dst, cudaStream_t s) {
@@ -1728,6 +1866,43 @@ void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2
 
 int gg_moe_tiles(int A, int experts) { return (A + kMoeTk - 1) / kMoeTk + std::min(A, experts); }
 int gg_moe_tile_rows() { return kMoeTk; }
+int gg_moe_vec_tiles(int A, int experts) { return (A + kMoeVecTile - 1) / kMoeVecTile + std::min(A, experts); }
+int gg_moe_vec_tile_rows() { return kMoeVecTile; }
+
+void gg_moe_grouped_vec_gate_up(GgType type, int A, int experts, int I, int K, const int8_t* a, const float2* ds,
+                                const int32_t* map, const int4* tiles, const uint8_t* wg, const uint8_t* wu,
+                                int8_t* hq, float2* hds, cudaStream_t s) {
+  if (A == 0) return;
+  Q27_CHECK(I % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_grouped_vec_gate_up: I/K");
+  GgMoeParams p{};
+  p.A = A, p.K = K, p.rows = I, p.a = a, p.ds = ds, p.w0 = wg, p.w1 = wu;
+  p.ebytes = gg_tiled_bytes(type, I, K), p.hq = hq, p.hds = hds, p.tiles = tiles, p.map = map;
+  const int max_tiles = gg_moe_vec_tiles(A, experts);
+  switch (type) {
+#define Q27_GG_GVGU(T) \
+  case T: moe_launch_grouped_vec<T, true>(2 * 32 * gg_unit_bytes(T), max_tiles, I, K / kChunk, s, p); break;
+    Q27_GG_TYPES(Q27_GG_GVGU)
+#undef Q27_GG_GVGU
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gg_moe_grouped_vec_down(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds,
+                             const int4* tiles, const uint8_t* w, float* y, cudaStream_t s) {
+  if (A == 0) return;
+  Q27_CHECK(N % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_grouped_vec_down: N/K");
+  GgMoeParams p{};
+  p.A = A, p.K = K, p.rows = N, p.a = a, p.ds = ds, p.w0 = w;
+  p.ebytes = gg_tiled_bytes(type, N, K), p.y = y, p.tiles = tiles;
+  const int max_tiles = gg_moe_vec_tiles(A, experts);
+  switch (type) {
+#define Q27_GG_GVD(T) \
+  case T: moe_launch_grouped_vec<T, false>(32 * gg_unit_bytes(T), max_tiles, N, K / kChunk, s, p); break;
+    Q27_GG_TYPES(Q27_GG_GVD)
+#undef Q27_GG_GVD
+  }
+  Q27_CUDA(cudaGetLastError());
+}
 
 void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
                     const uint8_t* w, float* d, cudaStream_t s) {

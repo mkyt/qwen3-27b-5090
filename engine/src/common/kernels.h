@@ -395,6 +395,13 @@ void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a,
                     cudaStream_t s);
 void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
                  const uint8_t* w, float* y, cudaStream_t s);
+int gg_moe_vec_tiles(int A, int experts);
+int gg_moe_vec_tile_rows();
+void gg_moe_grouped_vec_gate_up(GgType type, int A, int experts, int I, int K, const int8_t* a, const float2* ds,
+                                const int32_t* map, const int4* tiles, const uint8_t* wg, const uint8_t* wu,
+                                int8_t* hq, float2* hds, cudaStream_t s);
+void gg_moe_grouped_vec_down(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds,
+                             const int4* tiles, const uint8_t* w, float* y, cudaStream_t s);
 // GGUF rows [rows][K] as in the file (src_row_bytes apart; src and out may be mapped host memory) decoded to BF16:
 // gemm_gg with K split when its grid has few CTAs (the splits from M's tile count, N and K): ws holds the splits'
 // partials (too small: no split). The result depends on M's tile count (128 rows), unlike gemm_gg's.
