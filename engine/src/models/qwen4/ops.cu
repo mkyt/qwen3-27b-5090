@@ -2621,13 +2621,13 @@ __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, co
 
 // The greedy walk (one warp): at position e the best candidate of the row of the previous choice (ties: the lower
 // index).
-__global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int32_t* out) {
+__global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int32_t* out, int nd) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK;
   const int lane = threadIdx.x;
   int prev = 0;
-  for (int e = 0; e < DF::kDraft; e++) {
+  for (int e = 0; e < nd; e++) {
     float v = lane < K ? lattice[(e * K + prev) * K + lane] : -INFINITY;
     int idx = lane;
     for (int o = 16; o > 0; o >>= 1) {
@@ -2705,11 +2705,11 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s) {
 }
 
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
-               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s) {
-  launch_pdl(df_lattice_kernel, dim3(DF::kDraft), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, anchor,
+               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd) {
+  launch_pdl(df_lattice_kernel, dim3(nd), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, anchor,
              lattice);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out);
+  launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out, nd);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -2726,7 +2726,7 @@ void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp
   for (int z = 0; z < n; z++) {
     const size_t c = size_t(z) * nd;
     launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice + size_t(z) * DF::kDraft * DF::kSelK * DF::kSelK,
-               cand_i + c * DF::kSelK, out + c);
+               cand_i + c * DF::kSelK, out + c, nd);
     Q27_CUDA(cudaGetLastError());
   }
 }

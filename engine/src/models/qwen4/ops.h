@@ -235,7 +235,7 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
 // logits (log-probs or logits: a row's constant does not change its walk), cand_i their ids, hp [7][256] the hidden
 // projection), then the walk -> out [7].
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
-               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s);
+               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd = 7);
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
                      cudaStream_t s);

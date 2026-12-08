@@ -279,8 +279,9 @@ void Qwen4Model::df_draft_body() {
 // The blocks of the lanes_ (all DFlash 2, n of them) in one pass, block z in rows 8 z ..: the anchor from lane z's
 // h_io_, the products, convolutions and the lm_head over every block's rows (the same per row as one block's), the
 // attention on lane z's ring at its position, its selector -> df_out_ + 7 z.
-void Qwen4Model::df_draft_lanes_body() {
-  constexpr int B = DF::kBlock, ND = DF::kDraft, AQ = DF::kHeads * DF::kHeadDim;
+void Qwen4Model::df_draft_lanes_body(int nd) {
+  constexpr int B = DF::kBlock, AQ = DF::kHeads * DF::kHeadDim;
+  const int ND = std::clamp(nd, 1, DF::kDraft);
   const int n = int(lanes_.size()), R = n * B;
   float* ws = lin_ws_[0];
   const size_t wsb = lin_ws_bytes_;

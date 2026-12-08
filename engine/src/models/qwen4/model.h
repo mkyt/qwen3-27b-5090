@@ -448,7 +448,7 @@ class Qwen4Model {
   void df_ctx_proj(int n);
   void df_ctx_store(int r0, int n);         // the context of n kept rows (positions *pos_d_ - n ..)
   void df_draft_body();
-  void df_draft_lanes_body();  // (lanes.cc's batched step: every lane's block)
+  void df_draft_lanes_body(int nd);  // (lanes.cc's batched step: every lane's block)
   // Vision
   struct MmSpan {
     int start, gh, gw, row;  // positions start .. start + gh * gw - 1, rows of mm_ from row (-1: none yet)

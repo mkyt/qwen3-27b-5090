@@ -122,14 +122,24 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   // drafter on its own.
   bool batch = dflash_ && spec_kind_ == kDFlash && dcap >= 1;
   each_lane([&](int, int, int) { batch = batch && pos_ + DF::kBlock <= max_tokens_ && max_tokens_ - pos_ - 1 >= 1; });
-  int r0 = 0;
+  // Batch-aware draft cap: at high concurrency, verifying 7 drafts per lane wastes MoE/LM-head work on rarely
+  // accepted tail positions. Keep full spec_dmax_ at n=1, scale down for n>=2 (QWEN4_ADAPTIVE_D=0 disables).
+  static const bool adaptive_d = [] {
+    const char* e = getenv("QWEN4_ADAPTIVE_D");
+    return !(e && atoi(e) == 0);
+  }();
+  const int lane_dmax = (adaptive_d && batch && n > 1)
+                            ? std::min(spec_dmax_, n == 2 ? 4 : n == 3 ? 3 : 2)
+                            : spec_dmax_;
+  int r0 = 0, max_d = 0;
   for (int z = 0; z < n; z++) {
     lane_bind(z);
     try {
       Lane& l = lanes_[z];
       h_io_[0] = spec_last_;  // (the anchor; the drafters set it too)
       if (batch) {
-        l.src = kDFlash, l.D = std::min({spec_dmax_, dcap, max_tokens_ - pos_ - 1});
+        l.src = kDFlash, l.D = std::min({lane_dmax, dcap, max_tokens_ - pos_ - 1});
+        max_d = std::max(max_d, l.D);
       } else {
         const int dmax = spec_dmax_;
         spec_dmax_ = std::min(spec_dmax_, dcap);
@@ -157,12 +167,13 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
     lane_bind(z);
   }
   if (!batch) return;
-  std::vector<int> key = {-2, n};  // (the pointers: the lanes' areas and slots)
+  const int nd = std::clamp(max_d, 1, DF::kDraft);
+  std::vector<int> key = {-2, n, nd};  // (the pointers: the lanes' areas, slots and draft count)
   for (const Lane& l : lanes_) key.push_back(l.area);
-  lanes_graph(key, [&] { df_draft_lanes_body(); });
+  lanes_graph(key, [&] { df_draft_lanes_body(nd); });
   each_lane([&](int z, int r, int) {
     const int D = lanes_[z].D;
-    const int32_t* d = df_out_ + size_t(z) * DF::kDraft;
+    const int32_t* d = df_out_ + size_t(z) * nd;
     Q27_CUDA(cudaMemcpyAsync(io_drafts(), d, size_t(D) * 4, cudaMemcpyDeviceToHost, s_));
     Q27_CUDA(cudaMemcpyAsync(ids_d_ + r + 1, d, size_t(D) * 4, cudaMemcpyDeviceToDevice, s_));
   });
