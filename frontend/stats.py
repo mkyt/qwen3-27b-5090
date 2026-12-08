@@ -59,6 +59,8 @@ class Nvml:
 
 def weight_group(what):
     """The part of the model a weight tensor (a reservation of the weights pool) belongs to."""
+    if what in ("main model", "routed experts", "vision tower"):  # (Qwen4 reports parts, not tensors)
+        return what
     if what.startswith("draft"):
         return "draft model"
     if "visual" in what:
@@ -190,7 +192,8 @@ class Hub:
             pools.append({"name": p["name"], "host": p["host"], "bytes": p["bytes"],
                           "parts": group_items(p["items"], key, top=8 if p["name"] == "weights" else 6)})
         with self.lock:
-            self.memory = {"pools": pools, "slots": report["slots"], "checkpoint_bytes": report["checkpoint_bytes"]}
+            self.memory = {"pools": pools, "slots": report["slots"], "checkpoint_bytes": report["checkpoint_bytes"],
+                           "kv_page_bytes": report.get("kv_page_bytes")}
 
     def set_snapshot(self, snap):
         with self.lock:
@@ -325,14 +328,32 @@ class Hub:
         d, c = snap["device"], snap["cache"]
         pools = {p["name"]: p for p in mem["pools"] if not p["host"]}
         kv = pools.get("kv", {"bytes": 0})
-        page = kv["bytes"] / (c["pool_pages"] + 1) if c["pool_pages"] else 0
+        weights = pools.get("weights", {"bytes": 0, "parts": []})
+        pages, spare, lent = c["pool_pages"], 1, 0  # (the 27B's pool keeps page 0 aside)
+        if mem.get("kv_page_bytes"):
+            # Qwen4: no page aside. With QWEN4_EXPERTS_LEND the pool is the pages mapped now (pool_pages and
+            # free_pages count those it may still grow by) and the experts lent to it left the weights.
+            pages, spare, page = c.get("pool_mapped_pages") or pages, 0, mem["kv_page_bytes"]
+            lent, staged = c.get("experts_lent_mib", 0) << 20, c.get("staging_lent_mib", 0) << 20
+            kv = dict(kv, bytes=pages * page)
+            if staged:
+                act = pools.get("activations", {"bytes": 0, "parts": []})
+                pools = dict(pools, activations=dict(act, bytes=act["bytes"] - staged, parts=[
+                    dict(p, bytes=p["bytes"] - staged) if p["name"].startswith("expert staging") else p
+                    for p in act["parts"]]))
+            if lent:
+                weights = dict(weights, bytes=weights["bytes"] - lent, parts=[
+                    dict(p, bytes=p["bytes"] - lent) if p["name"] == "routed experts" else p for p in weights["parts"]])
+            pools = dict(pools, kv=kv, weights=weights)
+        else:
+            page = kv["bytes"] / (pages + 1) if pages else 0
         parked = sum(1 for s in snap["seqs"] if s["state"] == "parked")
-        park = min(parked * c["park_pages"], c["pool_pages"])
+        park = min(parked * c["park_pages"], pages)
         ckpt = c["checkpoint_only_pages"]
-        free = c["free_pages"]
-        active = max(0, c["pool_pages"] - free - ckpt - park)
+        free = c["free_pages"] - (c["pool_pages"] - pages)
+        active = max(0, pages - free - ckpt - park)
         kv_parts = [{"name": "active sequences", "bytes": active * page}, {"name": "prefix cache only", "bytes": ckpt * page},
-                    {"name": "parked state", "bytes": park * page}, {"name": "free", "bytes": (free + 1) * page}]
+                    {"name": "parked state", "bytes": park * page}, {"name": "free", "bytes": (free + spare) * page}]
         dev_pools = sum(p["bytes"] for p in pools.values())
         runtime = max(0, d["free_at_start"] - d["free"] - dev_pools)  # CUDA graphs, libraries (since the start)
         before = d["total"] - d["free_at_start"]                       # CUDA context and other programs
@@ -348,8 +369,7 @@ class Hub:
             other = min(max(0, (self.baseline_used or 0) + change), g["used"])
             context = max(0, g["used"] - other - dev_pools - runtime)
             total, free = g["total"], max(0, g["total"] - other - dev_pools - runtime - context)
-        parts = [{"name": "weights", "bytes": pools.get("weights", {}).get("bytes", 0),
-                  "parts": pools.get("weights", {}).get("parts", [])},
+        parts = [{"name": "weights", "bytes": weights["bytes"], "parts": weights.get("parts", [])},
                  {"name": "KV cache", "bytes": kv["bytes"], "parts": kv_parts},
                  {"name": "sequence state", "bytes": pools.get("state", {}).get("bytes", 0),
                   "parts": pools.get("state", {}).get("parts", [])},
@@ -361,11 +381,15 @@ class Hub:
                  {"name": OTHER, "bytes": other},
                  {"name": "free", "bytes": free}]
         # (the state cache's slots are allocated as needed: show what is allocated)
+        # (and Qwen4's KV pages in host RAM, QJET_KV_RAM_GIB)
         host = [dict(p, bytes=c.get("slots_allocated", 0) * mem["checkpoint_bytes"], planned=p["bytes"])
-                if p["name"] == "state cache" else p for p in mem["pools"] if p["host"]]
+                if p["name"] == "state cache" else
+                dict(p, bytes=c.get("ram_pages", 0) * (mem.get("kv_page_bytes") or 0), planned=p["bytes"])
+                if p["name"] == "KV in host RAM" else p for p in mem["pools"] if p["host"]]
         return {"total": total, "engine": True, "budget": d["budget"], "free_at_start": d["free_at_start"], "parts": parts,
                 "host": host, "kv_page_tokens": 64, "kv_page_bytes": page, "slots": mem["slots"],
-                "checkpoints": c["checkpoints"], "checkpoint_bytes": mem["checkpoint_bytes"]}
+                "checkpoints": c["checkpoints"], "checkpoint_bytes": mem["checkpoint_bytes"],
+                "experts_lent": lent, "kv_grow_pages": c["pool_pages"] - pages if mem.get("kv_page_bytes") else 0}
 
     def tick(self):
         with self.lock:

@@ -73,7 +73,9 @@ void Qwen4Model::alloc_areas() {
     log("qwen4: prefix cache of %zu checkpoints of %.1f MiB (STATE_HOST_CACHE %.1f GiB)", slot_mem_.size(),
         area_bytes_ / 1048576.0, gib);
   areas_.resize(n);
+  dtag(kPoolState, "parked sequences (MAX_SEQS)");
   for (Area& a : areas_) a.dev = static_cast<char*>(dalloc(area_bytes_));
+  dtag(kPoolAct, "work buffers");
   if (n) log("qwen4: %d parking areas of %.1f MiB (MAX_SEQS %d)", n, area_bytes_ / 1048576.0, n + 1);
   if (!n) return;
   // The batched steps' per-slot buffers of the parked lanes (lanes.cc): position, page table, h_io_, the sampler's

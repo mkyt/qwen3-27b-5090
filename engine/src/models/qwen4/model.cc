@@ -116,12 +116,14 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
     const std::string d = drafts.substr(at, end - at);
     at = end + 1;
     if (d.empty()) continue;
+    dtag(kPoolWeights, "draft model");
     if (std::filesystem::exists(fs_path(d) / "config.json"))
       load_dflash(d);
     else
       load_mtp(d);
   }
   if (mtp_ || dflash_) load_draft_vocab();
+  dtag(kPoolWeights, "vision tower");
   load_vision(mf);
   alloc_buffers();
   reset();
@@ -183,6 +185,7 @@ void* Qwen4Model::dalloc(size_t bytes) {
   Q27_CUDA(cudaMalloc(&p, std::max<size_t>(bytes, 256)));
   allocs_.push_back(p);
   dev_bytes_ += std::max<size_t>(bytes, 256);
+  dmem_[dpool_][ditem_] += std::max<size_t>(bytes, 256);
   return p;
 }
 
@@ -386,12 +389,22 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
     size_t sum = 0;
     for (int i : ex_order_) sum += ex_hlen_[i];
     if (ex_stage_min_ < 0) ex_stage_min_ = std::max(64, int(8.0 * sum / ex_order_.size() / 1048576.0));
-    for (auto& b : ex_sbuf_) b = static_cast<uint8_t*>(dalloc(mx));
+    dtag(kPoolAct, "expert staging (QWEN4_EXPERTS_STAGE)");
+    if (lend_on_) {
+      const size_t half = (mx + 255) / 256 * 256;
+      ex_sva_ = std::make_unique<VmmArea>();
+      ex_sva_->reserve(2 * half, size_t(2) << 20);
+      ex_sva_->resize(2 * half);
+      ex_sbuf_[0] = ex_sva_->base(), ex_sbuf_[1] = ex_sva_->base() + half;
+    } else {
+      for (auto& b : ex_sbuf_) b = static_cast<uint8_t*>(dalloc(mx));
+    }
     ex_ptab_.assign(M::kLayers, nullptr);
     for (int i : ex_order_) {
       ex_ptab_[i] = dalloc_t<const uint8_t*>(size_t(3) * M::kExperts);
       ex_ptab_upload(i);
     }
+    dtag(kPoolWeights, "main model");
     Q27_CUDA(cudaStreamSynchronize(s_));
     Q27_CUDA(cudaStreamCreateWithFlags(&sc_, cudaStreamNonBlocking));
     for (int j = 0; j < 2; j++) {
@@ -439,6 +452,7 @@ void Qwen4Model::tile_host(const uint8_t* src, int64_t rows, int64_t cols, int64
   Q27_CUDA(cudaStreamSynchronize(s_));
   Q27_CUDA(cudaFree(tmp));
   allocs_.pop_back();
+  dev_bytes_ -= std::max<size_t>(size_t(rows * rb), 256), dmem_[dpool_][ditem_] -= std::max<size_t>(size_t(rows * rb), 256);
 }
 
 // The MTP GGUF (unsloth's mtp-*.gguf: the nextn block blk.<kLayers>; its token_embd / output are not used, the main
@@ -660,7 +674,9 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
       Q27_CUDA(cudaMalloc(&ex_scratch_, ex_scratch_bytes_));
     }
     tile_rows(f, name, rows, cols, info.row_bytes, l.type, rows, ex_scratch_);  // (synchronized)
+    dtag(kPoolWeights, "routed experts");
     uint8_t* dev = lend_on_ ? nullptr : static_cast<uint8_t*>(dalloc(size_t(E - nram) * size_t(eb)));
+    dtag(kPoolWeights, "main model");
     l.w = lend_on_ ? ex_va_->base() : dev;
     int j = 0;
     for (int e = 0; e < E; e++) {
@@ -806,6 +822,27 @@ uint8_t* Qwen4Model::ex_host_place(int i, int m) {
   return p;
 }
 
+bool Qwen4Model::ex_stage_lend() {
+  if (!ex_sva_ || ex_stage_lent_) return false;
+  Q27_CUDA(cudaDeviceSynchronize());  // (no copy into the buffers in flight)
+  const size_t b = ex_sva_->mapped_bytes();
+  ex_sva_->resize(0);
+  ex_stage_lent_ = true, ex_staged_ = -1;
+  log("qwen4: the prefill staging buffers (%.0f MiB) lent to the KV pool", b / 1048576.0);
+  return true;
+}
+
+void Qwen4Model::ex_stage_reclaim() {
+  if (!ex_stage_lent_) return;
+  const size_t want = ex_sva_->chunks() * ex_sva_->chunk();
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  if (fr < want + vram_keep_) return;
+  ex_sva_->resize(want);
+  ex_stage_lent_ = false;
+  log("qwen4: the prefill staging buffers (%.0f MiB) back from the KV pool", want / 1048576.0);
+}
+
 bool Qwen4Model::ex_lend_chunk() {
   constexpr int E = M::kExperts;
   if (!lend_on_ || ex_lent_ + kExChunk > lend_max_) return false;
@@ -905,7 +942,7 @@ bool Qwen4Model::kv_grow(bool lend) {
     size_t fr = 0, tot = 0;
     Q27_CUDA(cudaMemGetInfo(&fr, &tot));
     if (fr >= need + vram_keep_) break;
-    if (!lend || !ex_lend_chunk()) return false;
+    if (!lend || (!ex_stage_lend() && !ex_lend_chunk())) return false;
   }
   for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(to) * kv_bpp_[a]);
   for (int p = pool_pages_; p < to; p++) free_pages_.insert(free_pages_.end(), p);
@@ -940,7 +977,7 @@ void Qwen4Model::kv_compact() {
 
 void Qwen4Model::kv_shrink() {
   if (!lend_on_) return;
-  if (ex_lent_ > 0 && pool_pages_ > kv_base_pages_) kv_compact();
+  if ((ex_lent_ > 0 || ex_stage_lent_) && pool_pages_ > kv_base_pages_) kv_compact();
   bool synced = false;
   const int pool0 = pool_pages_;
   const size_t lent0 = ex_lent_;
@@ -959,6 +996,7 @@ void Qwen4Model::kv_shrink() {
   }
   while (ex_lent_ > 0 && ex_reclaim_chunk()) {
   }
+  if (!ex_lent_) ex_stage_reclaim();
   if (pool_pages_ != pool0 || ex_lent_ != lent0)
     log("qwen4: KV pool %d -> %d pages, %.2f GiB of experts lent", pool0, pool_pages_, ex_lent_ / 1073741824.0);
 }
@@ -998,9 +1036,11 @@ void Qwen4Model::load_layer(const SafeTensors& f, int i, Layer& L) {
     }
     L.router = load_router(f, {b + "ffn_gate_inp.weight", b + "ffn_gate_inp_shexp.weight"});
     if (!load_experts(f, i, L)) {
+      dtag(kPoolWeights, "routed experts");
       load_linear(f, b + "ffn_gate_exps.weight", L.gate_e);
       load_linear(f, b + "ffn_up_exps.weight", L.up_e);
       load_linear(f, b + "ffn_down_exps.weight", L.down_e);
+      dtag(kPoolWeights, "main model");
     }
     load_linear_cat(f, {b + "ffn_gate_shexp.weight", b + "ffn_up_shexp.weight"}, L.sh_gu);
     load_linear(f, b + "ffn_down_shexp.weight", L.sh_down);
@@ -1023,6 +1063,7 @@ void Qwen4Model::load_layer(const SafeTensors& f, int i, Layer& L) {
 // fails (beyond the free memory WSL2 / WDDM would move memory to system RAM without an error).
 void Qwen4Model::alloc_buffers() {
   const int C = chunk_;
+  dtag(kPoolAct, "work buffers");
   st_.resize(M::kLayers);
   int gl = 0;
   for (int i = 0; i < M::kLayers; i++)
@@ -1041,6 +1082,7 @@ void Qwen4Model::alloc_buffers() {
   // (a batched step's rows: at most kSpecMax per lane, kMaxBatchRows in all)
   vrows_ = std::min(kMaxBatchRows, int(kSpecMax) * nlanes_);
   const int GL = M::kGdnLayers, V = vrows_;
+  dtag(kPoolState, "GDN and n-gram state");
   for (int c = 0; c < 2; c++) {
     conv_all_[c] = dalloc_t<float>(GL * kConvSt);
     ssm_all_[c] = dalloc_t<float>(GL * kSsmSt);
@@ -1053,7 +1095,9 @@ void Qwen4Model::alloc_buffers() {
   vv_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads * M::kVDim);
   vg_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
   vb_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
+  dtag(kPoolAct, "draft buffers");
   if (dflash_) df_alloc();
+  dtag(kPoolAct, "work buffers");
   pos_d_ = dalloc_t<int>(1);
   zeros_ = dalloc_t<int32_t>(kMaxBatchRows);
   Q27_CUDA(cudaMemset(zeros_, 0, kMaxBatchRows * 4));
@@ -1250,6 +1294,7 @@ void Qwen4Model::alloc_context() {
     kv_bpp_.push_back(per_page);
     return kv_va_.back()->base();
   };
+  dtag(kPoolKv, "K / V and indexer keys");
   auto alloc_state = [&](State& S) {
     S.kc = static_cast<uint8_t*>(arr(bpp[0], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, true)));
     S.vc = static_cast<uint8_t*>(arr(bpp[1], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, false)));
@@ -1259,6 +1304,7 @@ void Qwen4Model::alloc_context() {
   for (int i = 0; i < M::kLayers; i++)
     if (M::is_attn(i)) alloc_state(st_[i]);
   if (mtp_) alloc_state(mtp_st_);
+  dtag(kPoolAct, "work buffers");
   sel_ws_ = static_cast<float*>(dalloc(qw4::qsa_select_ws_bytes(std::max(chunk_, vrows_), L)));
   const int tab = L / qw4::kPageTokens;
   pt_d_ = dalloc_t<int>(tab);
@@ -1641,7 +1687,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   }
   // Routed experts, many tokens: the assignments grouped by expert on the device, one grouped GEMM per projection.
   // (Experts in RAM: staged into VRAM ahead, ex_stage_issue.)
-  const int sk = ex_stage_on_ && T >= ex_stage_min_ && layer >= 0 && L.etab ? ex_k_[layer] : -1;
+  const int sk = ex_stage_on_ && !ex_stage_lent_ && T >= ex_stage_min_ && layer >= 0 && L.etab ? ex_k_[layer] : -1;
   if (sk >= 0) {
     if (ex_staged_ < sk) ex_stage_issue(sk);  // (the chunk's first such layer: not ahead)
     Q27_CUDA(cudaStreamWaitEvent(s_, ev_copied_[sk % 2], 0));

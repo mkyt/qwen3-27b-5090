@@ -67,6 +67,37 @@ def test_vram_parts_add_up_to_the_device():
     assert host["state cache"]["bytes"] == 5 * (189 << 20) and host["state cache"]["planned"] == 21 * (189 << 20)
 
 
+MiB = 1 << 20
+QWEN4_REPORT = {"pools": [
+    {"name": "weights", "host": False, "bytes": 18 * GiB, "items": [("main model", 3 * GiB), ("routed experts", 14 * GiB),
+                                                                   ("draft model", GiB)]},
+    {"name": "kv", "host": False, "bytes": 4 * GiB, "items": [("K / V and indexer keys", 4 * GiB)]},
+    {"name": "state", "host": False, "bytes": GiB, "items": [("GDN and n-gram state", GiB)]},
+    {"name": "activations", "host": False, "bytes": GiB, "items": [("work buffers", GiB)]},
+    {"name": "KV in host RAM", "host": True, "bytes": 2 * GiB, "items": [("checkpoint KV pages", 2 * GiB)]},
+], "slots": 10, "checkpoint_bytes": 100 * MiB, "kv_page_bytes": MiB}
+
+
+def test_vram_of_qwen4_with_experts_lent_to_the_kv_pool():
+    # 4096 pages at the start; 4608 mapped now (512 MiB lent by the experts), 6000 it may grow to.
+    h = hub()
+    h.set_memory(QWEN4_REPORT)
+    h.baseline_used = 0
+    snap = snapshot(1.0, [])
+    snap["cache"].update(pool_pages=6000, free_pages=1392 + 100, checkpoint_only_pages=1000, park_pages=0,
+                         pool_mapped_pages=4608, experts_lent_mib=512, ram_pages=300)
+    h.set_snapshot(snap)
+    v = h.vram()
+    parts = {p["name"]: p for p in v["parts"]}
+    assert parts["KV cache"]["bytes"] == 4608 * MiB and parts["weights"]["bytes"] == 18 * GiB - 512 * MiB
+    w = {p["name"]: p["bytes"] for p in parts["weights"]["parts"]}
+    assert w["routed experts"] == 14 * GiB - 512 * MiB and w["main model"] == 3 * GiB
+    kv = {p["name"]: p["bytes"] for p in parts["KV cache"]["parts"]}
+    assert kv["free"] == 100 * MiB and kv["prefix cache only"] == 1000 * MiB and kv["active sequences"] == 3508 * MiB
+    assert v["experts_lent"] == 512 * MiB and v["kv_grow_pages"] == 1392 and v["kv_page_bytes"] == MiB
+    assert {h["name"]: h["bytes"] for h in v["host"]}["KV in host RAM"] == 300 * MiB
+
+
 def test_vram_without_an_engine_is_what_nvml_sees():
     h = hub()
     assert h.vram() is None  # (no NVML)

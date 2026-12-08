@@ -444,7 +444,9 @@ function drawVram() {
   const tokPerByte = v.kv_page_bytes ? v.kv_page_tokens / v.kv_page_bytes : 0;
   const kvParts = kv.parts.map((p) => ({ ...p, extra: [`${fmtTok(p.bytes * tokPerByte)} tokens`] }));
   stackBar($("kv-bar"), $("kv-legend"), kvParts, kv.bytes, (p) => KV_COLORS[p.name] || "--track", "KV");
-  $("kv-sum").textContent = `${fmtGiB(kv.bytes)} · ${fmtTok(kv.bytes * tokPerByte)} tokens · ${v.checkpoints} of ${v.slots} state checkpoints`;
+  $("kv-sum").textContent = `${fmtGiB(kv.bytes)} · ${fmtTok(kv.bytes * tokPerByte)} tokens · ${v.checkpoints} of ${v.slots} state checkpoints`
+    + (v.experts_lent ? ` · ${fmtGiB(v.experts_lent)} lent by the experts` : "")
+    + (v.kv_grow_pages ? ` · may grow by ${fmtTok(v.kv_grow_pages * v.kv_page_tokens)} tokens` : "");
   const w = v.parts.find((p) => p.name === "weights");
   stackBar($("w-bar"), $("w-legend"), w.parts, w.bytes, (p, i) => SEQ6[Math.min(i, 6)], "weights");
   $("w-sum").textContent = fmtGiB(w.bytes);

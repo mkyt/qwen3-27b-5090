@@ -605,12 +605,13 @@ class Engine:
         self._check(lib().q27_cache_stats(self.h, out), "q27_cache_stats")
         keys = ("lookups", "hits", "prompt_tokens", "cached_tokens", "saved", "evicted", "checkpoints", "free_pages",
                 "checkpoint_only_pages", "pool_pages", "park_pages", "slots_allocated", "ram_pages", "moved_to_ram",
-                "back_from_ram", "pool_mapped_pages", "experts_lent_mib")
+                "back_from_ram", "pool_mapped_pages", "experts_lent_mib", "staging_lent_mib")
         return dict(zip(keys, out))
 
     def memory_report(self):
         """The memory pools: {"pools": [{"name", "host", "bytes", "items": [(what, bytes)]}], "slots": state cache
-        slots, "checkpoint_bytes": bytes of one}. Fixed once the engine is created."""
+        slots, "checkpoint_bytes": bytes of one, "kv_page_bytes" (Qwen4)}. Fixed once the engine is created (with
+        QWEN4_EXPERTS_LEND, cache_stats' pool_mapped_pages and experts_lent_mib give the KV pool and experts now)."""
         cap = 1 << 20
         while True:
             buf = ctypes.create_string_buffer(cap)
@@ -630,6 +631,8 @@ class Engine:
                 pools[f[1]]["items"].append((f[2], int(f[3])))
             elif f[0] == "slots":
                 out["slots"], out["checkpoint_bytes"] = int(f[1]), int(f[2])
+            elif f[0] == "kvpage":  # (Qwen4: one KV page's bytes)
+                out["kv_page_bytes"] = int(f[1])
         return out
 
     def device_memory(self):

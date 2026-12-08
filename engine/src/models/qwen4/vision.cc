@@ -34,7 +34,9 @@ void Qwen4Model::load_vision(const std::string& model_gguf) {
   // chunk's embedding rows and the M-RoPE positions.
   const int max_patches = image_max_pixels_ / (vdims::kPatchPixels * vdims::kPatchPixels);
   vis_ws_bytes_ = vision_ws_bytes(max_patches, mode);
+  dtag(kPoolAct, "vision work area");
   vis_ws_ = dalloc(vis_ws_bytes_);
+  dtag(kPoolAct, "work buffers");
   void* p = nullptr;
   Q27_CUDA(cudaHostAlloc(&p, size_t(image_tokens_) * M::kHidden * 2, cudaHostAllocMapped | cudaHostAllocPortable));
   host_allocs_.push_back(p);

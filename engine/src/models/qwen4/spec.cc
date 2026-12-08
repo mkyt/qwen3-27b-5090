@@ -298,37 +298,49 @@ void Qwen4Model::cache_stats(int64_t* out) const {
   // lookups, hits, prompt tokens, cached tokens, saved, evicted, checkpoints, free KV pages, pages only checkpoints
   // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page); then
   // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, checkpoints moved there, brought back; then (QWEN4_EXPERTS_LEND)
-  // the pages the pool has now and the MiB of experts lent to it. With lending the pool's pages and the free ones
-  // count the pages it can still grow by.
+  // the pages the pool has now, the MiB of experts and of prefill staging buffers lent to it. With lending the pool's
+  // pages and the free ones count the pages it can still grow by.
   const int64_t grow = lend_on_ ? kv_cap_pages_ - pool_pages_ : 0;
-  const int64_t v[17] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
+  const int64_t v[18] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
                          cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()) + grow, ckpt_pages(),
                          pool_pages_ + grow, 0,
                          int64_t(std::count_if(slot_mem_.begin(), slot_mem_.end(), [](char* m) { return m != nullptr; })),
                          int64_t(kvh_chunks_.size()) * kKvhChunk - int64_t(kvh_free_.size()), kvh_moved_, kvh_back_,
-                         pool_pages_, int64_t(ex_lent_ >> 20)};
+                         pool_pages_, int64_t(ex_lent_ >> 20),
+                         ex_stage_lent_ ? int64_t((ex_sva_->chunks() * ex_sva_->chunk()) >> 20) : 0};
   memcpy(out, v, sizeof v);
 }
 
 std::string Qwen4Model::memory_report() const {
-  char buf[256];
-  const size_t vmm = vmm_bytes();
-  snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_ + vmm,
-           dev_bytes_);
-  std::string r = buf;
-  if (vmm) {
-    snprintf(buf, sizeof buf, "item\tdevice\texperts and KV pool lending VRAM (QWEN4_EXPERTS_LEND, now)\t%zu\n", vmm);
-    r += buf;
-  }
-  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\t%s\t%zu\n", table_bytes_ + ex_host_bytes_,
-           ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_);
-  r += buf;
-  if (ex_host_bytes_) {
-    snprintf(buf, sizeof buf, "item\thost\texperts in host RAM (QWEN4_EXPERTS_RAM_GIB, pinned)\t%zu\n", ex_host_bytes_);
-    r += buf;
-  }
-  snprintf(buf, sizeof buf, "slots\t%zu\t%zu\n", slot_mem_.size(), area_bytes_);
-  return r + buf;
+  // The pools as the 27B reports them (weights, kv, state, activations on the device; host pools), so the stats UI
+  // breaks the KV pool down the same way. With QWEN4_EXPERTS_LEND the routed experts are those in VRAM with nothing
+  // lent and the KV pool the chunks mapped now (the stats UI follows both with cache_stats' pool_mapped_pages and
+  // experts_lent_mib); "kvpage" is one KV page's bytes.
+  std::vector<std::map<std::string, size_t>> dev(dmem_, dmem_ + kPools);
+  if (ex_va_) dev[kPoolWeights]["routed experts"] += ex_va_->mapped_bytes() + ex_lent_;
+  size_t kv = 0;
+  for (const auto& a : kv_va_) kv += a->mapped_bytes();
+  if (kv) dev[kPoolKv]["K / V and indexer keys"] += kv;
+  if (ex_sva_) dev[kPoolAct]["expert staging (QWEN4_EXPERTS_STAGE)"] += ex_sva_->chunks() * ex_sva_->chunk();
+  static const char* kNames[kPools] = {"weights", "kv", "state", "activations"};
+  std::string r;
+  auto pool = [&](const char* name, bool host, const std::vector<std::pair<std::string, size_t>>& items) {
+    size_t sum = 0;
+    for (const auto& it : items) sum += it.second;
+    r += std::string("pool\t") + name + "\t" + (host ? "1" : "0") + "\t" + std::to_string(sum) + "\n";
+    for (const auto& [what, bytes] : items)
+      if (bytes) r += std::string("item\t") + name + "\t" + what + "\t" + std::to_string(bytes) + "\n";
+  };
+  for (int p = 0; p < kPools; p++) pool(kNames[p], false, {dev[p].begin(), dev[p].end()});
+  size_t hextra = ex_hextra_.size() * kExChunk;
+  pool("host weights", true,
+       {{ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_},
+        {"experts in host RAM (pinned)", ex_host_bytes_ + hextra}});
+  pool("state cache", true, {{"prefix cache checkpoints (STATE_HOST_CACHE)", slot_mem_.size() * area_bytes_}});
+  if (kvh_budget_) pool("KV in host RAM", true, {{"checkpoint KV pages (QJET_KV_RAM_GIB)", kvh_budget_}});
+  r += "slots\t" + std::to_string(slot_mem_.size()) + "\t" + std::to_string(area_bytes_) + "\n";
+  r += "kvpage\t" + std::to_string(kvh_page_bytes_) + "\n";
+  return r;
 }
 
 void Qwen4Model::device_memory(int64_t* out) const {
@@ -338,7 +350,7 @@ void Qwen4Model::device_memory(int64_t* out) const {
 }
 
 size_t Qwen4Model::vmm_bytes() const {
-  size_t b = ex_va_ ? ex_va_->mapped_bytes() : 0;
+  size_t b = (ex_va_ ? ex_va_->mapped_bytes() : 0) + (ex_sva_ ? ex_sva_->mapped_bytes() : 0);
   for (const auto& a : kv_va_) b += a->mapped_bytes();
   return b;
 }

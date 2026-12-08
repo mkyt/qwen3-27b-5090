@@ -297,13 +297,20 @@ class Qwen4Model {
   int64_t kv_grows_ = 0, kv_shrinks_ = 0, ex_lends_ = 0, ex_reclaims_ = 0;
   float ex_key(int id) const;  // how much expert id is used: the adaptive score, then the calibration
   // A page freed or added (false: none): a checkpoint to RAM, the pool grown into free VRAM, a checkpoint dropped,
-  // the pool grown with VRAM from the experts (lent for the sequences only, not to keep the prefix cache).
+  // the pool grown with VRAM from the staging buffers, then from the experts (lent for the sequences only, not to
+  // keep the prefix cache).
   bool kv_more();
   bool kv_grow(bool lend);
   void kv_compact();  // pages only checkpoints hold, above the starting pool, moved down into free ones
   void kv_shrink();
   bool ex_lend_chunk();
   bool ex_reclaim_chunk();
+  // The prefill staging buffers (QWEN4_EXPERTS_STAGE) in a VMM area of their own: the pool takes them before any
+  // expert (prefill then reads the experts in RAM over PCIe) and gives them back after the last expert came back.
+  std::unique_ptr<VmmArea> ex_sva_;
+  bool ex_stage_lent_ = false;
+  bool ex_stage_lend();
+  void ex_stage_reclaim();
   uint8_t* ex_host_place(int layer, int m);  // pinned host memory for matrix m of one of layer's experts
   void ex_tab_upload(int layer);             // ex_tab_h_'s row -> the layer's tables (synchronized)
   size_t vmm_bytes() const;                  // device memory mapped for lending now
@@ -563,6 +570,12 @@ class Qwen4Model {
   void join();
   std::vector<void*> allocs_;
   size_t dev_bytes_ = 0, table_bytes_ = 0, free_at_start_ = 0;  // (memory_report, device_memory)
+  // (memory_report) dalloc's bytes by pool (kPoolWeights..) and item; dtag() names what the next dalloc's are for
+  enum { kPoolWeights, kPoolKv, kPoolState, kPoolAct, kPools };
+  int dpool_ = kPoolWeights;
+  const char* ditem_ = "main model";
+  std::map<std::string, size_t> dmem_[kPools];
+  void dtag(int pool, const char* item) { dpool_ = pool, ditem_ = item; }
   int64_t cache_stats_[6] = {};  // prefix_begin: lookups, hits, prompt tokens, tokens reused; checkpoints saved, evicted
   std::vector<Layer> layers_;
   std::vector<State> st_;
