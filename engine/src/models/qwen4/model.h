@@ -300,7 +300,7 @@ class Qwen4Model {
     }
   }
   void lanes_draft(const int32_t* lanes, int n);
-  void lanes_verify_body(int R);
+  void lanes_verify_body(int R, int topk_mode);
   void lanes_graph(const std::vector<int>& key, const std::function<void()>& body);
   void lane_commit_body(int n);
   void verify_launch(const int32_t* ids, int k, int topk, int src, int sk = 0);  // up to the copy into io_ti / io_tl
@@ -444,7 +444,9 @@ class Qwen4Model {
   std::map<int64_t, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0)
   void df_alloc();
   void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
-  void df_ctx(int n);         // the context of n kept rows (positions *pos_d_ - n ..)
+  void df_ctx(int n);
+  void df_ctx_proj(int n);
+  void df_ctx_store(int r0, int n);         // the context of n kept rows (positions *pos_d_ - n ..)
   void df_draft_body();
   void df_draft_lanes_body();  // (lanes.cc's batched step: every lane's block)
   // Vision
