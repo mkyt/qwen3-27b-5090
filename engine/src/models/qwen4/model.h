@@ -446,6 +446,7 @@ class Qwen4Model {
   void lanes_unstage();
   std::vector<int*> lane_pt_d_, lane_pt_h_, lane_io_;  // per slot: page table (device, pinned), h_io_ (pinned)
   int32_t* lane_out_d_ = nullptr;   // [kMaxLanes][1 + kSpecMax]: the sampler's results
+  int32_t* lane_out_h_ = nullptr;   // pinned [kMaxLanes][1 + kSpecMax]: batched sampled accept results
   Logprobs *lane_lp_d_ = nullptr, *lane_lp_h_ = nullptr;
   int32_t* lane_top_h_ = nullptr;  // pinned [kMaxBatchRows]: every row's greedy token
   std::map<std::vector<int>, cudaGraphExec_t> lgraphs_;  // batched verify graphs by the lanes' layout

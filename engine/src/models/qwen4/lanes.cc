@@ -238,7 +238,7 @@ void Qwen4Model::lanes_verify_body(int R, int topk_mode) {
   mm(lm_head_, R, logits_);
   if (dflash_) df_ctx_proj(R);
   if (topk_mode < 0) {
-    logsoftmax_topk(logits_, R, M::kVocab, 1, top_i_, top_l_, s_);
+    qw4::argmax_rows(logits_, R, M::kVocab, top_i_, lin_ws_[0], s_);
     Q27_CUDA(cudaMemcpyAsync(lane_top_h_, top_i_, size_t(R) * 4, cudaMemcpyDeviceToHost, s_));
   } else if (topk_mode > 0) {
     topk_rows(logits_, R, M::kVocab, topk_mode, top_l_, top_i_, s_);
@@ -316,35 +316,58 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     throw;
   }
   lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
-  // The sampled lanes' accept (eager, on their logits rows, mask slots and drafts).
-  for (int z = 0; z < n; z++) {
-    lane_bind(z);
-    const Lane& l = lanes_[z];
-    if (smp_dev()) {
-      if (topk_mode > 0) {
-        qw4::spec_chain_accept(top_l_ + size_t(l.r0) * topk_mode, top_i_ + size_t(l.r0) * topk_mode, topk_mode,
-                               topk_mode, ids_d_ + l.r0 + 1, l.D, spec_temp_, spec_topp_, spec_minp_, spec_seed_,
-                               spec_ctr_++, spec_out_d_, s_);
-        Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(l.D + 2) * 4, cudaMemcpyDeviceToHost, s_));
-      } else {
+  // The sampled lanes' accept (batched when topk_mode > 0, else eager per lane).
+  if (topk_mode > 0) {
+    qw4::AcceptLanes al{};
+    al.n = n;
+    for (int z = 0; z < n; z++) {
+      lane_bind(z);
+      const Lane& l = lanes_[z];
+      al.r0[z] = l.r0;
+      al.D[z] = l.D;
+      al.temp[z] = spec_temp_;
+      al.topp[z] = spec_topp_;
+      al.minp[z] = spec_minp_;
+      al.seed[z] = spec_seed_;
+      al.step[z] = spec_ctr_++;
+      lane_bind(z);
+    }
+    constexpr int kOutStride = 1 + kSpecMax;
+    qw4::spec_chain_accept_lanes(top_l_, top_i_, topk_mode, topk_mode, ids_d_, al, lane_out_d_, kOutStride, s_);
+    Q27_CUDA(cudaMemcpyAsync(lane_out_h_, lane_out_d_, size_t(n) * kOutStride * 4, cudaMemcpyDeviceToHost, s_));
+  } else {
+    for (int z = 0; z < n; z++) {
+      lane_bind(z);
+      const Lane& l = lanes_[z];
+      if (smp_dev()) {
         lrow_ = l.r0, lmask_ = kLaneSlot * z;
         sample_launch(l.k, ids_d_ + l.r0 + 1, l.D, pos_ + 1);
         lrow_ = 0, lmask_ = 0;
       }
+      lane_bind(z);
     }
-    lane_bind(z);
   }
   Q27_CUDA(cudaStreamSynchronize(s_));
   lanes_unstage();
+  qw4::CommitSsmLanes cssm{};
+  qw4::CommitConvLanes cconv{};
+  qw4::CommitPleLanes cple{};
+  qw4::CommitDfLanes cdf{};
+  cssm.n = cconv.n = cple.n = cdf.n = n;
+  if (dflash_) {
+    for (int l = 0; l < DF::kLayers; l++) cdf.k_norm[l] = df_l_[l].k_norm;
+  }
+  int max_m = 0;
   for (int z = 0; z < n; z++) {
     lane_bind(z);
     const Lane& l = lanes_[z];
     int32_t* o = out + kLaneSlot * z;
     int m = 0;
     if (smp_dev()) {
-      m = io_ti()[0];
+      const int32_t* ti = topk_mode > 0 ? (lane_out_h_ + size_t(z) * (1 + kSpecMax)) : io_ti();
+      m = ti[0];
       Q27_CHECK(m >= 1 && m <= l.D + 1, "spec_step_lanes: bad accept result");
-      memcpy(o, io_ti() + 1, size_t(m) * 4);
+      memcpy(o, ti + 1, size_t(m) * 4);
     } else {
       const int32_t *res = lane_top_h_ + l.r0, *dr = io_drafts();
       int na = 0;
@@ -364,13 +387,26 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     // the commit of the block's first m tokens (the anchor, then the drafts)
     hist_.push_back(spec_last_);
     hist_.insert(hist_.end(), io_drafts(), io_drafts() + m - 1);
-    *io_cpos() = pos_ + m;
-    lrow_ = l.r0;
-    graph_run(cgraphs_, ((int64_t(l.r0) * 17 + m) * 2 + par_) * 2 + (mtp_keep_ ? 1 : 0) + (int64_t(1) << 32),
-              [&] { lane_commit_body(m); });
-    lrow_ = 0;
+    const int pos0 = pos_;
+    const int pos_new = pos_ + m;
+    cssm.r0[z] = cconv.r0[z] = cple.r0[z] = cdf.r0[z] = l.r0;
+    cssm.m[z] = cconv.m[z] = cple.m[z] = cdf.m[z] = m;
+    cssm.ssm[z] = ssm_all_[par_];
+    cconv.conv[z] = conv_all_[par_];
+    cple.pos_new[z] = pos_new;
+    cple.pos_d[z] = pos_d_;
+    cple.prev[z] = ple_prev_[par_];
+    cple.hist[z] = ple_hist_[par_];
+    cdf.pos0[z] = pos0;
+    if (dflash_) {
+      cdf.rk[z] = df_ring_k_;
+      cdf.rv[z] = df_ring_v_;
+    }
+    max_m = std::max(max_m, m);
+    if (mtp_ && mtp_keep_ && m > 1)
+      Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + l.r0 + 1, size_t(m - 1) * 4, cudaMemcpyDeviceToDevice, s_));
     if (mtp_ && mtp_keep_) mtp_cell_ = pos_, mtp_rows_ = m;
-    pos_ += m;
+    pos_ = pos_new;
     sample_read(m);
     last_block_ = l.k;
     spec_last_ = o[m - 1];
@@ -379,6 +415,13 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     counts[z] = m;
     lane_bind(z);
   }
+  // Batched commit across all n lanes: launch small s2_ kernels first so they overlap the start of SSM replay on s_.
+  fork();
+  qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, s2_);
+  qw4::ple_commit_lanes(ids_d_, pkey_, cple, s2_);
+  if (dflash_) qw4::df_ctx_store_lanes(df_kv_, max_m, cdf, s2_);
+  qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s_);
+  join();
   lane_last_ = lanes_;
   lanes_.clear();
   ex_adapt();

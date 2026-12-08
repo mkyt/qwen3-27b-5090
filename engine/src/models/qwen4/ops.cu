@@ -279,14 +279,19 @@ void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K,
     for (int t0 = 0; t0 < T;) {
       const float* xt = x + t0 * ldx;
       float* yt = y + int64_t(t0) * N;
-      const int n = gemv && T - t0 >= 32 ? 32 : gemv && T - t0 >= 16 ? 16 : std::min(kGemvMax, T - t0);
+      const int n = gemv && T - t0 >= 32 ? 32
+                  : gemv && T - t0 == 24 ? 24
+                  : gemv && T - t0 >= 16 ? 16
+                                         : std::min(kGemvMax, T - t0);
       switch (n) {
-#define Q4_GEMV(TT)                                                                                          \
+#define Q4_GEMV(TT, KO)                                                                                      \
   case TT: {                                                                                                 \
-    constexpr int kO = TT <= 2 ? 1 : kGemvOuts;                                                            \
-    launch_pdl(gemv_kernel<W, TT, kO>, dim3((N + kO - 1) / kO), dim3(128), 0, s, xt, ldx, w, N, K, yt);       \
+    constexpr int kO = KO;                                                                                   \
+    launch_pdl(gemv_kernel<W, TT, kO>, dim3((N + kO - 1) / kO), dim3(128), 0, s, xt, ldx, w, N, K, yt);      \
   } break;
-        Q4_GEMV(1) Q4_GEMV(2) Q4_GEMV(3) Q4_GEMV(4) Q4_GEMV(5) Q4_GEMV(6) Q4_GEMV(7) Q4_GEMV(8) Q4_GEMV(16) Q4_GEMV(32)
+        Q4_GEMV(1, 1) Q4_GEMV(2, 1) Q4_GEMV(3, kGemvOuts) Q4_GEMV(4, kGemvOuts) Q4_GEMV(5, kGemvOuts)
+        Q4_GEMV(6, kGemvOuts) Q4_GEMV(7, kGemvOuts) Q4_GEMV(8, kGemvOuts) Q4_GEMV(16, kGemvOuts)
+        Q4_GEMV(24, 2) Q4_GEMV(32, kGemvOuts)
 #undef Q4_GEMV
       }
       Q27_CUDA(cudaGetLastError());
@@ -2844,22 +2849,269 @@ void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, co
   Q27_CUDA(cudaGetLastError());
 }
 
+// Batched lattice across n lanes: blockIdx.x = e (0..nd-1), blockIdx.y = z (0..n-1).
+__global__ void __launch_bounds__(256) df_lattice_lanes_kernel(const float* cand_v, const int32_t* cand_i,
+                                                               const float* hp, const bf16* pred_cb,
+                                                               const bf16* succ_cb, const int32_t* ids, int B, int nd,
+                                                               float* lattice) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int K = DF::kSelK, R = DF::kSelRank;
+  __shared__ float s_succ[K][R], s_pred[K][R];
+  const int e = blockIdx.x, z = blockIdx.y, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const size_t c0 = size_t(z) * nd;
+  const float* cv = cand_v + c0 * K;
+  const int32_t* ci = cand_i + c0 * K;
+  const float* h = hp + c0 * R;
+  const int32_t* anchor = ids + size_t(z) * B;
+  float* lat = lattice + size_t(z) * DF::kDraft * K * K;
+  const int np = e == 0 ? 1 : K;
+  const float hpv = h[e * R + tid];
+  for (int i = tid; i < K * R / 8; i += blockDim.x) {
+    const int c = i / (R / 8), r8 = (i % (R / 8)) * 8;
+    bf16x8(succ_cb + int64_t(ci[e * K + c]) * R + r8, &s_succ[c][r8]);
+    if (c < np) bf16x8(pred_cb + int64_t(e == 0 ? *anchor : ci[(e - 1) * K + c]) * R + r8, &s_pred[c][r8]);
+  }
+  __syncthreads();
+  for (int p = 0; p < np; p++) s_pred[p][tid] *= hpv;
+  __syncthreads();
+  for (int pc = warp; pc < np * K; pc += blockDim.x / 32) {
+    const int p = pc / K, c = pc % K;
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < R / 32; j++) acc += s_pred[p][lane + 32 * j] * s_succ[c][lane + 32 * j];
+    acc = warp_sum(acc);
+    if (lane == 0) lat[(e * K + p) * K + c] = cv[e * K + c] + acc;
+  }
+}
+
+__global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i, int32_t* out, int nd) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int K = DF::kSelK;
+  const int z = blockIdx.x, lane = threadIdx.x;
+  const size_t c0 = size_t(z) * nd;
+  const float* lat = lattice + size_t(z) * DF::kDraft * K * K;
+  const int32_t* ci = cand_i + c0 * K;
+  int32_t* o = out + c0;
+  int prev = 0;
+  for (int e = 0; e < nd; e++) {
+    float v = lane < K ? lat[(e * K + prev) * K + lane] : -INFINITY;
+    int idx = lane;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+      const int oi = __shfl_xor_sync(0xffffffffu, idx, off);
+      if (ov > v || (ov == v && oi < idx)) v = ov, idx = oi;
+    }
+    prev = idx;
+    if (lane == 0) o[e] = ci[e * K + prev];
+  }
+}
+
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
                      cudaStream_t s) {
-  for (int z = 0; z < n; z++) {
-    const size_t c = size_t(z) * nd;
-    launch_pdl(df_lattice_kernel, dim3(nd), dim3(256), 0, s, cand_v + c * DF::kSelK, cand_i + c * DF::kSelK,
-               hp + c * DF::kSelRank, pred_cb, succ_cb, ids + z * B,
-               lattice + size_t(z) * DF::kDraft * DF::kSelK * DF::kSelK);
-    Q27_CUDA(cudaGetLastError());
+  if (n <= 0 || nd <= 0) return;
+  launch_pdl(df_lattice_lanes_kernel, dim3(nd, n), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, ids, B, nd,
+             lattice);
+  Q27_CUDA(cudaGetLastError());
+  launch_pdl(df_walk_lanes_kernel, dim3(n), dim3(32), 0, s, lattice, cand_i, out, nd);
+  Q27_CUDA(cudaGetLastError());
+}
+
+namespace {
+constexpr int kArgmaxSplits = 16;
+
+__global__ void __launch_bounds__(256) argmax_stage1_kernel(const float* logits, int V, float* pv, int32_t* pi) {
+  pdl_trigger();
+  pdl_wait();
+  const int sp = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+  const float* x = logits + int64_t(row) * V;
+  const int v4 = V / 4;
+  const int per = (v4 + kArgmaxSplits - 1) / kArgmaxSplits;
+  const int c0 = sp * per, c1 = min(v4, c0 + per);
+  float bv = -INFINITY;
+  int bi = INT_MAX;
+  const float4* x4 = reinterpret_cast<const float4*>(x);
+  for (int i = c0 + tid; i < c1; i += 256) {
+    const float4 v = __ldg(x4 + i);
+    const int base = i * 4;
+    if (v.x > bv || (v.x == bv && base < bi)) bv = v.x, bi = base;
+    if (v.y > bv || (v.y == bv && base + 1 < bi)) bv = v.y, bi = base + 1;
+    if (v.z > bv || (v.z == bv && base + 2 < bi)) bv = v.z, bi = base + 2;
+    if (v.w > bv || (v.w == bv && base + 3 < bi)) bv = v.w, bi = base + 3;
   }
-  for (int z = 0; z < n; z++) {
-    const size_t c = size_t(z) * nd;
-    launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice + size_t(z) * DF::kDraft * DF::kSelK * DF::kSelK,
-               cand_i + c * DF::kSelK, out + c, nd);
-    Q27_CUDA(cudaGetLastError());
+  if (sp == kArgmaxSplits - 1) {
+    for (int i = v4 * 4 + tid; i < V; i += 256) {
+      const float v = x[i];
+      if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
+    }
   }
+  // Warp reduce
+  const int warp = tid / 32, lane = tid % 32;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if (lane == 0) sv[warp] = bv, si[warp] = bi;
+  __syncthreads();
+  if (warp == 0) {
+    bv = lane < 8 ? sv[lane] : -INFINITY;
+    bi = lane < 8 ? si[lane] : INT_MAX;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    }
+    if (lane == 0) {
+      pv[row * kArgmaxSplits + sp] = bv;
+      pi[row * kArgmaxSplits + sp] = bi;
+    }
+  }
+}
+
+__global__ void argmax_stage2_kernel(const float* pv, const int32_t* pi, int32_t* out_i) {
+  pdl_trigger();
+  pdl_wait();
+  const int row = blockIdx.x, lane = threadIdx.x;
+  float bv = lane < kArgmaxSplits ? pv[row * kArgmaxSplits + lane] : -INFINITY;
+  int bi = lane < kArgmaxSplits ? pi[row * kArgmaxSplits + lane] : INT_MAX;
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+  }
+  if (lane == 0) out_i[row] = bi;
+}
+}  // namespace
+
+__global__ void gdn_conv_commit_lanes_kernel(const float* raw, int rs, CommitConvLanes L) {
+  pdl_trigger();
+  pdl_wait();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= M::kConvDim) return;
+  constexpr int H = M::kConvK - 1;
+  const int64_t layer = blockIdx.y;
+  const int z = blockIdx.z;
+  const int n = L.m[z];
+  float* st = L.conv[z] + (layer * M::kConvDim + c) * H;
+  const float* r = raw + (layer * rs + L.r0[z]) * M::kConvDim + c;
+  for (int i = 0; i < H; i++) {
+    const int j = n + i;
+    st[i] = j < H ? st[j] : r[int64_t(j - H) * M::kConvDim];
+  }
+}
+
+__global__ void ple_prev_pos_lanes_kernel(const int32_t* ids, CommitPleLanes L) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = threadIdx.x;
+  if (z >= L.n) return;
+  *L.pos_d[z] = L.pos_new[z];
+  const int n = L.m[z];
+  int32_t* prev = L.prev[z];
+  if (n > 0) {
+    const int32_t* row = ids + L.r0[z];
+    const int32_t a = n >= 2 ? row[n - 2] : prev[1], b = row[n - 1];
+    prev[0] = a, prev[1] = b;
+  }
+}
+
+__global__ void ple_hist_lanes_kernel(const float* normed, CommitPleLanes L) {
+  pdl_trigger();
+  pdl_wait();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= kHD) return;
+  const int z = blockIdx.y;
+  const int n = L.m[z];
+  float* hc = L.hist[z] + int64_t(c) * M::kPleHist;
+  const float* nr = normed + int64_t(L.r0[z]) * kHD + c;
+  for (int i = 0; i < M::kPleHist; i++) {
+    const int j = n + i;
+    hc[i] = j < M::kPleHist ? hc[j] : nr[int64_t(j - M::kPleHist) * kHD];
+  }
+}
+
+__global__ void __launch_bounds__(DF::kHeadDim) df_ctx_store_lanes_kernel(const float* df_kv, CommitDfLanes L) {
+  pdl_trigger();
+  __shared__ float xs[DF::kHeadDim];
+  const int t = blockIdx.x, lh = blockIdx.y, z = blockIdx.z, d = threadIdx.x;
+  pdl_wait();
+  if (t >= L.m[z]) return;
+  const int l = lh / DF::kKvHeads, h = lh % DF::kKvHeads;
+  const int pos = L.pos0[z] + t;
+  constexpr int KV = DF::kLayers * DF::kKv;
+  const float* row = df_kv + int64_t(L.r0[z] + t) * KV + l * DF::kKv;
+  const float k = df_norm_rope(row[h * DF::kHeadDim + d], L.k_norm[l], pos, xs);
+  const int64_t c = (int64_t(pos % DF::kRing) * DF::kKvHeads + h) * DF::kHeadDim + d;
+  const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
+  L.rk[z][l * ring + c] = k;
+  L.rv[z][l * ring + c] = row[DF::kKvHeads * DF::kHeadDim + h * DF::kHeadDim + d];
+}
+
+__global__ void ple_out_lanes_kernel(float* h, const float* gated, const float* normed, PleLanes L, const float* w) {
+  pdl_trigger();
+  pdl_wait();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= kHD) return;
+  const int t = blockIdx.y, z = blockIdx.z;
+  if (t >= L.k[z]) return;
+  const int r0 = L.r0[z];
+  const float* hist = L.hist[z];
+  float acc = 0.f;
+#pragma unroll
+  for (int k = 0; k < M::kPleConvK; k++) {
+    const int j = t - (M::kPleConvK - 1 - k) * M::kPleNgram;
+    const float x = j >= 0 ? normed[int64_t(r0 + j) * kHD + c] : hist[int64_t(c) * M::kPleHist + M::kPleHist + j];
+    acc += w[c * M::kPleConvK + k] * x;
+  }
+  const int64_t idx = int64_t(r0 + t) * kHD + c;
+  h[idx] += gated[idx] + siluf(acc);
+}
+
+void ple_out_lanes(float* h, const float* gated, const float* normed, const PleLanes& L, const float* w, int max_k,
+                   cudaStream_t s) {
+  if (L.n == 0 || max_k <= 0) return;
+  launch_pdl(ple_out_lanes_kernel, dim3(blocks(kHD, 256), max_k, L.n), dim3(256), 0, s, h, gated, normed, L, w);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gdn_conv_commit_lanes(const float* raw, int rs, int layers, const CommitConvLanes& L, cudaStream_t s) {
+  if (L.n == 0 || layers == 0) return;
+  launch_pdl(gdn_conv_commit_lanes_kernel, dim3(blocks(M::kConvDim, 256), layers, L.n), dim3(256), 0, s, raw, rs, L);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLanes& L, cudaStream_t s) {
+  if (L.n == 0) return;
+  launch_pdl(ple_prev_pos_lanes_kernel, dim3(1), dim3(L.n), 0, s, ids, L);
+  Q27_CUDA(cudaGetLastError());
+  launch_pdl(ple_hist_lanes_kernel, dim3(blocks(kHD, 256), L.n), dim3(256), 0, s, normed, L);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s) {
+  if (L.n == 0 || max_m <= 0) return;
+  launch_pdl(df_ctx_store_lanes_kernel, dim3(max_m, DF::kLayers * DF::kKvHeads, L.n), dim3(DF::kHeadDim), 0, s, df_kv,
+             L);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void argmax_rows(const float* logits, int rows, int V, int32_t* out_i, void* ws, cudaStream_t s) {
+  if (rows <= 0) return;
+  float* pv = static_cast<float*>(ws);
+  int32_t* pi = reinterpret_cast<int32_t*>(pv + size_t(rows) * kArgmaxSplits);
+  launch_pdl(argmax_stage1_kernel, dim3(kArgmaxSplits, rows), dim3(256), 0, s, logits, V, pv, pi);
+  Q27_CUDA(cudaGetLastError());
+  launch_pdl(argmax_stage2_kernel, dim3(rows), dim3(32), 0, s, pv, pi, out_i);
+  Q27_CUDA(cudaGetLastError());
 }
 
 // ---------------------------------------------------------------- speculative sampling
@@ -2902,10 +3154,9 @@ __device__ int chain_dist(const float* v, int K, float temperature, float top_p,
   return n;
 }
 
-__global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
-                                         int D, float temperature, float top_p, float min_p, uint64_t seed,
-                                         uint64_t step, int32_t* out) {
-  if (threadIdx.x != 0) return;
+__device__ __forceinline__ void spec_chain_accept_body(const float* tv, const int32_t* ti, int K, int ld,
+                                                       const int32_t* drafts, int D, float temperature, float top_p,
+                                                       float min_p, uint64_t seed, uint64_t step, int32_t* out) {
   if (temperature <= 0.f) {  // greedy: the rows' first entries while they are the drafts
     int r = 0;
     while (r < D && ti[r * ld] == drafts[r]) out[1 + r] = drafts[r], r++;
@@ -2945,6 +3196,22 @@ __global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int
   }
 }
 
+__global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
+                                         int D, float temperature, float top_p, float min_p, uint64_t seed,
+                                         uint64_t step, int32_t* out) {
+  if (threadIdx.x != 0) return;
+  spec_chain_accept_body(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, step, out);
+}
+
+__global__ void spec_chain_accept_lanes_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
+                                               AcceptLanes L, int32_t* out_all, int out_stride) {
+  if (threadIdx.x != 0) return;
+  const int z = blockIdx.x;
+  const int r0 = L.r0[z];
+  spec_chain_accept_body(tv + int64_t(r0) * ld, ti + int64_t(r0) * ld, K, ld, ids + r0 + 1, L.D[z], L.temp[z],
+                         L.topp[z], L.minp[z], L.seed[z], L.step[z], out_all + size_t(z) * out_stride);
+}
+
 }  // namespace
 
 void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
@@ -2952,6 +3219,14 @@ void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const 
                        cudaStream_t s) {
   Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 16, "spec_chain_accept: K 1..64, D 0..15");
   spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, step, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
+                             const AcceptLanes& L, int32_t* out, int out_stride, cudaStream_t s) {
+  if (L.n == 0) return;
+  Q27_CHECK(K >= 1 && K <= 64 && ld >= K, "spec_chain_accept_lanes: K 1..64");
+  spec_chain_accept_lanes_kernel<<<L.n, 32, 0, s>>>(tv, ti, K, ld, ids, L, out, out_stride);
   Q27_CUDA(cudaGetLastError());
 }
 

@@ -2009,12 +2009,18 @@ void Qwen4Model::ple(const Layer& L, int T) {
   qw4::ple_gate(pval_, pscore_, T, gated, s_);
   float* normed = pkey_;  // (a verify's commit reads it)
   qw4::rms_rows(gated, kD, T * M::kHc, kD, L.ple_nc, M::kHc, M::kEps, normed, s_);
-  if (lanes_on_)
-    each_lane([&](int, int r0, int k) {
-      const size_t r = size_t(r0) * kHD;
-      qw4::ple_out(h_ + r, gated + r, normed + r, ple_hist_[par_], ple_hist_[1 - par_], L.ple_conv, k, s_);
+  if (lanes_on_) {
+    qw4::PleLanes pl{};
+    int max_k = 0;
+    each_lane([&](int z, int r0, int k) {
+      pl.n = z + 1;
+      pl.r0[z] = r0;
+      pl.k[z] = k;
+      pl.hist[z] = ple_hist_[par_];
+      max_k = std::max(max_k, k);
     });
-  else
+    qw4::ple_out_lanes(h_, gated, normed, pl, L.ple_conv, max_k, s_);
+  } else
     qw4::ple_out(h_, gated, normed, ple_hist_[par_], ple_hist_[spec_ ? 1 - par_ : par_], L.ple_conv, T, s_);
 }
 

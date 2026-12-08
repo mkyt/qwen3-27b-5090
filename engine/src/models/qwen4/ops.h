@@ -262,6 +262,58 @@ void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, co
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
                      cudaStream_t s);
+struct PleLanes {
+  int n;
+  int r0[kMaxLanes], k[kMaxLanes];
+  const float* hist[kMaxLanes];
+};
+void ple_out_lanes(float* h, const float* gated, const float* normed, const PleLanes& L, const float* w, int max_k,
+                   cudaStream_t s);
+
+struct AcceptLanes {
+  int n;
+  int r0[kMaxLanes], D[kMaxLanes];
+  float temp[kMaxLanes], topp[kMaxLanes], minp[kMaxLanes];
+  uint64_t seed[kMaxLanes], step[kMaxLanes];
+};
+// Batched spec_chain_accept across n lanes -> out [n][stride] (stride = 1 + kSpecMax).
+void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
+                             const AcceptLanes& L, int32_t* out, int out_stride, cudaStream_t s);
+
+// Batched commit across n lanes (spec_step_lanes): each lane z commits its first m[z] rows from r0[z].
+struct CommitSsmLanes {
+  int n;
+  int r0[kMaxLanes], m[kMaxLanes];
+  float* ssm[kMaxLanes];
+};
+struct CommitConvLanes {
+  int n;
+  int r0[kMaxLanes], m[kMaxLanes];
+  float* conv[kMaxLanes];
+};
+struct CommitPleLanes {
+  int n;
+  int r0[kMaxLanes], m[kMaxLanes], pos_new[kMaxLanes];
+  int* pos_d[kMaxLanes];
+  int32_t* prev[kMaxLanes];
+  float* hist[kMaxLanes];
+};
+struct CommitDfLanes {
+  int n;
+  int r0[kMaxLanes], m[kMaxLanes], pos0[kMaxLanes];
+  float* rk[kMaxLanes];
+  float* rv[kMaxLanes];
+  const float* k_norm[8];  // (>= Qwen4DFlash2::kLayers)
+};
+void gdn_recurrent_commit_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
+                                int64_t in_stride, int64_t stride, int layers, const CommitSsmLanes& L, cudaStream_t s);
+void gdn_conv_commit_lanes(const float* raw, int rs, int layers, const CommitConvLanes& L, cudaStream_t s);
+void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLanes& L, cudaStream_t s);
+void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s);
+
+// Fast split-V argmax over logits [rows, V] -> out_i [rows] (ties: smaller index, matching logsoftmax_topk k=1).
+// ws needs at least rows * 16 * 8 bytes.
+void argmax_rows(const float* logits, int rows, int V, int32_t* out_i, void* ws, cudaStream_t s);
 
 // ---- speculative sampling
 // Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'), point-mass proposals: row r's
