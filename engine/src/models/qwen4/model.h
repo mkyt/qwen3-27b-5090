@@ -340,15 +340,30 @@ class Qwen4Model {
   // so each layer copies the sequence's host pages into a VRAM staging range of the K and V arrays (pages
   // [kvs_lo_, kvs_lo_ + kvr_cap_), one device allocation mapped into every layer's arrays) after its kv_store, and
   // the attention reads them through pt_stage_d_ (the page table with host pages renumbered into the range).
-  int kvs_lo_ = 0;
+  // QWEN4_KV_STAGE_MIB bounds the range (kvs_cap_ pages): a sequence with more host pages than it holds stages, per
+  // layer, the pages its rows select most (qsa_page_hits, read back: one synchronization a layer) and reads the
+  // others over PCIe directly (a page table may mix staged and host pages).
+  int kvs_lo_ = 0, kvs_cap_ = 0;
   int* pt_stage_d_ = nullptr;
   int* pt_stage_h_ = nullptr;
-  bool stage_on_ = false;
+  int* kvs_hits_d_ = nullptr;
+  int* kvs_hits_h_ = nullptr;
+  bool stage_on_ = false, kvs_all_ = false;  // (kvs_all_: every host page of the sequence fits the range)
   std::vector<std::array<int, 3>> kvs_runs_;  // (host page, staging page, pages) runs to copy
+  // With every host page in the range: the pages written before the forward (kvs_runs_) are copied on ss_ while the
+  // layers before an attention layer run (kvs_prefetch, after the previous attention read the range); only the
+  // pages of the forward's own positions (kvs_new_) after the layer's kv_store.
+  std::vector<std::array<int, 3>> kvs_new_;
+  cudaStream_t ss_ = nullptr;
+  cudaEvent_t ev_sfree_ = nullptr, ev_sready_ = nullptr;
+  const State* kvs_pref_ = nullptr;  // the state whose old pages are being copied
+  void kvs_prefetch(const State& S);
+  std::vector<int> kvs_host_;                 // the sequence's page-table entries on host pages
+  int64_t kvs_staged_ = 0, kvs_direct_ = 0;   // host pages staged / left to direct reads (bounded layers)
   void kvs_prepare(int T);
-  void kvs_copy(State& S);
+  void kvs_copy(State& S, int T);
   size_t kv_upto(size_t a) const;  // kv_va_[a]'s bytes below the host pages (resize's bound)
-  int kv_pages_total() const { return kvr_cap_ ? kvr_lo_ + 2 * kvr_cap_ : kv_cap_pages_; }
+  int kv_pages_total() const { return kvr_cap_ ? kvr_lo_ + kvr_cap_ + kvs_cap_ : kv_cap_pages_; }
   bool kv_grow(bool lend);
   void kv_compact();  // pages only checkpoints hold, above the starting pool, moved down into free ones
   void kv_shrink();

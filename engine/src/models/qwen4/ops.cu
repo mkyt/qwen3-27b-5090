@@ -2220,6 +2220,18 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
   launch_pdl(qsa_attn_combine_kernel, dim3(T, M::kHeads), dim3(M::kHeadDim), 0, s, ws, splits, qg, ldg, qo, ds);
   Q27_CUDA(cudaGetLastError());
 }
+namespace {
+__global__ void qsa_page_hits_kernel(const int32_t* sel, const int32_t* nsel, int* counts) {
+  const int t = blockIdx.x;
+  for (int i = threadIdx.x; i < nsel[t]; i += blockDim.x)
+    atomicAdd(&counts[sel[int64_t(t) * M::kSelGroups + i] / (kPageTokens / M::kGroup)], 1);
+}
+}  // namespace
+
+void qsa_page_hits(const int32_t* sel, const int32_t* nsel, int T, int* counts, cudaStream_t s) {
+  if (T > 0) qsa_page_hits_kernel<<<T, 256, 0, s>>>(sel, nsel, counts);
+}
+
 size_t qsa_attention_ws_bytes(int T, int lane_rows) {
   return size_t(std::max({kAttnSplitMax * kAttnSplits, T, lane_rows * kAttnSplits})) * M::kHeads * (M::kHeadDim + 2) *
          4;

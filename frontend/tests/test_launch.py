@@ -43,6 +43,18 @@ def test_validate():
     assert lc.validate({"vram_budget_gib": 28.5}, device=DEVICE)["vram_budget_gib"] == 28.5
 
 
+def test_qwen4_context_up_to_1m():
+    # Qwen4-35B-A3B's native context (its KV past the VRAM in host RAM, QWEN4_KV_RAM_GIB); 27B's stays 262,144
+    lc = settings()
+    lc.model = "qwen4_moe"
+    assert lc.validate({"max_tokens": 1 << 20})["max_tokens"] == 1 << 20
+    with pytest.raises(ValueError):
+        lc.validate({"max_tokens": (1 << 20) + 1024})
+    lc.model = "qwen3_5"
+    with pytest.raises(ValueError):
+        lc.validate({"max_tokens": 1 << 20})
+
+
 def test_env_changes_name_what_changed_since_the_start():
     lc = object.__new__(launch.Launch)
     lc.settings = lc.at_start = dict(DEFAULTS, vram_budget_gib=28.0)

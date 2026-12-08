@@ -106,6 +106,9 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   Q27_CUDA(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
   Q27_CUDA(cudaStreamCreateWithFlags(&sp_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaStreamCreateWithFlags(&ss_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_sfree_, cudaEventDisableTiming));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_sready_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_pfork_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_pjoin_, cudaEventDisableTiming));
   const std::string mf = model_file(gguf);
@@ -161,6 +164,9 @@ Qwen4Model::~Qwen4Model() {
   if (kv_grows_ || ex_lends_)
     log("qwen4: the KV pool grew %lld times and shrank %lld; %lld expert chunks lent, %lld taken back", (long long)kv_grows_,
         (long long)kv_shrinks_, (long long)ex_lends_, (long long)ex_reclaims_);
+  if (kvs_staged_ || kvs_direct_)
+    log("qwen4: prefill layers with more host KV pages than the staging range: %lld pages staged, %lld read directly",
+        (long long)kvs_staged_, (long long)kvs_direct_);
   for (uint8_t* c : ex_hextra_) cudaFreeHost(c);
   for (char* m : kvh_chunks_) cudaFreeHost(m);
   if (ex_cnt_h_) cudaFreeHost(ex_cnt_h_);
@@ -178,6 +184,9 @@ Qwen4Model::~Qwen4Model() {
   if (ev_pjoin_) cudaEventDestroy(ev_pjoin_);
   if (s2_) cudaStreamDestroy(s2_);
   if (sp_) cudaStreamDestroy(sp_);
+  if (ss_) cudaStreamDestroy(ss_);
+  for (cudaEvent_t e : {ev_sfree_, ev_sready_})
+    if (e) cudaEventDestroy(e);
   if (s_) cudaStreamDestroy(s_);
 }
 
@@ -1234,35 +1243,93 @@ bool Qwen4Model::kv_ram_more() {
 }
 
 void Qwen4Model::kvs_prepare(int T) {
-  stage_on_ = false;
-  if (!kvr_cap_ || T <= kSpecMax || lanes_on_) return;
-  kvs_runs_.clear();
-  int next = kvs_lo_;
+  stage_on_ = false, kvs_pref_ = nullptr;
+  if (!kvs_cap_ || T <= kSpecMax || lanes_on_) return;
+  kvs_host_.clear();
   for (size_t i = 0; i < pt_.size(); i++) {
-    const int p = pt_[i];
-    if (p < kvr_lo_) {
-      pt_stage_h_[i] = p;
-      continue;
-    }
-    if (!kvs_runs_.empty() && kvs_runs_.back()[0] + kvs_runs_.back()[2] == p) kvs_runs_.back()[2]++;
-    else kvs_runs_.push_back({p, next, 1});
-    pt_stage_h_[i] = next++;
+    pt_stage_h_[i] = pt_[i];
+    if (pt_[i] >= kvr_lo_) kvs_host_.push_back(int(i));
   }
-  if (kvs_runs_.empty()) return;
-  Q27_CHECK(next - kvs_lo_ <= kvr_cap_, "qwen4: more host pages than the staging range");
-  Q27_CUDA(cudaMemcpyAsync(pt_stage_d_, pt_stage_h_, pt_.size() * sizeof(int), cudaMemcpyHostToDevice, s_));
+  if (kvs_host_.empty()) return;
+  kvs_all_ = int(kvs_host_.size()) <= kvs_cap_;
+  if (kvs_all_) {  // (the same table for every layer: made once)
+    kvs_runs_.clear(), kvs_new_.clear();
+    int next = kvs_lo_;
+    const int first_new = pos_ / qw4::kPageTokens;  // (the page of the forward's first position on: written by it)
+    for (int i : kvs_host_) {
+      const int p = pt_[size_t(i)];
+      auto& runs = i < first_new ? kvs_runs_ : kvs_new_;
+      if (!runs.empty() && runs.back()[0] + runs.back()[2] == p) runs.back()[2]++;
+      else runs.push_back({p, next, 1});
+      pt_stage_h_[size_t(i)] = next++;
+    }
+    Q27_CUDA(cudaMemcpyAsync(pt_stage_d_, pt_stage_h_, pt_.size() * sizeof(int), cudaMemcpyHostToDevice, s_));
+  }
   stage_on_ = true;
 }
 
-void Qwen4Model::kvs_copy(State& S) {
+void Qwen4Model::kvs_copy(State& S, int T) {
+  const size_t kb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, true),
+               vb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, false);
+  if (!kvs_all_) {  // the host pages this layer's rows select most; the others read over PCIe
+    const size_t n = pt_.size();
+    Q27_CUDA(cudaMemsetAsync(kvs_hits_d_, 0, n * sizeof(int), s_));
+    qw4::qsa_page_hits(sel_, nsel_, T, kvs_hits_d_, s_);
+    Q27_CUDA(cudaMemcpyAsync(kvs_hits_h_, kvs_hits_d_, n * sizeof(int), cudaMemcpyDeviceToHost, s_));
+    Q27_CUDA(cudaStreamSynchronize(s_));  // (also: the previous layer's table upload is done with pt_stage_h_)
+    std::vector<int> pick(kvs_host_);
+    std::partial_sort(pick.begin(), pick.begin() + kvs_cap_, pick.end(),
+                      [&](int a, int b) { return kvs_hits_h_[a] > kvs_hits_h_[b]; });
+    pick.resize(size_t(kvs_cap_));
+    std::sort(pick.begin(), pick.end());
+    kvs_runs_.clear();
+    for (int i : kvs_host_) pt_stage_h_[size_t(i)] = pt_[size_t(i)];
+    int next = kvs_lo_, staged = 0;
+    for (int i : pick) {
+      if (!kvs_hits_h_[i]) continue;  // (no row reads it: left in host memory)
+      const int p = pt_[size_t(i)];
+      if (!kvs_runs_.empty() && kvs_runs_.back()[0] + kvs_runs_.back()[2] == p &&
+          kvs_runs_.back()[1] + kvs_runs_.back()[2] == next)
+        kvs_runs_.back()[2]++;
+      else
+        kvs_runs_.push_back({p, next, 1});
+      pt_stage_h_[size_t(i)] = next++, staged++;
+    }
+    kvs_staged_ += staged, kvs_direct_ += int64_t(kvs_host_.size()) - staged;
+    Q27_CUDA(cudaMemcpyAsync(pt_stage_d_, pt_stage_h_, n * sizeof(int), cudaMemcpyHostToDevice, s_));
+  }
+  auto copy = [&](const std::vector<std::array<int, 3>>& runs, cudaStream_t s) {
+    for (const auto& r : runs) {
+      Q27_CUDA(cudaMemcpyAsync(S.kc + size_t(r[1]) * kb, S.kc + size_t(r[0]) * kb, size_t(r[2]) * kb,
+                               cudaMemcpyDeviceToDevice, s));
+      Q27_CUDA(cudaMemcpyAsync(S.vc + size_t(r[1]) * vb, S.vc + size_t(r[0]) * vb, size_t(r[2]) * vb,
+                               cudaMemcpyDeviceToDevice, s));
+    }
+  };
+  if (!kvs_all_) {
+    copy(kvs_runs_, s_);
+    return;
+  }
+  if (kvs_pref_ == &S) Q27_CUDA(cudaStreamWaitEvent(s_, ev_sready_, 0));
+  else copy(kvs_runs_, s_);
+  kvs_pref_ = nullptr;
+  copy(kvs_new_, s_);  // (after the layer's kv_store: on s_)
+}
+
+void Qwen4Model::kvs_prefetch(const State& S) {
+  if (!stage_on_ || !kvs_all_ || kvs_runs_.empty()) return;
+  Q27_CUDA(cudaEventRecord(ev_sfree_, s_));  // (the range's last reader, the previous attention, is on s_)
+  Q27_CUDA(cudaStreamWaitEvent(ss_, ev_sfree_, 0));
   const size_t kb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, true),
                vb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, false);
   for (const auto& r : kvs_runs_) {
     Q27_CUDA(cudaMemcpyAsync(S.kc + size_t(r[1]) * kb, S.kc + size_t(r[0]) * kb, size_t(r[2]) * kb,
-                             cudaMemcpyDeviceToDevice, s_));
+                             cudaMemcpyDeviceToDevice, ss_));
     Q27_CUDA(cudaMemcpyAsync(S.vc + size_t(r[1]) * vb, S.vc + size_t(r[0]) * vb, size_t(r[2]) * vb,
-                             cudaMemcpyDeviceToDevice, s_));
+                             cudaMemcpyDeviceToDevice, ss_));
   }
+  Q27_CUDA(cudaEventRecord(ev_sready_, ss_));
+  kvs_pref_ = &S;
 }
 
 void Qwen4Model::kv_shrink() {
@@ -1569,8 +1636,16 @@ void Qwen4Model::alloc_context() {
       kvr_unit_ = int(u);
       const size_t hpage = (bpp[0] + bpp[1] + bpp[2]) * layers, ppage = bpp[3] * layers;
       kvr_cap_ = int(size_t(kv_ram * 1073741824.0) / hpage / u * u);
+      // the staging range: QWEN4_KV_STAGE_MIB (default: as many pages as one sequence may have in host memory),
+      // whole chunks of the K and V arrays
+      size_t su = 1;
+      for (int k = 0; k < 2; k++) su = std::lcm(su, kGran / std::gcd(kGran, bpp[k]));
+      const char* se = getenv("QWEN4_KV_STAGE_MIB");
+      const size_t one = size_t(max_tokens_ + 2 * kSpecMax) / P + 1;  // (the most host pages one sequence has)
+      const size_t want = se && *se ? size_t(atof(se) * 1048576.0) / (bpp[0] + bpp[1]) : one;
+      kvs_cap_ = int(std::min(size_t(kvr_cap_), (want + su - 1) / su * su));
       if (!kvr_cap_) log("qwen4: QWEN4_KV_RAM_GIB is less than one unit of host pages (%.2f GiB): none", u * hpage / 1073741824.0);
-      const size_t take = size_t(kvr_cap_) * (ppage + bpp[0] + bpp[1]) + slack;  // (pooled keys, staging)
+      const size_t take = size_t(kvr_cap_) * ppage + size_t(kvs_cap_) * (bpp[0] + bpp[1]) + slack;  // (pooled, staging)
       room = room > take ? room - take : 0;
       fit = int(room / page_bytes);
     }
@@ -1591,8 +1666,10 @@ void Qwen4Model::alloc_context() {
     Q27_CHECK(kv_base_pages_ >= 1, "not enough VRAM for the KV pool");
     vram_keep_ = size_t((m && *m ? atof(m) : 0.6) * 1073741824.0);
     log("qwen4: KV pool %d pages (%d tokens), growing to %d (%d tokens) with VRAM from the experts, %d (%d tokens, "
-        "%.2f GiB) in host RAM", kv_base_pages_, kv_base_pages_ * int(P), kv_cap_pages_, kv_cap_pages_ * int(P),
-        kvr_cap_, kvr_cap_ * int(P), double(kvr_cap_) * double((bpp[0] + bpp[1] + bpp[2]) * layers) / 1073741824.0);
+        "%.2f GiB) in host RAM, a prefill staging range of %d pages (%.0f MiB)", kv_base_pages_, kv_base_pages_ * int(P),
+        kv_cap_pages_, kv_cap_pages_ * int(P), kvr_cap_, kvr_cap_ * int(P),
+        double(kvr_cap_) * double((bpp[0] + bpp[1] + bpp[2]) * layers) / 1073741824.0, kvs_cap_,
+        double(kvs_cap_) * double(bpp[0] + bpp[1]) / 1048576.0);
   } else if (context_bytes(max_tokens_, chunk_, mtp_, kv_type_, idx_type_) > avail) {
     const char* fit_env = getenv("MAX_TOKENS_FIT");
     const bool fit = fit_env && *fit_env == '1';
@@ -1619,7 +1696,7 @@ void Qwen4Model::alloc_context() {
       for (size_t i = size_t(kvr_lo_) * per_page / c; i < size_t(kvs_lo_) * per_page / c; i++) a->map(i);
     if (kvr_cap_ && kind < 2) {  // (the staging range)
       const size_t i = size_t(kvs_lo_) * per_page / c;
-      if (!stage_owner[kind]) a->map(i, false, size_t(kvr_cap_) * per_page / c), stage_owner[kind] = a.get();
+      if (!stage_owner[kind]) a->map(i, false, size_t(kvs_cap_) * per_page / c), stage_owner[kind] = a.get();
       else a->alias(i, *stage_owner[kind], i);
     }
     const bool host = kind < 3;
@@ -1648,6 +1725,9 @@ void Qwen4Model::alloc_context() {
     pt_stage_d_ = dalloc_t<int>(tab);
     Q27_CUDA(cudaHostAlloc(&pt_stage_h_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
     host_allocs_.push_back(pt_stage_h_);
+    kvs_hits_d_ = dalloc_t<int>(tab);
+    Q27_CUDA(cudaHostAlloc(&kvs_hits_h_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
+    host_allocs_.push_back(kvs_hits_h_);
   }
   free_pages_.clear();
   for (int p = 0; p < pool_pages_; p++) free_pages_.insert(free_pages_.end(), p);
@@ -1987,7 +2067,7 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
   qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
   qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, kv_type_, s_);
   join();
-  if (stage_on_) kvs_copy(S), R.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
+  if (stage_on_) kvs_copy(S, T), R.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
   qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, sel_, nsel_, R, xq_, xds_, attn_ws_, s_);
   mm(L.o, T, y_);
 }
@@ -2091,6 +2171,11 @@ void Qwen4Model::run(int T) {
   if (mm_chunk_) qw4::mm_rows(mm_, mm_ids_d_, T, M::kVocab, kD, x_, s_);
   qw4::hc_repeat(x_, T, h_, s_);
   ple_fetch(T);
+  auto next_attn = [](int i) {
+    while (i < M::kLayers && !M::is_attn(i)) i++;
+    return i;
+  };
+  if (stage_on_ && next_attn(0) < M::kLayers) kvs_prefetch(st_[next_attn(0)]);
   // The residual updates are fused with the next read's RMSNorm (combine_*rms_quant) except before the PLE layer.
   bool normed = false;
   for (int i = 0; i < M::kLayers; i++) {
@@ -2098,10 +2183,12 @@ void Qwen4Model::run(int T) {
     if (i == M::kPleLayer) ple(L, T);
     hc_pre(L, true, T, normed);
     if (dflash_ && stop_ < 0 && df_tap_[i] >= 0) df_tap(i, T);
-    if (M::is_attn(i))
+    if (M::is_attn(i)) {
       qsa(L, st_[i], pos_d_, T);
-    else
+      if (stage_on_ && next_attn(i + 1) < M::kLayers) kvs_prefetch(st_[next_attn(i + 1)]);
+    } else {
       gdn(i, T);
+    }
     qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
     hc_pre(L, false, T, true);
     next_norm_ = i + 1 == M::kPleLayer ? nullptr : i + 1 < M::kLayers ? layers_[i + 1].hc_attn_norm : out_norm_;

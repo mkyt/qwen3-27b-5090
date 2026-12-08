@@ -188,6 +188,9 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
                    cudaStream_t s);
 // ws of qsa_attention for up to T tokens of one sequence or lane_rows of lanes (the splits' partials)
 size_t qsa_attention_ws_bytes(int T, int lane_rows = 0);
+// counts[page] += how many of the T rows' selected groups (sel, nsel of qsa_select) are on that page of the sequence
+// (kPageTokens / kGroup groups a page; counts zeroed by the caller).
+void qsa_page_hits(const int32_t* sel, const int32_t* nsel, int T, int* counts, cudaStream_t s);
 
 // ---- MoE
 // Router: probs = softmax(logits [T][256], rows ld apart); ids / w [T][8]: the top 8 (descending), w normalized to

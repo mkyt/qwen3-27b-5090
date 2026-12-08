@@ -24,6 +24,7 @@ CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine
 # names, or 0 / 2 / 1.
 MAX_SEQS = 8                # (the engine's lanes of a batched step)
 MAX_CONTEXT = 262144        # max_position_embeddings of the checkpoint
+QWEN4_MAX_CONTEXT = 1048576  # Qwen4-35B-A3B's native context (past the VRAM with QWEN4_KV_RAM_GIB)
 MIN_BUDGET_GIB = 4.0
 # The values the page shows a plan for, besides the current one.
 VARIANTS = {"max_seqs": tuple(range(1, MAX_SEQS + 1)), "max_tokens": (32768, 65536, 131072, 196608, 262144),
@@ -233,7 +234,8 @@ class Launch:
         for k, values in CHOICES.items():
             if s[k] not in values:
                 raise ValueError(f"{k}: one of {', '.join(values)}")
-        for k, lo, hi in (("max_seqs", 1, MAX_SEQS), ("max_tokens", 2048, MAX_CONTEXT)):
+        top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) == "qwen4_moe" else MAX_CONTEXT
+        for k, lo, hi in (("max_seqs", 1, MAX_SEQS), ("max_tokens", 2048, top)):
             v = s[k]
             if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
                 raise ValueError(f"{k}: an integer from {lo} to {hi}")
@@ -317,6 +319,8 @@ class Launch:
     def plans(self, s, device):
         """The plan of settings s and, for each setting, the plans with one value changed (the page's choices)."""
         variants = {"weights": self.weights_list(), **CHOICES, **VARIANTS}
+        if self.model == "qwen4_moe":
+            variants["max_tokens"] = VARIANTS["max_tokens"] + (524288, QWEN4_MAX_CONTEXT)
         listed = [s]
         for k, values in variants.items():
             listed += [dict(s, **{k: v}) for v in values]
