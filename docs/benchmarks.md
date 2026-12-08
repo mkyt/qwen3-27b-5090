@@ -326,18 +326,22 @@ with `MAX_SEQS=8`; 148,480 with an f16 KV cache. Other KV types and drafters:
 
 `MAX_TOKENS=1048576 QWEN4_KV_RAM_GIB=12 QWEN4_EXPERTS_RAM_GIB=3`, otherwise the defaults (the KV pool: 339,264 tokens
 in VRAM and 1,114,112 in host RAM, a 1 GiB staging range for prefill). `scripts/needle_test.py --tokens 1000000`
-(8 access codes spread through filler code, `temperature` 0), measured on 2026-12-08:
+(8 access codes spread through filler code, `temperature` 0), measured on 2026-12-09:
 
-| `PREFILL_CHUNK` | KV in VRAM | Prompt | Time to first token | Decode | Needles |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 2048 (default) | 339,264 tokens | 1,002,176 tokens | 255.5 s | 113.7 tok/s | 7 of 8 |
-| 4096 | 243,712 tokens | | 249.9 s | 103.6 tok/s | 7 of 8 |
-| 8192 | 52,480 tokens | | 234.0 s | 98.9 tok/s | 7 of 8 |
+| Drafter | Prompt | Time to first token | Decode | Needles |
+| --- | ---: | ---: | ---: | --- |
+| DFlash 2 (default) | 1,002,176 tokens | 148.1 s | 153.6 tok/s | 7 of 8 |
+| none (`QWEN4_SPEC=none`) | 1,002,176 tokens | 143.3 s | 100.6 tok/s | 7 of 8 |
 
-The missed code is the same in all three (the outputs do not depend on where the KV pages are). A larger prefill chunk
-takes about 0.54 MiB of VRAM per token of the chunk for its work buffers, so the KV in VRAM shrinks and decode slows.
-Without the drafter, through the engine library with an 8,192-token chunk: 1,002,390 tokens in 127 s, all 8
-needles found, decode 107 tok/s without speculation. With all experts in VRAM the server starts the same
+The missed code is the fifth of the eight (56% deep). The model leaves it out of its ordered list (0.06% where it
+belongs) and, after the eighth, either ends the answer or adds it (through the engine library: 42% against 58%), so
+small numerical differences decide it: the server ends there with or without the drafter, the engine library adds it.
+It does not come from the KV pages in host RAM (the same outputs as in VRAM), the FP8 indexer keys (FP32 keys miss it
+too) or the prefill chunk. Prefill slows down as the context grows (12,000 tokens/s at the start, 4,400 at
+1M), since every token's indexer scores all the groups before it. A larger prefill chunk takes about 0.54 MiB of VRAM
+per token of the chunk for its work buffers, so the KV in VRAM shrinks; the default 2048 stays. Through the engine
+library with an 8,192-token chunk and FP32 indexer keys, without the drafter: 1,002,390 tokens in 127 s, and all 8 of
+another set of needles. With all experts in VRAM the server starts the same
 1M context with 110,208 tokens of the KV in VRAM.
 
 Where the KV pages are does not change the outputs. A 146K-token prompt (f16 KV, 111K of it in host RAM against all in

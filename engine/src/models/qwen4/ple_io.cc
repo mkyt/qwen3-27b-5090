@@ -64,7 +64,7 @@ PleIo::PleIo(const std::string& path, int64_t offset, int64_t n_rows, int row_by
 PleIo::~PleIo() {
   quit_ = true;
   if (thread_.joinable()) thread_.join();
-  if (getenv("QJET_ROW_READ_STATS"))
+  if (qjet_env("QJET_ROW_READ_STATS"))
     fprintf(stderr, "[qwen4] n-gram row cache: %llu hits, %llu misses, %llu rows read ahead\n",
             (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)prefetched_);
   cudaFreeHost(stage_);

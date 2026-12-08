@@ -21,7 +21,8 @@ void log(const char* fmt, ...) {
 }
 
 const char* qjet_env(const char* name, const char* legacy) {
-  if (const char* v = getenv(name)) return v;
+  // (an empty value is unset: compose passes every documented variable, as NAME: ${NAME:-})
+  if (const char* v = getenv(name); v && *v) return v;
   std::string old;
   if (legacy) {
     old = legacy;
@@ -30,6 +31,7 @@ const char* qjet_env(const char* name, const char* legacy) {
     old = std::string("Q27_") + (name + 5);
   }
   const char* v = getenv(old.c_str());
+  if (v && !*v) v = nullptr;
   if (v) {
     static std::mutex mu;
     static std::set<std::string> warned;

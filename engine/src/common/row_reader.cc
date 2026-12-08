@@ -177,7 +177,7 @@ RowReader::RowReader(const std::string& path, int64_t offset, int64_t n_rows, in
 }
 
 RowReader::~RowReader() {
-  if (getenv("QJET_ROW_READ_STATS")) {
+  if (qjet_env("QJET_ROW_READ_STATS")) {
     const Stats st = stats();
     fprintf(stderr, "[row_reader] %llu calls, %.1f rows / call, %.2f reads / call, %.1f us / call\n",
             (unsigned long long)st.calls, double(st.rows) / std::max<uint64_t>(st.calls, 1),

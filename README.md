@@ -185,11 +185,12 @@ and a staging range for prefill (about 1 GB at 1M tokens) take VRAM.
 
 | One RTX 5090 at 400 W, through the server | 1,002,176-token prompt |
 | --- | ---: |
-| Time to first token | 255 s |
-| Decode (DFlash 2) | 114 tok/s |
+| Time to first token | 148 s |
+| Decode (DFlash 2) | 154 tok/s |
 | Needles found (`scripts/needle_test.py --tokens 1000000`) | 7 of 8 |
 
-Measured on 2026-12-08 with 3 GiB of experts in RAM as well (`QWEN4_EXPERTS_RAM_GIB=3`, 339K tokens of the KV in VRAM).
+Measured on 2026-12-09 with 3 GiB of experts in RAM as well (`QWEN4_EXPERTS_RAM_GIB=3`, 339K tokens of the KV in VRAM);
+the missed code is a close call of the model's ([benchmarks](docs/benchmarks.md#a-1m-token-context)).
 A 146K-token prompt with 111K of it in RAM: outputs identical, prefill 10.5 s against 10.1 s, decode 7% slower (f16 KV).
 On native Windows, 100K tokens with 70K in RAM: outputs identical, prefill and decode 7% slower. Shorter requests
 use VRAM pages first and run as before. Details: [configuration](docs/configuration.md) (`QWEN4_KV_RAM_GIB`).
