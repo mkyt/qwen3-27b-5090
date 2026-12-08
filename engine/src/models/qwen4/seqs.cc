@@ -100,6 +100,7 @@ void Qwen4Model::alloc_areas() {
     lane_io_.push_back(static_cast<int*>(pinned((size_t(io_ids_) + 2 * kSpecMax * 64 + 2 + kSpecMax) * 4)));
   }
   lane_out_d_ = dalloc_t<int32_t>(size_t(L) * (1 + kSpecMax));
+  lane_out_h_ = static_cast<int32_t*>(pinned(size_t(L) * (1 + kSpecMax) * sizeof(int32_t)));
   lane_lp_d_ = dalloc_t<Logprobs>(L);
   lane_lp_h_ = static_cast<Logprobs*>(pinned(size_t(L) * sizeof(Logprobs)));
   lane_top_h_ = static_cast<int32_t*>(pinned(kMaxBatchRows * sizeof(int32_t)));
