@@ -427,6 +427,7 @@ class Qwen4Model {
   };
   std::vector<Lane> lanes_, lane_last_;  // the step's lanes (lanes_ only while it runs), the last step's
   bool lanes_on_ = false;     // run() is a batched verify (lanes_)
+  bool lanes_select_all_ = false;  // all verify rows fit the sparse attention selection budget
   bool lanes_drafted_ = false;  // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
   int bound_ = -1;            // the lane whose sequence the members hold (-1: the running sequence's own)
   int64_t gtag_ = 0;          // graph keys of a bound lane (its area and slot: their pointers)

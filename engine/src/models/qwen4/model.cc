@@ -2080,19 +2080,26 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
   else
     R = qw4::Rows::one(T, pos, pt_d_, vision_ ? mrope() : qw4::Mrope{});
   // The indexer and the selection on the side stream, beside the q / k / v GEMM.
+  const bool select_all = lanes_on_ && lanes_select_all_;
   fork();
   qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
-  qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
+  if (!select_all)
+    qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
+  // Keep the index keys for later steps, including steps past the selection budget.
   qw4::idx_store(idxk_, R, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, idx_type_, s2_);
-  qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, R, M::kEps, idxqn_, s2_);
-  qw4::qsa_select(idxqn_, S.idx_pooled, idx_type_, R, max_tokens_, sel_, nsel_, sel_ws_, s2_);
+  if (!select_all) {
+    qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, R, M::kEps, idxqn_, s2_);
+    qw4::qsa_select(idxqn_, S.idx_pooled, idx_type_, R, max_tokens_, sel_, nsel_, sel_ws_, s2_);
+  }
   mm(L.qkv, T, qg_);  // q | gate, k, v
   qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, R, M::kEps, qn_, s_);
   qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
   qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, kv_type_, s_);
   join();
+  // (no staging while lanes_on_, kvs_prepare: select_all never meets the host pages' staging)
   if (stage_on_) kvs_copy(S, T), R.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
-  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, sel_, nsel_, R, xq_, xds_, attn_ws_, s_);
+  qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, select_all ? nullptr : sel_, select_all ? nullptr : nsel_,
+                     R, xq_, xds_, attn_ws_, s_);
   mm(L.o, T, y_);
 }
 
