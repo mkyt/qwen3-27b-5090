@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -1157,13 +1158,17 @@ bool Qwen4Model::ex_reclaim_chunk() {
   return true;
 }
 
+size_t Qwen4Model::kv_upto(size_t a) const {
+  return kvr_cap_ ? size_t(kvr_lo_) * kv_bpp_[a] : SIZE_MAX;
+}
+
 bool Qwen4Model::kv_grow(bool lend) {
-  if (!lend_on_ || pool_pages_ >= kv_cap_pages_) return false;
+  if (!kv_vmm_ || pool_pages_ >= kv_cap_pages_) return false;
   const int to = std::min(kv_cap_pages_, pool_pages_ + kKvUnit);
   size_t need = 0;
   for (size_t a = 0; a < kv_va_.size(); a++) {
-    const size_t c = kv_va_[a]->chunk(), want = (size_t(to) * kv_bpp_[a] + c - 1) / c * c;
-    need += want > kv_va_[a]->mapped_bytes() ? want - kv_va_[a]->mapped_bytes() : 0;
+    const size_t c = kv_va_[a]->chunk();
+    for (size_t i = 0; i < (size_t(to) * kv_bpp_[a] + c - 1) / c; i++) need += kv_va_[a]->mapped(i) ? 0 : c;
   }
   const size_t lent0 = ex_lent_;
   for (;;) {
@@ -1172,8 +1177,8 @@ bool Qwen4Model::kv_grow(bool lend) {
     if (fr >= need + vram_keep_) break;
     if (!lend || (!ex_stage_lend() && !ex_lend_chunk())) return false;
   }
-  for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(to) * kv_bpp_[a]);
-  for (int p = pool_pages_; p < to; p++) free_pages_.insert(free_pages_.end(), p);
+  for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(to) * kv_bpp_[a], kv_upto(a));
+  for (int p = pool_pages_; p < to; p++) free_pages_.insert(p);
   log("qwen4: KV pool %d -> %d pages (%d tokens)%s, %.2f GiB of experts in RAM lent", pool_pages_, to,
       to * qw4::kPageTokens, ex_lent_ > lent0 ? " with VRAM from the experts" : "", ex_lent_ / 1073741824.0);
   pool_pages_ = to, kv_grows_++;
@@ -1181,12 +1186,16 @@ bool Qwen4Model::kv_grow(bool lend) {
 }
 
 void Qwen4Model::kv_compact() {
-  std::vector<int> cref(size_t(pool_pages_), 0);  // (references from checkpoints)
+  const int n = kv_vmm_ ? kv_pages_total() : pool_pages_;
+  std::vector<int> cref(size_t(n), 0);  // (references from checkpoints)
   for (const Ckpt& c : ckpts_)
     for (int p : c.h.pt) cref[size_t(p)]++;
-  std::vector<int> to(size_t(pool_pages_), -1);
+  std::vector<int> to(size_t(n), -1);
+  std::vector<int> from;  // (host pages from the top, then the pool's above where it started)
+  for (int p = kvr_lo_ + kvr_pages_ - 1; p >= kvr_lo_ && kvr_pages_; p--) from.push_back(p);
+  for (int p = pool_pages_ - 1; p >= kv_base_pages_; p--) from.push_back(p);
   int moved = 0;
-  for (int p = pool_pages_ - 1; p >= kv_base_pages_; p--) {
+  for (int p : from) {
     if (!page_refs_[p] || page_refs_[p] != cref[size_t(p)]) continue;
     const auto q = free_pages_.begin();
     if (q == free_pages_.end() || *q >= p) break;
@@ -1203,25 +1212,91 @@ void Qwen4Model::kv_compact() {
       if (to[size_t(p)] >= 0) p = to[size_t(p)];
 }
 
+bool Qwen4Model::kv_ram_more() {
+  if (kvr_pages_ >= kvr_cap_) return false;
+  const int lo = kvr_lo_ + kvr_pages_, hi = lo + kvr_unit_;
+  auto first = [&](size_t a) { return size_t(lo) * kv_bpp_[a] / kv_va_[a]->chunk(); };
+  try {
+    for (size_t a = 0; a < kv_va_.size(); a++)
+      if (kv_host_[a]) kv_va_[a]->map(first(a), true, size_t(kvr_unit_) * kv_bpp_[a] / kv_va_[a]->chunk());
+  } catch (const std::exception& e) {  // (out of pinned host memory: the unit back)
+    for (size_t a = 0; a < kv_va_.size(); a++)
+      if (kv_host_[a] && kv_va_[a]->mapped(first(a))) kv_va_[a]->unmap(first(a));
+    log("qwen4: no more KV pages in host RAM: %s", e.what());
+    kvr_cap_ = kvr_pages_;
+    return false;
+  }
+  for (int p = lo; p < hi; p++) free_pages_.insert(free_pages_.end(), p);
+  kvr_pages_ += kvr_unit_;
+  log("qwen4: KV pages in host RAM %d -> %d (%d tokens)", kvr_pages_ - kvr_unit_, kvr_pages_,
+      kvr_pages_ * qw4::kPageTokens);
+  return true;
+}
+
+void Qwen4Model::kvs_prepare(int T) {
+  stage_on_ = false;
+  if (!kvr_cap_ || T <= kSpecMax || lanes_on_) return;
+  kvs_runs_.clear();
+  int next = kvs_lo_;
+  for (size_t i = 0; i < pt_.size(); i++) {
+    const int p = pt_[i];
+    if (p < kvr_lo_) {
+      pt_stage_h_[i] = p;
+      continue;
+    }
+    if (!kvs_runs_.empty() && kvs_runs_.back()[0] + kvs_runs_.back()[2] == p) kvs_runs_.back()[2]++;
+    else kvs_runs_.push_back({p, next, 1});
+    pt_stage_h_[i] = next++;
+  }
+  if (kvs_runs_.empty()) return;
+  Q27_CHECK(next - kvs_lo_ <= kvr_cap_, "qwen4: more host pages than the staging range");
+  Q27_CUDA(cudaMemcpyAsync(pt_stage_d_, pt_stage_h_, pt_.size() * sizeof(int), cudaMemcpyHostToDevice, s_));
+  stage_on_ = true;
+}
+
+void Qwen4Model::kvs_copy(State& S) {
+  const size_t kb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, true),
+               vb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, false);
+  for (const auto& r : kvs_runs_) {
+    Q27_CUDA(cudaMemcpyAsync(S.kc + size_t(r[1]) * kb, S.kc + size_t(r[0]) * kb, size_t(r[2]) * kb,
+                             cudaMemcpyDeviceToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(S.vc + size_t(r[1]) * vb, S.vc + size_t(r[0]) * vb, size_t(r[2]) * vb,
+                             cudaMemcpyDeviceToDevice, s_));
+  }
+}
+
 void Qwen4Model::kv_shrink() {
-  if (!lend_on_) return;
-  if ((ex_lent_ > 0 || ex_stage_lent_) && pool_pages_ > kv_base_pages_) kv_compact();
+  if (!kv_vmm_) return;
+  if (((ex_lent_ > 0 || ex_stage_lent_) && pool_pages_ > kv_base_pages_) || kvr_pages_) kv_compact();
   bool synced = false;
-  const int pool0 = pool_pages_;
+  auto sync = [&] {
+    if (!synced) Q27_CUDA(cudaDeviceSynchronize());
+    synced = true;
+  };
+  const int pool0 = pool_pages_, kvr0 = kvr_pages_;
   const size_t lent0 = ex_lent_;
+  while (kvr_pages_ > 0) {  // (the top unit of host pages back when it is free)
+    const int lo = kvr_lo_ + kvr_pages_ - kvr_unit_;
+    const auto top = free_pages_.lower_bound(lo);
+    if (int(std::distance(top, free_pages_.end())) != kvr_unit_) break;
+    sync();
+    free_pages_.erase(top, free_pages_.end());
+    for (size_t a = 0; a < kv_va_.size(); a++)
+      if (kv_host_[a]) kv_va_[a]->unmap(size_t(lo) * kv_bpp_[a] / kv_va_[a]->chunk());
+    kvr_pages_ -= kvr_unit_;
+  }
   while (pool_pages_ > kv_base_pages_) {  // (the top unit back when it is free and another unit's worth is)
     const int lo = kv_base_pages_ + (pool_pages_ - kv_base_pages_ - 1) / kKvUnit * kKvUnit, n = pool_pages_ - lo;
-    if (int(free_pages_.size()) < n + kKvUnit) break;
-    const auto top = free_pages_.lower_bound(lo);
-    if (int(std::distance(top, free_pages_.end())) != n) break;
-    if (!synced) {
-      Q27_CUDA(cudaDeviceSynchronize());
-      synced = true;
-    }
-    free_pages_.erase(top, free_pages_.end());
-    for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(lo) * kv_bpp_[a]);
+    const auto top = free_pages_.lower_bound(lo), end = free_pages_.lower_bound(pool_pages_);
+    if (int(std::distance(free_pages_.begin(), top)) < kKvUnit) break;
+    if (int(std::distance(top, end)) != n) break;
+    sync();
+    free_pages_.erase(top, end);
+    for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(lo) * kv_bpp_[a], kv_upto(a));
     pool_pages_ = lo, kv_shrinks_++;
   }
+  if (kvr_pages_ != kvr0)
+    log("qwen4: KV pages in host RAM %d -> %d", kvr0, kvr_pages_);
   while (ex_lent_ > 0 && ex_reclaim_chunk()) {
   }
   if (!ex_lent_) ex_stage_reclaim();
@@ -1475,30 +1550,49 @@ void Qwen4Model::alloc_context() {
   const size_t bpp[4] = {P * M::kKvHeads * kv_row_bytes<M>(kv_type_, true), P * M::kKvHeads * kv_row_bytes<M>(kv_type_, false),
                          P * M::kIdxDim * qw4::idx_raw_bytes(idx_type_),
                          P / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_)};  // (kc, vc, idx_raw, idx_pooled)
-  const size_t page_bytes = (bpp[0] + bpp[1] + bpp[2] + bpp[3]) * size_t(M::kAttnLayers + (mtp_ ? 1 : 0));
-  if (lend_on_) {  // the pool starts at what fits (MAX_TOKENS at most) and may grow by lending (kv_grow)
+  const size_t layers = size_t(M::kAttnLayers + (mtp_ ? 1 : 0));
+  const size_t page_bytes = (bpp[0] + bpp[1] + bpp[2] + bpp[3]) * layers;
+  const char* kr = getenv("QWEN4_KV_RAM_GIB");
+  const double kv_ram = kr && *kr ? atof(kr) : 0.0;
+  kv_vmm_ = lend_on_ || (kv_ram > 0 && VmmArea::supported());
+  if (kv_ram > 0 && !kv_vmm_)
+    log("qwen4: QWEN4_KV_RAM_GIB needs CUDA virtual memory management, missing here: the KV stays in VRAM");
+  if (kv_vmm_) {  // the pool starts at what fits (MAX_TOKENS at most), may grow by lending (kv_grow), then into RAM
     constexpr size_t kGran = size_t(2) << 20;
     const size_t ws = qw4::qsa_select_ws_bytes(std::max(chunk_, vrows_), max_tokens_);
-    const size_t slack = size_t(4 * (M::kAttnLayers + (mtp_ ? 1 : 0))) * kGran;  // (each array: whole 2 MiB chunks)
-    const size_t room = avail > ws + slack ? avail - ws - slack : 0;
-    const int fit = int(room / page_bytes);
+    const size_t slack = size_t(4 * layers) * kGran;  // (each array: whole 2 MiB chunks)
+    size_t room = avail > ws + slack ? avail - ws - slack : 0;
+    int fit = int(room / page_bytes);
+    if (kv_ram > 0) {  // (all of it: MAX_TOKENS or more sequences than the VRAM holds)
+      size_t u = 1024;  // (a unit of host pages: whole chunks of every array, one host allocation an array)
+      for (size_t b : bpp) u = std::lcm(u, kGran / std::gcd(kGran, b));
+      kvr_unit_ = int(u);
+      const size_t hpage = (bpp[0] + bpp[1] + bpp[2]) * layers, ppage = bpp[3] * layers;
+      kvr_cap_ = int(size_t(kv_ram * 1073741824.0) / hpage / u * u);
+      if (!kvr_cap_) log("qwen4: QWEN4_KV_RAM_GIB is less than one unit of host pages (%.2f GiB): none", u * hpage / 1073741824.0);
+      const size_t take = size_t(kvr_cap_) * (ppage + bpp[0] + bpp[1]) + slack;  // (pooled keys, staging)
+      room = room > take ? room - take : 0;
+      fit = int(room / page_bytes);
+    }
     kv_base_pages_ = std::min(fit, max_tokens_ / int(P));
     kv_cap_pages_ = fit + int(lend_max_ / page_bytes);
-    if (kv_cap_pages_ * int(P) < max_tokens_) {
+    if (kvr_cap_) kvr_lo_ = (kv_cap_pages_ + kvr_unit_ - 1) / kvr_unit_ * kvr_unit_, kvs_lo_ = kvr_lo_ + kvr_cap_;
+    if ((kv_cap_pages_ + kvr_cap_) * int(P) < max_tokens_) {
       const char* fit_env = getenv("MAX_TOKENS_FIT");
-      const int L = kv_cap_pages_ * int(P) / 1024 * 1024;
+      const int L = (kv_cap_pages_ + kvr_cap_) * int(P) / 1024 * 1024;
       Q27_CHECK(fit_env && *fit_env == '1' && L >= std::max(1024, chunk_),
                 "not enough VRAM: a context of " + std::to_string(max_tokens_) + " tokens needs more than the " +
-                    std::to_string(kv_cap_pages_ * int(P)) + " the free VRAM and QWEN4_EXPERTS_LEND give "
-                    "(MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
-      log("qwen4: max_tokens %d is more than the free VRAM and QWEN4_EXPERTS_LEND hold: lowered to %d (MAX_TOKENS_FIT)",
-          max_tokens_, L);
+                    std::to_string((kv_cap_pages_ + kvr_cap_) * int(P)) +
+                    " the free VRAM, QWEN4_EXPERTS_LEND and QWEN4_KV_RAM_GIB give (MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
+      log("qwen4: max_tokens %d is more than the free VRAM, QWEN4_EXPERTS_LEND and QWEN4_KV_RAM_GIB hold: lowered to "
+          "%d (MAX_TOKENS_FIT)", max_tokens_, L);
       max_tokens_ = L;
     }
     Q27_CHECK(kv_base_pages_ >= 1, "not enough VRAM for the KV pool");
     vram_keep_ = size_t((m && *m ? atof(m) : 0.6) * 1073741824.0);
-    log("qwen4: KV pool %d pages (%d tokens), growing to %d (%d tokens) with VRAM from the experts", kv_base_pages_,
-        kv_base_pages_ * int(P), kv_cap_pages_, kv_cap_pages_ * int(P));
+    log("qwen4: KV pool %d pages (%d tokens), growing to %d (%d tokens) with VRAM from the experts, %d (%d tokens, "
+        "%.2f GiB) in host RAM", kv_base_pages_, kv_base_pages_ * int(P), kv_cap_pages_, kv_cap_pages_ * int(P),
+        kvr_cap_, kvr_cap_ * int(P), double(kvr_cap_) * double((bpp[0] + bpp[1] + bpp[2]) * layers) / 1073741824.0);
   } else if (context_bytes(max_tokens_, chunk_, mtp_, kv_type_, idx_type_) > avail) {
     const char* fit_env = getenv("MAX_TOKENS_FIT");
     const bool fit = fit_env && *fit_env == '1';
@@ -1512,22 +1606,34 @@ void Qwen4Model::alloc_context() {
     max_tokens_ = L;
   }
   const int L = max_tokens_;  // (a multiple of kPageTokens)
-  pool_pages_ = lend_on_ ? kv_base_pages_ : L / qw4::kPageTokens;
+  pool_pages_ = kv_vmm_ ? kv_base_pages_ : L / qw4::kPageTokens;
   const size_t cells = size_t(pool_pages_) * qw4::kPageTokens;
-  auto arr = [&](size_t per_page, size_t bytes) -> void* {
-    if (!lend_on_) return dalloc(bytes);
-    kv_va_.push_back(std::make_unique<VmmArea>());
-    kv_va_.back()->reserve(size_t(kv_cap_pages_) * per_page, size_t(2) << 20);
-    kv_va_.back()->resize(size_t(pool_pages_) * per_page);
+  VmmArea* stage_owner[2] = {nullptr, nullptr};  // (the first layer's K and V arrays own the staging memory)
+  auto arr = [&](size_t per_page, size_t bytes, int kind) -> void* {  // kind: 0 K, 1 V, 2 raw, 3 pooled keys
+    if (!kv_vmm_) return dalloc(bytes);
+    auto a = std::make_unique<VmmArea>();
+    a->reserve(size_t(kv_pages_total()) * per_page, size_t(2) << 20);
+    a->resize(size_t(pool_pages_) * per_page, kvr_cap_ ? size_t(kvr_lo_) * per_page : SIZE_MAX);
+    const size_t c = a->chunk();
+    if (kvr_cap_ && kind == 3)  // (the pooled keys of the host pages: VRAM, all at load)
+      for (size_t i = size_t(kvr_lo_) * per_page / c; i < size_t(kvs_lo_) * per_page / c; i++) a->map(i);
+    if (kvr_cap_ && kind < 2) {  // (the staging range)
+      const size_t i = size_t(kvs_lo_) * per_page / c;
+      if (!stage_owner[kind]) a->map(i, false, size_t(kvr_cap_) * per_page / c), stage_owner[kind] = a.get();
+      else a->alias(i, *stage_owner[kind], i);
+    }
+    const bool host = kind < 3;
+    kv_va_.push_back(std::move(a));
     kv_bpp_.push_back(per_page);
+    kv_host_.push_back(host);
     return kv_va_.back()->base();
   };
   dtag(kPoolKv, "K / V and indexer keys");
   auto alloc_state = [&](State& S) {
-    S.kc = static_cast<uint8_t*>(arr(bpp[0], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, true)));
-    S.vc = static_cast<uint8_t*>(arr(bpp[1], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, false)));
-    S.idx_raw = arr(bpp[2], cells * M::kIdxDim * qw4::idx_raw_bytes(idx_type_));
-    S.idx_pooled = arr(bpp[3], cells / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_));
+    S.kc = static_cast<uint8_t*>(arr(bpp[0], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, true), 0));
+    S.vc = static_cast<uint8_t*>(arr(bpp[1], cells * M::kKvHeads * kv_row_bytes<M>(kv_type_, false), 1));
+    S.idx_raw = arr(bpp[2], cells * M::kIdxDim * qw4::idx_raw_bytes(idx_type_), 2);
+    S.idx_pooled = arr(bpp[3], cells / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_), 3);
   };
   for (int i = 0; i < M::kLayers; i++)
     if (M::is_attn(i)) alloc_state(st_[i]);
@@ -1538,10 +1644,15 @@ void Qwen4Model::alloc_context() {
   pt_d_ = dalloc_t<int>(tab);
   Q27_CUDA(cudaHostAlloc(&pt_host_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
   host_allocs_.push_back(pt_host_);
+  if (kvr_cap_) {
+    pt_stage_d_ = dalloc_t<int>(tab);
+    Q27_CUDA(cudaHostAlloc(&pt_stage_h_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
+    host_allocs_.push_back(pt_stage_h_);
+  }
   free_pages_.clear();
   for (int p = 0; p < pool_pages_; p++) free_pages_.insert(free_pages_.end(), p);
   kvh_page_bytes_ = page_bytes;
-  page_refs_.assign(lend_on_ ? kv_cap_pages_ : pool_pages_, 0);
+  page_refs_.assign(kv_vmm_ ? kv_pages_total() : pool_pages_, 0);
   pt_.clear();
 }
 
@@ -1563,7 +1674,7 @@ bool Qwen4Model::kv_more() {
   if (kvh_budget_ && evict_one(true, false)) return true;
   if (kv_grow(false)) return true;
   if (evict_one()) return true;
-  return kv_grow(true);
+  return kv_grow(true) || kv_ram_more();
 }
 
 void Qwen4Model::page_copy(int dst, int src) {
@@ -1876,6 +1987,7 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
   qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
   qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, kv_type_, s_);
   join();
+  if (stage_on_) kvs_copy(S), R.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
   qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, sel_, nsel_, R, xq_, xds_, attn_ws_, s_);
   mm(L.o, T, y_);
 }
@@ -1959,10 +2071,11 @@ void Qwen4Model::forward(const int32_t* ids, int T) {
   drop_pending();
   if (pos_ + T > max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
   ensure_pages(pos_ + T);
+  kvs_prepare(T);
   if (mtp_) mtp_flush(ids[0] >= M::kVocab && !mm_spans_.empty() ? kImagePad : ids[0]);
   mm_chunk_ = upload_ids(ids, T);  // (ids_d_; image rows: the image pad, their table rows in mm_ids_d_)
   run(T);
-  mm_chunk_ = false;
+  mm_chunk_ = false, stage_on_ = false;
   if (mtp_ && stop_ < 0) {  // the chunk's rows wait for the MTP (their last token: the next call's first)
     Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_, size_t(T) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
     if (T > 1) Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + 1, size_t(T - 1) * 4, cudaMemcpyDeviceToDevice, s_));

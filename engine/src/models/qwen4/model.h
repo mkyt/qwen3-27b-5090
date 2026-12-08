@@ -3,6 +3,7 @@
 // The computation is reference/qwen4/model.py's.
 #pragma once
 
+#include <array>
 #include <cuda_fp16.h>
 
 #include <atomic>
@@ -324,8 +325,30 @@ class Qwen4Model {
   float ex_key(int id) const;  // how much expert id is used: the adaptive score, then the calibration
   // A page freed or added (false: none): a checkpoint to RAM, the pool grown into free VRAM, a checkpoint dropped,
   // the pool grown with VRAM from the staging buffers, then from the experts (lent for the sequences only, not to
-  // keep the prefix cache).
+  // keep the prefix cache), then pages in host RAM (QWEN4_KV_RAM_GIB).
   bool kv_more();
+  // QWEN4_KV_RAM_GIB=GiB (PO-6): the QSA KV pool goes on past the VRAM into pages whose K, V and raw indexer keys are
+  // host memory mapped into the same arrays (VmmArea host chunks, kvr_unit_ pages at a time), pages [kvr_lo_,
+  // kvr_lo_ + kvr_cap_); their pooled keys (read for every group on every token) stay in VRAM, mapped for the
+  // whole range at load. The kernels and the page tables do not change: the attention reads a selected group of a
+  // host page over PCIe. The pool takes host pages last (kv_more) and lowest first; kv_shrink unmaps free units.
+  bool kv_vmm_ = false;  // the KV arrays are VmmAreas (QWEN4_EXPERTS_LEND or QWEN4_KV_RAM_GIB)
+  int kvr_lo_ = 0, kvr_cap_ = 0, kvr_pages_ = 0, kvr_unit_ = 0;
+  std::vector<char> kv_host_;  // [kv_va_] the array may have host chunks (not the pooled keys)
+  bool kv_ram_more();
+  // Prefill with host pages (forwards of more than kSpecMax rows of one sequence): many rows read the same groups,
+  // so each layer copies the sequence's host pages into a VRAM staging range of the K and V arrays (pages
+  // [kvs_lo_, kvs_lo_ + kvr_cap_), one device allocation mapped into every layer's arrays) after its kv_store, and
+  // the attention reads them through pt_stage_d_ (the page table with host pages renumbered into the range).
+  int kvs_lo_ = 0;
+  int* pt_stage_d_ = nullptr;
+  int* pt_stage_h_ = nullptr;
+  bool stage_on_ = false;
+  std::vector<std::array<int, 3>> kvs_runs_;  // (host page, staging page, pages) runs to copy
+  void kvs_prepare(int T);
+  void kvs_copy(State& S);
+  size_t kv_upto(size_t a) const;  // kv_va_[a]'s bytes below the host pages (resize's bound)
+  int kv_pages_total() const { return kvr_cap_ ? kvr_lo_ + 2 * kvr_cap_ : kv_cap_pages_; }
   bool kv_grow(bool lend);
   void kv_compact();  // pages only checkpoints hold, above the starting pool, moved down into free ones
   void kv_shrink();

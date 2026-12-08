@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -72,19 +73,30 @@ class VmmArea {
   VmmArea(const VmmArea&) = delete;
   VmmArea& operator=(const VmmArea&) = delete;
   void reserve(size_t bytes, size_t chunk);  // the address range, rounded up to whole chunks; nothing mapped
-  void map(size_t i);                        // chunk i backed by fresh memory (contents undefined)
-  void unmap(size_t i);
-  void resize(size_t bytes);  // chunks [0, ceil(bytes / chunk)) mapped, the ones above released
+  // chunks [i, i + n) backed by one fresh allocation (contents undefined); host: pinned host memory the device reads
+  // over PCIe (CU_MEM_LOCATION_TYPE_HOST), at the same kind of address as the device chunks (WSL gives a process
+  // about 1000 host allocations: map host memory in spans of many chunks)
+  void map(size_t i, bool host = false, size_t n = 1);
+  void unmap(size_t i);  // the allocation that starts at chunk i
+  // src's allocation that starts at its chunk si mapped at chunks [i, ...) too (the same memory at two addresses;
+  // src keeps it: unmapping the alias does not release it, and src outlives it)
+  void alias(size_t i, const VmmArea& src, size_t si);
+  // chunks [0, ceil(bytes / chunk)) mapped, the ones above released (only below `upto` bytes: those above are left)
+  void resize(size_t bytes, size_t upto = SIZE_MAX);
   bool mapped(size_t i) const { return handles_[i] != 0; }
   size_t chunk() const { return chunk_; }
   size_t chunks() const { return handles_.size(); }
-  size_t mapped_bytes() const;
+  size_t mapped_bytes() const;  // device chunks (not aliases)
+  size_t host_bytes() const;    // host chunks
   unsigned char* base() const { return base_; }
 
  private:
   unsigned char* base_ = nullptr;
   size_t chunk_ = 0;
   std::vector<unsigned long long> handles_;
+  std::vector<char> host_;     // [chunk] mapped to host memory
+  std::vector<size_t> span_;   // [chunk] the chunks of the allocation that starts there (0: none starts there)
+  std::vector<char> alias_;    // [chunk] another area's memory (alias)
 };
 
 struct Budget {

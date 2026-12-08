@@ -87,16 +87,18 @@ Pool::~Pool() {
 namespace {
 
 // Maps fresh device memory of `bytes` at `at`; returns its handle.
-unsigned long long vmm_map(CUdeviceptr at, size_t bytes, const std::string& what) {
+unsigned long long vmm_map(CUdeviceptr at, size_t bytes, const std::string& what, bool host = false) {
   const Vmm& v = vmm_api();
   int dev = 0;
   Q27_CUDA(cudaGetDevice(&dev));
-  const CUmemAllocationProp prop = vmm_prop(dev);
+  CUmemAllocationProp prop = vmm_prop(dev);
+  if (host) prop.location.type = CU_MEM_LOCATION_TYPE_HOST, prop.location.id = 0;
   CUmemGenericAllocationHandle h;
-  if (v.create(&h, bytes, &prop, 0) != CUDA_SUCCESS) fail(what + ": cuMemCreate failed (out of VRAM?)");
+  if (v.create(&h, bytes, &prop, 0) != CUDA_SUCCESS)
+    fail(what + (host ? ": cuMemCreate of host memory failed (out of RAM?)" : ": cuMemCreate failed (out of VRAM?)"));
   CUmemAccessDesc acc;
   std::memset(&acc, 0, sizeof acc);
-  acc.location = prop.location;
+  acc.location = vmm_prop(dev).location;  // (the device reads and writes it)
   acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
   if (v.map(at, bytes, 0, h, 0) != CUDA_SUCCESS || v.access(at, bytes, &acc, 1) != CUDA_SUCCESS) {
     v.unmap(at, bytes);
@@ -131,40 +133,77 @@ void VmmArea::reserve(size_t bytes, size_t chunk) {
   Q27_CHECK(v.reserve(&b, n * chunk, chunk, 0, 0) == CUDA_SUCCESS, "VmmArea: cuMemAddressReserve failed");
   base_ = reinterpret_cast<unsigned char*>(b), chunk_ = chunk;
   handles_.assign(n, 0);
+  host_.assign(n, 0);
+  span_.assign(n, 0);
+  alias_.assign(n, 0);
 }
 
-void VmmArea::map(size_t i) {
-  Q27_CHECK(i < handles_.size() && !handles_[i], "VmmArea: chunk mapped twice");
-  handles_[i] = vmm_map(CUdeviceptr(base_) + i * chunk_, chunk_, "VmmArea");
+void VmmArea::alias(size_t i, const VmmArea& src, size_t si) {
+  Q27_CHECK(si < src.span_.size() && src.span_[si] && !src.host_[si], "VmmArea: no allocation to alias");
+  const size_t n = src.span_[si];
+  Q27_CHECK(chunk_ == src.chunk_ && i + n <= handles_.size(), "VmmArea: alias past its reservation");
+  for (size_t j = i; j < i + n; j++) Q27_CHECK(!handles_[j], "VmmArea: chunk mapped twice");
+  const Vmm& v = vmm_api();
+  int dev = 0;
+  Q27_CUDA(cudaGetDevice(&dev));
+  CUmemAccessDesc acc;
+  std::memset(&acc, 0, sizeof acc);
+  acc.location = vmm_prop(dev).location;
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  const CUdeviceptr at = CUdeviceptr(base_) + i * chunk_;
+  const auto h = CUmemGenericAllocationHandle(src.handles_[si]);
+  if (v.map(at, n * chunk_, 0, h, 0) != CUDA_SUCCESS || v.access(at, n * chunk_, &acc, 1) != CUDA_SUCCESS)
+    fail("VmmArea: cuMemMap / cuMemSetAccess of an alias failed");
+  for (size_t j = i; j < i + n; j++) handles_[j] = src.handles_[si], alias_[j] = 1;
+  span_[i] = n;
+}
+
+void VmmArea::map(size_t i, bool host, size_t n) {
+  Q27_CHECK(n >= 1 && i + n <= handles_.size(), "VmmArea: mapped past its reservation");
+  for (size_t j = i; j < i + n; j++) Q27_CHECK(!handles_[j], "VmmArea: chunk mapped twice");
+  const unsigned long long h = vmm_map(CUdeviceptr(base_) + i * chunk_, n * chunk_, "VmmArea", host);
+  for (size_t j = i; j < i + n; j++) handles_[j] = h, host_[j] = host;
+  span_[i] = n;
 }
 
 void VmmArea::unmap(size_t i) {
-  Q27_CHECK(i < handles_.size() && handles_[i], "VmmArea: chunk released twice");
+  Q27_CHECK(i < handles_.size() && handles_[i] && span_[i], "VmmArea: chunk released twice");
   const Vmm& v = vmm_api();
+  const size_t n = span_[i];
   const CUdeviceptr at = CUdeviceptr(base_) + i * chunk_;
-  if (v.unmap(at, chunk_) != CUDA_SUCCESS || v.release(CUmemGenericAllocationHandle(handles_[i])) != CUDA_SUCCESS)
+  if (v.unmap(at, n * chunk_) != CUDA_SUCCESS ||
+      (!alias_[i] && v.release(CUmemGenericAllocationHandle(handles_[i])) != CUDA_SUCCESS))
     fail("VmmArea: cuMemUnmap / cuMemRelease failed");
-  handles_[i] = 0;
+  for (size_t j = i; j < i + n; j++) handles_[j] = 0, host_[j] = 0, alias_[j] = 0;
+  span_[i] = 0;
 }
 
-void VmmArea::resize(size_t bytes) {
-  const size_t n = (bytes + chunk_ - 1) / chunk_;
-  Q27_CHECK(n <= handles_.size(), "VmmArea: resized past its reservation");
-  for (size_t i = 0; i < handles_.size(); i++)
+void VmmArea::resize(size_t bytes, size_t upto) {
+  const size_t n = (bytes + chunk_ - 1) / chunk_, top = std::min(handles_.size(), upto / chunk_);
+  Q27_CHECK(n <= top, "VmmArea: resized past its reservation");
+  for (size_t i = 0; i < top; i++)
     if (i < n && !handles_[i]) map(i);
-    else if (i >= n && handles_[i]) unmap(i);
+    else if (i >= n && handles_[i] && span_[i]) unmap(i);
 }
 
 size_t VmmArea::mapped_bytes() const {
-  return size_t(std::count_if(handles_.begin(), handles_.end(), [](unsigned long long h) { return h != 0; })) * chunk_;
+  size_t n = 0;
+  for (size_t i = 0; i < handles_.size(); i++) n += handles_[i] && !host_[i] && !alias_[i];
+  return n * chunk_;
+}
+
+size_t VmmArea::host_bytes() const {
+  return size_t(std::count(host_.begin(), host_.end(), char(1))) * chunk_;
 }
 
 VmmArea::~VmmArea() {
   if (!base_) return;
   const Vmm& v = vmm_api();
   for (size_t i = 0; i < handles_.size(); i++)
-    if (handles_[i])
-      v.unmap(CUdeviceptr(base_) + i * chunk_, chunk_), v.release(CUmemGenericAllocationHandle(handles_[i]));
+    if (handles_[i] && span_[i]) {
+      v.unmap(CUdeviceptr(base_) + i * chunk_, span_[i] * chunk_);
+      if (!alias_[i]) v.release(CUmemGenericAllocationHandle(handles_[i]));
+    }
   v.addr_free(CUdeviceptr(base_), handles_.size() * chunk_);
 }
 

@@ -502,7 +502,9 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
 
 
 # ---------------------------------------------------------------------------------------------------------------
-kv_ram = float(os.environ.get("QJET_KV_RAM_GIB") or 0) > 0  # checkpoints move to host RAM instead of being evicted
+# checkpoints move to host RAM instead of being evicted (QJET_KV_RAM_GIB), or the pool has room in host RAM for them
+# (QWEN4_KV_RAM_GIB)
+kv_ram = any(float(os.environ.get(v) or 0) > 0 for v in ("QJET_KV_RAM_GIB", "QWEN4_KV_RAM_GIB"))
 
 
 def main():

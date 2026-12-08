@@ -299,14 +299,15 @@ void Qwen4Model::cache_stats(int64_t* out) const {
   // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page); then
   // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, checkpoints moved there, brought back; then (QWEN4_EXPERTS_LEND)
   // the pages the pool has now, the MiB of experts and of prefill staging buffers lent to it. With lending the pool's
-  // pages and the free ones count the pages it can still grow by.
-  const int64_t grow = lend_on_ ? kv_cap_pages_ - pool_pages_ : 0;
+  // pages and the free ones count the pages it can still grow by (QWEN4_KV_RAM_GIB: and the host pages, which the
+  // pages it has now include once mapped).
+  const int64_t grow = kv_vmm_ ? kv_cap_pages_ - pool_pages_ + kvr_cap_ - kvr_pages_ : 0;
   const int64_t v[18] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
                          cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()) + grow, ckpt_pages(),
-                         pool_pages_ + grow, 0,
+                         pool_pages_ + kvr_pages_ + grow, 0,
                          int64_t(std::count_if(slot_mem_.begin(), slot_mem_.end(), [](char* m) { return m != nullptr; })),
                          int64_t(kvh_chunks_.size()) * kKvhChunk - int64_t(kvh_free_.size()), kvh_moved_, kvh_back_,
-                         pool_pages_, int64_t(ex_lent_ >> 20),
+                         pool_pages_ + kvr_pages_, int64_t(ex_lent_ >> 20),
                          ex_stage_lent_ ? int64_t((ex_sva_->chunks() * ex_sva_->chunk()) >> 20) : 0};
   memcpy(out, v, sizeof v);
 }
@@ -337,7 +338,11 @@ std::string Qwen4Model::memory_report() const {
        {{ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_},
         {"experts in host RAM (pinned)", ex_host_bytes_ + hextra}});
   pool("state cache", true, {{"prefix cache checkpoints (STATE_HOST_CACHE)", slot_mem_.size() * area_bytes_}});
-  if (kvh_budget_) pool("KV in host RAM", true, {{"checkpoint KV pages (QJET_KV_RAM_GIB)", kvh_budget_}});
+  size_t kvr = 0;
+  for (const auto& a : kv_va_) kvr += a->host_bytes();
+  if (kvh_budget_ || kvr)
+    pool("KV in host RAM", true, {{"checkpoint KV pages (QJET_KV_RAM_GIB)", kvh_budget_},
+                                  {"QSA K / V pages (QWEN4_KV_RAM_GIB)", kvr}});
   r += "slots\t" + std::to_string(slot_mem_.size()) + "\t" + std::to_string(area_bytes_) + "\n";
   r += "kvpage\t" + std::to_string(kvh_page_bytes_) + "\n";
   return r;
