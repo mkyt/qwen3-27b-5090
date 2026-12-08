@@ -93,6 +93,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   Q27_CHECK(running <= 1, "spec_step_lanes: the running sequence twice");
   seq_quiesce();  // (the running sequence's step launched ahead dropped)
   spec_k_ = 0, spec_dd_ = -1;
+  lane_staged_nd_ = 0;
   lanes_.assign(n, Lane{});
   for (int z = 0; z < n; z++) lanes_[z].area = lanes[z];
   // The rows of the step: kSpecMax per lane at most, and what the buffers hold (kMaxBatchRows, the prefill chunk, the
@@ -102,17 +103,24 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   const int dcap = rows / n - 1;
   Q27_CHECK(dcap >= 0, "spec_step_lanes: too many lanes for the step's rows");
   // The parked lanes' positions and page tables into their slots; pages for the step (before anything is launched:
-  // a KvFull leaves every sequence as it was).
+  // a KvFull leaves every sequence as it was). The positions in one copy (the running lane's slot is not read); of a
+  // page table only the entries that differ from the slot's (its pinned copy: the slot usually held the same
+  // sequence the step before, with the same pages).
   for (int z = 0; z < n; z++) {
     if (lanes_[z].area < 0) continue;
     const SeqHost& h = areas_[lanes_[z].area].h;
     lane_pos_h_[z] = h.pos;
-    Q27_CUDA(cudaMemcpyAsync(lane_pos_d_ + z, lane_pos_h_ + z, sizeof(int), cudaMemcpyHostToDevice, s_));
-    if (!h.pt.empty()) {
-      memcpy(lane_pt_h_[z], h.pt.data(), h.pt.size() * sizeof(int));
-      Q27_CUDA(cudaMemcpyAsync(lane_pt_d_[z], lane_pt_h_[z], h.pt.size() * sizeof(int), cudaMemcpyHostToDevice, s_));
+    const int np = int(h.pt.size());
+    int i0 = 0, i1 = np;
+    while (i0 < np && lane_pt_h_[z][i0] == h.pt[i0]) i0++;
+    while (i1 > i0 && lane_pt_h_[z][i1 - 1] == h.pt[i1 - 1]) i1--;
+    if (i0 < i1) {
+      memcpy(lane_pt_h_[z] + i0, h.pt.data() + i0, size_t(i1 - i0) * sizeof(int));
+      Q27_CUDA(cudaMemcpyAsync(lane_pt_d_[z] + i0, lane_pt_h_[z] + i0, size_t(i1 - i0) * sizeof(int),
+                               cudaMemcpyHostToDevice, s_));
     }
   }
+  Q27_CUDA(cudaMemcpyAsync(lane_pos_d_, lane_pos_h_, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, s_));
   each_lane([&](int, int, int) {
     Q27_CHECK(spec_left_ > 0, "spec_step_lanes: max_new tokens already output, or an end-of-sequence id");
     if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
@@ -137,6 +145,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
     try {
       Lane& l = lanes_[z];
       h_io_[0] = spec_last_;  // (the anchor; the drafters set it too)
+      lane_anc_h_[z] = spec_last_;
       if (batch) {
         l.src = kDFlash, l.D = std::min({lane_dmax, dcap, max_tokens_ - pos_ - 1});
         max_d = std::max(max_d, l.D);
@@ -155,7 +164,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
       }
       l.k = l.D + 1, l.r0 = r0;
       r0 += l.k;
-      Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0, h_io_, 4, cudaMemcpyHostToDevice, s_));
+      if (!batch) Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0, h_io_, 4, cudaMemcpyHostToDevice, s_));
       if (l.D && !batch)
         Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0 + 1, l.src == kMtp ? mtp_out_d_ : df_out_, size_t(l.D) * 4,
                                  cudaMemcpyDeviceToDevice, s_));
@@ -168,14 +177,27 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   }
   if (!batch) return;
   const int nd = std::clamp(max_d, 1, DF::kDraft);
-  std::vector<int> key = {-2, n, nd};  // (the pointers: the lanes' areas, slots and draft count)
-  for (const Lane& l : lanes_) key.push_back(l.area);
-  lanes_graph(key, [&] { df_draft_lanes_body(nd); });
-  each_lane([&](int z, int r, int) {
-    const int D = lanes_[z].D;
-    const int32_t* d = df_out_ + size_t(z) * nd;
-    Q27_CUDA(cudaMemcpyAsync(io_drafts(), d, size_t(D) * 4, cudaMemcpyDeviceToHost, s_));
-    Q27_CUDA(cudaMemcpyAsync(ids_d_ + r + 1, d, size_t(D) * 4, cudaMemcpyDeviceToDevice, s_));
+  // (the pointers: the lanes' areas, slots, draft counts and rows; the copies of each lane's anchor and drafts in the
+  // graph too: the verify's tokens and the commit's)
+  std::vector<int> key = {-2, n, nd};
+  for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.D});
+  lanes_graph(key, [&] {
+    const int B = df_draft_lanes_body(nd);
+    qw4::DfLaneRows L{};
+    for (int z = 0; z < n; z++) L.r[z] = lanes_[z].r0, L.D[z] = lanes_[z].D;
+    qw4::df_lanes_rows(df_lids_, B, df_out_, nd, L, n, ids_d_, s_);
+    Q27_CUDA(cudaMemcpyAsync(lane_drafts_h_, df_out_, size_t(n) * nd * 4, cudaMemcpyDeviceToHost, s_));
+  });
+  lane_staged_nd_ = nd;
+}
+
+// The staged drafts of a batched DFlash 2 draft (after a sync) to each lane's io_drafts(): the commit's tokens.
+void Qwen4Model::lanes_unstage() {
+  const int nd = lane_staged_nd_;
+  if (!nd) return;
+  lane_staged_nd_ = 0;
+  each_lane([&](int z, int, int) {
+    memcpy(io_drafts(), lane_drafts_h_ + size_t(z) * nd, size_t(lanes_[z].D) * 4);
   });
 }
 
@@ -243,6 +265,7 @@ void Qwen4Model::lane_commit_body(int n) {
 void Qwen4Model::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
   lanes_draft(lanes, n);
   Q27_CUDA(cudaStreamSynchronize(s_));
+  lanes_unstage();
   for (int z = 0; z < n; z++) {
     lane_bind(z);
     const Lane& l = lanes_[z];
@@ -312,6 +335,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     lane_bind(z);
   }
   Q27_CUDA(cudaStreamSynchronize(s_));
+  lanes_unstage();
   for (int z = 0; z < n; z++) {
     lane_bind(z);
     const Lane& l = lanes_[z];

@@ -439,6 +439,11 @@ class Qwen4Model {
   std::vector<size_t> region_off_;  // offsets of seq_regions in an area
   int* lane_pos_d_ = nullptr;   // [kMaxLanes]: a parked lane's position (slot z)
   int* lane_pos_h_ = nullptr;   // (pinned)
+  // A batched DFlash 2 draft's anchors (pinned, then the device's) and its drafts as the device left them (pinned,
+  // nd a lane: lanes_unstage copies them to each lane's io_drafts() after the step's sync; 0: none staged).
+  int32_t *lane_anc_h_ = nullptr, *lane_anc_d_ = nullptr, *lane_drafts_h_ = nullptr;
+  int lane_staged_nd_ = 0;
+  void lanes_unstage();
   std::vector<int*> lane_pt_d_, lane_pt_h_, lane_io_;  // per slot: page table (device, pinned), h_io_ (pinned)
   int32_t* lane_out_d_ = nullptr;   // [kMaxLanes][1 + kSpecMax]: the sampler's results
   Logprobs *lane_lp_d_ = nullptr, *lane_lp_h_ = nullptr;
@@ -595,8 +600,7 @@ class Qwen4Model {
   float2* df_xds_ = nullptr;
   void df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y);  // q8_1 of x, then y = x . W^T
   int32_t* df_ids_ = nullptr;  // [8]: the anchor, mask x 7
-  // a batched step's blocks (df_draft_lanes_body: nd + 1 rows each when trimmed) and the mask ids they start from
-  int32_t *df_lids_ = nullptr, *df_masks_ = nullptr;
+  int32_t* df_lids_ = nullptr;  // a batched step's blocks (df_draft_lanes_body: nd + 1 rows each when trimmed)
   float *df_x_ = nullptr, *df_hn_ = nullptr, *df_hc_ = nullptr, *df_coef_ = nullptr, *df_qkv_ = nullptr, *df_q_ = nullptr,
         *df_ao_ = nullptr, *df_y_ = nullptr, *df_gu_ = nullptr, *df_act_ = nullptr;  // block rows
   float *df_hp_ = nullptr, *df_cv_ = nullptr, *df_lat_ = nullptr;
@@ -609,7 +613,7 @@ class Qwen4Model {
   void df_ctx_proj(int n);
   void df_ctx_store(int r0, int n);         // the context of n kept rows (positions *pos_d_ - n ..)
   void df_draft_body();
-  void df_draft_lanes_body(int nd);  // (lanes.cc's batched step: every lane's block)
+  int df_draft_lanes_body(int nd);    // (lanes.cc's batched step: every lane's block)
   // Vision
   struct MmSpan {
     int start, gh, gw, row;  // positions start .. start + gh * gw - 1, rows of mm_ from row (-1: none yet)

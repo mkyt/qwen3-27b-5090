@@ -250,6 +250,15 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
 // projection), then the walk -> out [7].
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
                const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd = 7);
+// A batched step's blocks of B rows: lids[z B] = anc[z], the other rows mask (mask: the mask token's id).
+void df_lanes_ids(const int32_t* anc, int n, int B, int32_t mask, int32_t* lids, cudaStream_t s);
+// The verify's tokens of a batched step: ids[r[z]] = lids[z B] (the anchor), ids[r[z] + 1 + i] = drafts[z nd + i] for
+// i < D[z].
+struct DfLaneRows {
+  int r[kMaxLanes], D[kMaxLanes];
+};
+void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, const DfLaneRows& L, int n, int32_t* ids,
+                   cudaStream_t s);
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
                      cudaStream_t s);

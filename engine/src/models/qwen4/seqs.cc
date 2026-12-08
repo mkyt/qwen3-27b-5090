@@ -89,9 +89,16 @@ void Qwen4Model::alloc_areas() {
   const int L = n + 1, tab = max_tokens_ / qw4::kPageTokens + 1;
   lane_pos_d_ = dalloc_t<int>(L);
   lane_pos_h_ = static_cast<int*>(pinned(size_t(L) * sizeof(int)));
+  lane_anc_h_ = static_cast<int32_t*>(pinned(size_t(L) * sizeof(int32_t)));
+  lane_anc_d_ = dalloc_t<int32_t>(L);
+  lane_drafts_h_ = static_cast<int32_t*>(pinned(size_t(L) * kSpecMax * sizeof(int32_t)));
   for (int z = 0; z < L; z++) {
     lane_pt_d_.push_back(dalloc_t<int>(tab));
     lane_pt_h_.push_back(static_cast<int*>(pinned(size_t(tab) * sizeof(int))));
+    // (the same fill on both: lanes_draft copies only the entries where a parked lane's table differs from the slot's
+    // pinned copy, which every write of the slot's device table goes through)
+    memset(lane_pt_h_.back(), 0xFF, size_t(tab) * sizeof(int));
+    Q27_CUDA(cudaMemset(lane_pt_d_.back(), 0xFF, size_t(tab) * sizeof(int)));
     lane_io_.push_back(static_cast<int*>(pinned((size_t(io_ids_) + 2 * kSpecMax * 64 + 2 + kSpecMax) * 4)));
   }
   lane_out_d_ = dalloc_t<int32_t>(size_t(L) * (1 + kSpecMax));
