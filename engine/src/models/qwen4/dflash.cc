@@ -191,9 +191,9 @@ void Qwen4Model::df_alloc() {
   df_hp_ = dalloc_t<float>(ND * DF::kSelRank);
   df_cv_ = dalloc_t<float>(ND * DF::kSelK);
   df_ci_ = dalloc_t<int32_t>(ND * DF::kSelK);
-  df_lat_ = dalloc_t<float>(DF::kDraft * DF::kSelK * DF::kSelK);
+  df_lat_ = dalloc_t<float>(size_t(nlanes_) * DF::kDraft * DF::kSelK * DF::kSelK);
   df_out_ = dalloc_t<int32_t>(ND);
-  df_ws_ = dalloc_t<float>(std::max(qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)));
+  df_ws_ = dalloc_t<float>(std::max(size_t(nlanes_) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)));
 }
 
 void Qwen4Model::df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y) {
@@ -208,6 +208,22 @@ void Qwen4Model::df_tap(int i, int T) {
                              size_t(kD) * 4, size_t(kD) * 4, n, cudaMemcpyDeviceToDevice, s_));
 }
 
+void Qwen4Model::df_ctx_proj(int n) {
+  if (n <= 0) return;
+  df_mm(df_fc_, df_taps_, DF::kCtxIn, n, df_ctx_);
+  qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, s_);
+  df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_);
+}
+
+void Qwen4Model::df_ctx_store(int r0, int n) {
+  if (n <= 0) return;
+  constexpr int KV = DF::kLayers * DF::kKv;
+  const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
+  for (int l = 0; l < DF::kLayers; l++)
+    qw4::df_qk(df_kv_ + size_t(r0) * KV + l * DF::kKv, KV, 0, 0, DF::kKvHeads * DF::kHeadDim, nullptr, df_l_[l].k_norm,
+               pos_d_, -n, n, nullptr, df_ring_k_ + l * ring, df_ring_v_ + l * ring, s_);
+}
+
 // The first n rows of df_taps_ at positions *pos_d_ - n .. *pos_d_ - 1: fc, hidden_norm, every layer's k / v, the
 // keys' norm and RoPE, into the rings.
 void Qwen4Model::df_ctx(int n) {
@@ -216,10 +232,7 @@ void Qwen4Model::df_ctx(int n) {
   qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, s_);
   constexpr int KV = DF::kLayers * DF::kKv;
   df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_);
-  const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
-  for (int l = 0; l < DF::kLayers; l++)
-    qw4::df_qk(df_kv_ + l * DF::kKv, KV, 0, 0, DF::kKvHeads * DF::kHeadDim, nullptr, df_l_[l].k_norm, pos_d_, -n, n,
-               nullptr, df_ring_k_ + l * ring, df_ring_v_ + l * ring, s_);
+  df_ctx_store(0, n);
 }
 
 // The block [anchor (from h_io_), mask x 7] at *pos_d_ .. through the drafter, the candidates and the walk -> df_out_.
@@ -282,13 +295,16 @@ void Qwen4Model::df_draft_lanes_body() {
     qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
     qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, R, df_hc_, false, s_);
     df_mm(L.qkv, df_hc_, kD, R, df_qkv_);
+    qw4::DfLanes dl{};
     each_lane([&](int z, int, int) {
-      float *rk = df_ring_k_ + l * ring, *rv = df_ring_v_ + l * ring;
-      const size_t r = size_t(z) * B;
-      qw4::df_qk(df_qkv_ + r * DF::kQkv, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm,
-                 L.k_norm, pos_d_, 0, B, df_q_ + r * AQ, rk, rv, s_);
-      qw4::df_attn(df_q_ + r * AQ, rk, rv, pos_d_, B, df_ao_ + r * AQ, df_ws_, s_);
+      dl.n = z + 1;
+      dl.pos[z] = pos_d_;
+      dl.rk[z] = df_ring_k_ + l * ring;
+      dl.rv[z] = df_ring_v_ + l * ring;
     });
+    qw4::df_qk_lanes(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, dl, B,
+                     df_q_, s_);
+    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_);
     df_mm(L.o, df_ao_, AQ, R, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, R, df_x_, true, s_);
     qw4::df_rms_rows(df_x_, kD, R, kD, L.post_norm, DF::kEps, df_hn_, s_);
@@ -308,11 +324,7 @@ void Qwen4Model::df_draft_lanes_body() {
   qw4::df_top16(logits_, n * ND, head.out, df_cv_, df_ci_, df_ws_, s_);
   if (vocab_lm_.out) qw4::map_ids(df_ci_, n * ND * DF::kSelK, vocab_ids_d_, s_);
   qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
-  for (int z = 0; z < n; z++) {
-    const size_t c = size_t(z) * ND;
-    qw4::df_select(df_cv_ + c * DF::kSelK, df_ci_ + c * DF::kSelK, df_hp_ + c * DF::kSelRank, df_pred_, df_succ_,
-                   df_ids_ + z * B, df_lat_, df_out_ + c, s_);
-  }
+  qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, B, n, ND, df_lat_, df_out_, s_);
 }
 
 void Qwen4Model::dflash_draft_launch(int32_t anchor) {

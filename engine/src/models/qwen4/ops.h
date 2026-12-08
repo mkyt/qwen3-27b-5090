@@ -222,12 +222,21 @@ void df_conv(const float* h, const float* coef, int side, const float* base, int
              cudaStream_t s);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
 // the values at voff into the ring cells of positions *pos_d + pos_add + t.
+struct DfLanes {
+  int n;
+  const int* pos[kMaxLanes];
+  float* rk[kMaxLanes];
+  float* rv[kMaxLanes];
+};
 void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
            const int* pos_d, int pos_add, int T, float* q, float* ring_k, float* ring_v, cudaStream_t s);
+void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
+                 const DfLanes& L, int B, float* q, cudaStream_t s);
 // Causal sliding-window attention of the T (<= 8) rows at positions *pos_d + t over the ring: out [T][16][128]
 // (ws: df_attn_ws_floats(), the key splits' partials).
 void df_attn(const float* q, const float* ring_k, const float* ring_v, const int* pos_d, int T, float* out, float* ws,
              cudaStream_t s);
+void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s);
 size_t df_attn_ws_floats();
 // The 16 largest values of each row of logits [rows][V] (descending, ties: the lower index) -> vals / ids [rows][16].
 // ws: df_top16_ws_floats(rows).
@@ -240,6 +249,9 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
 // projection), then the walk -> out [7].
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
                const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s);
+void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
+                     const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
+                     cudaStream_t s);
 
 // ---- speculative sampling
 // Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'), point-mass proposals: row r's

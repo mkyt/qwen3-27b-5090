@@ -174,7 +174,7 @@ void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<vo
   auto it = lgraphs_.find(key);
   if (it == lgraphs_.end()) {
     if (lgraphs_.size() >= 128) {  // (layouts come and go with the requests)
-      Q27_CUDA(cudaStreamSynchronize(s_));
+          Q27_CUDA(cudaStreamSynchronize(s_));
       for (auto& g : lgraphs_)
         if (g.second) cudaGraphExecDestroy(g.second);
       lgraphs_.clear();
@@ -194,16 +194,22 @@ void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<vo
 }
 
 // One forward over every lane's rows (ids_d_ in place), each lane's rows kept for its MTP, the lm_head of all the
-// rows and their greedy tokens into lane_top_h_.
-void Qwen4Model::lanes_verify_body(int R) {
+// rows and their top-k (topk_mode < 0: greedy top-1 into lane_top_h_; topk_mode > 0: batched topk_rows into
+// top_l_/top_i_; topk_mode == 0: deferred to per-lane sample_launch).
+void Qwen4Model::lanes_verify_body(int R, int topk_mode) {
   run(R);
   if (mtp_)
     each_lane([&](int, int r0, int k) {
       Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_ + size_t(r0) * kHD, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
     });
   mm(lm_head_, R, logits_);
-  logsoftmax_topk(logits_, R, M::kVocab, 1, top_i_, top_l_, s_);
-  Q27_CUDA(cudaMemcpyAsync(lane_top_h_, top_i_, size_t(R) * 4, cudaMemcpyDeviceToHost, s_));
+  if (dflash_) df_ctx_proj(R);
+  if (topk_mode < 0) {
+    logsoftmax_topk(logits_, R, M::kVocab, 1, top_i_, top_l_, s_);
+    Q27_CUDA(cudaMemcpyAsync(lane_top_h_, top_i_, size_t(R) * 4, cudaMemcpyDeviceToHost, s_));
+  } else if (topk_mode > 0) {
+    topk_rows(logits_, R, M::kVocab, topk_mode, top_l_, top_i_, s_);
+  }
 }
 
 // A bound lane's commit of its first n verified tokens: its recurrent states replayed in place (the verify left them
@@ -218,7 +224,7 @@ void Qwen4Model::lane_commit_body(int n) {
                       vg_ + r * M::kVHeads, vb_ + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c], int64_t(kSsmSt), GL,
                       nullptr, s_);
   qw4::ple_commit(ids_d_ + r, n, ple_prev_[c], ple_prev_[c], pkey_ + r * kHD, ple_hist_[c], ple_hist_[c], s_);
-  if (dflash_) df_ctx(n);
+  if (dflash_) df_ctx_store(lrow_, n);
   if (mtp_ && mtp_keep_ && n > 1)
     Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + r + 1, size_t(n - 1) * 4, cudaMemcpyDeviceToDevice, s_));
 }
@@ -242,12 +248,34 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   lanes_drafted_ = false;
   if (!drafted) lanes_draft(lanes, n);
   const int R = lanes_.back().r0 + lanes_.back().k;
-  // The verify: one graph per layout (the lanes' sequences, slots and rows).
-  std::vector<int> key = {par_, R};
+  // Determine top-k mode across lanes: greedy (-1), uniform simple sampled (>0), or mixed/complex (0).
+  bool any_greedy = false, all_simple = true;
+  int batch_k = -1;
+  for (int z = 0; z < n; z++) {
+    lane_bind(z);
+    if (!smp_dev()) {
+      any_greedy = true;
+      all_simple = false;
+    } else if (smp_.biased || smp_.masked || penalized() || smp_.logprobs >= 0) {
+      all_simple = false;
+    } else {
+      const int K = spec_temp_ > 0.f ? spec_topk_ : 1;
+      if (batch_k < 0) batch_k = K;
+      else if (batch_k != K) all_simple = false;
+    }
+    lane_bind(z);
+  }
+  const int topk_mode = any_greedy ? -1 : (all_simple && batch_k > 0 ? batch_k : 0);
+  // The verify: one graph per layout (the lanes' sequences, slots, rows and topk_mode).
+  std::vector<int> key = {par_, R, topk_mode};
   for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
-  lanes_on_ = true, moe_vec_max_ = kMaxBatchRows;
+  static const int lane_moe_max = [] {
+    if (const char* e = getenv("QWEN4_MOE_VEC_MAX"); e && *e) return atoi(e);
+    return kMaxBatchRows;
+  }();
+  lanes_on_ = true, moe_vec_max_ = lane_moe_max;
   try {
-    lanes_graph(key, [&] { lanes_verify_body(R); });
+    lanes_graph(key, [&] { lanes_verify_body(R, topk_mode); });
   } catch (...) {
     lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
     lanes_.clear();
@@ -259,9 +287,16 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     lane_bind(z);
     const Lane& l = lanes_[z];
     if (smp_dev()) {
-      lrow_ = l.r0, lmask_ = kLaneSlot * z;
-      sample_launch(l.k, ids_d_ + l.r0 + 1, l.D, pos_ + 1);
-      lrow_ = 0, lmask_ = 0;
+      if (topk_mode > 0) {
+        qw4::spec_chain_accept(top_l_ + size_t(l.r0) * topk_mode, top_i_ + size_t(l.r0) * topk_mode, topk_mode,
+                               topk_mode, ids_d_ + l.r0 + 1, l.D, spec_temp_, spec_topp_, spec_minp_, spec_seed_,
+                               spec_ctr_++, spec_out_d_, s_);
+        Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(l.D + 2) * 4, cudaMemcpyDeviceToHost, s_));
+      } else {
+        lrow_ = l.r0, lmask_ = kLaneSlot * z;
+        sample_launch(l.k, ids_d_ + l.r0 + 1, l.D, pos_ + 1);
+        lrow_ = 0, lmask_ = 0;
+      }
     }
     lane_bind(z);
   }
