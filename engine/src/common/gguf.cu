@@ -1593,8 +1593,21 @@ void moe_launch_one(K kernel, int slot, int A, int rows, int chunks, cudaStream_
   launch_pdl(kernel, dim3(unsigned(rows / 32 / per), unsigned(A)), dim3(nw * 32), size_t(nw * slot), s, p);
 }
 
+template <GgType kT>
+__device__ __forceinline__ void moe_issue_one(const uint8_t* base, int chunks, int c, uint32_t slot) {
+  constexpr int U = gg_unit_bytes(kT);
+  const int lane = threadIdx.x % 32;
+  const uint8_t* t0 = base + int64_t(c) * 16 * U;
+  const uint8_t* t1 = t0 + int64_t(chunks) * 16 * U;
+  for (int i = lane; i < 2 * U; i += 32)
+    cp_async16(slot + 16 * i, (i < U ? t0 : t1 - 16 * U) + 16 * i);
+  cp_async_commit();
+}
+
 // Grouped small-tile fused MoE kernel: each CTA processes one tile of 1..kMoeVecTile tokens assigned to the same
 // expert, loading and decoding each weight chunk ONCE and multiplying against all tokens in the tile.
+// Uses a single 32*U weight slot per warp (even for gate_up) so gate and up pipeline via cp.async while halving
+// shared memory and weight registers for 2x CTA occupancy on sm_120.
 constexpr int kMoeVecTile = 4;
 
 template <GgType kT, bool kGateUp, bool kSmemAct>
@@ -1614,19 +1627,18 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMo
 #pragma unroll
   for (int m = 0; m < kMoeVecTile; m++)
     tok[m] = m < cnt ? (kGateUp ? int64_t(p.map[m0 + m]) : int64_t(m0 + m)) : 0;
-  uint8_t* slot_p = smem + warp * kN * 32 * U;
-  uint8_t* act_base = smem + nw * kN * 32 * U;
+  uint8_t* slot_p = smem + warp * 32 * U;
+  uint8_t* act_base = smem + nw * 32 * U;
   const int ab = moe_act_bytes(p.K);
   if constexpr (kSmemAct) {
     for (int m = 0; m < cnt; m++)
       moe_stage(act_base + m * ab, p.a + tok[m] * p.K, p.ds + tok[m] * (p.K / kQ8Block), p.K);
   }
   const int64_t off = int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
-  const uint8_t* base[kN];
-  base[0] = p.w0 + off;
-  if constexpr (kGateUp) base[kN - 1] = p.w1 + off;
+  const uint8_t* base0 = p.w0 + off;
+  const uint8_t* base1 = kGateUp ? (p.w1 + off) : nullptr;
   const uint32_t slot = uint32_t(__cvta_generic_to_shared(slot_p));
-  if (live) moe_issue<kT, kN>(base, chunks, kw, slot);
+  if (live) moe_issue_one<kT>(base0, chunks, kw, slot);
   if constexpr (kSmemAct) {
     cp_async_wait<0>();
     __syncthreads();
@@ -1635,38 +1647,49 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMo
   if (live) {
     const uint8_t* mine = slot_p + (lane / 16) * 16 * U + (lane % 16) * U;
     const int kb = p.K / kQ8Block;
+    auto dot_chunk = [&](const uint32_t (&w)[U / 4], int c, int j) {
+#pragma unroll
+      for (int u = 0; u < kChunk / 32; u++) {
+        const auto rw = decode_row<kT>(w, u);
+#pragma unroll
+        for (int m = 0; m < kMoeVecTile; m++) {
+          if (m < cnt) {
+            const int8_t* xs;
+            float2 da;
+            if constexpr (kSmemAct) {
+              const uint8_t* am = act_base + m * ab;
+              xs = reinterpret_cast<const int8_t*>(am) + c * kChunk + 32 * u;
+              da = reinterpret_cast<const float2*>(am + p.K)[c * 8 + u];
+            } else {
+              xs = p.a + tok[m] * p.K + c * kChunk + 32 * u;
+              da = p.ds[tok[m] * kb + c * 8 + u];
+            }
+            acc[m][j] = vec_sub<kT>(rw, xs, da, acc[m][j]);
+          }
+        }
+      }
+    };
     for (int c = kw; c < chunks; c += ks) {
       if (!kSmemAct || c != kw) {
         cp_async_wait<0>();
         __syncwarp();
       }
-      uint32_t w[kN][U / 4];
-#pragma unroll
-      for (int j = 0; j < kN; j++) lds_unit<kT>(w[j], mine + j * 32 * U);
+      uint32_t w[U / 4];
+      lds_unit<kT>(w, mine);
       __syncwarp();
-      if (c + ks < chunks) moe_issue<kT, kN>(base, chunks, c + ks, slot);
-#pragma unroll
-      for (int u = 0; u < kChunk / 32; u++) {
-#pragma unroll
-        for (int j = 0; j < kN; j++) {
-          const auto rw = decode_row<kT>(w[j], u);
-#pragma unroll
-          for (int m = 0; m < kMoeVecTile; m++) {
-            if (m < cnt) {
-              const int8_t* xs;
-              float2 da;
-              if constexpr (kSmemAct) {
-                const uint8_t* am = act_base + m * ab;
-                xs = reinterpret_cast<const int8_t*>(am) + c * kChunk + 32 * u;
-                da = reinterpret_cast<const float2*>(am + p.K)[c * 8 + u];
-              } else {
-                xs = p.a + tok[m] * p.K + c * kChunk + 32 * u;
-                da = p.ds[tok[m] * kb + c * 8 + u];
-              }
-              acc[m][j] = vec_sub<kT>(rw, xs, da, acc[m][j]);
-            }
-          }
-        }
+      if constexpr (kGateUp) {
+        moe_issue_one<kT>(base1, chunks, c, slot);
+      } else if (c + ks < chunks) {
+        moe_issue_one<kT>(base0, chunks, c + ks, slot);
+      }
+      dot_chunk(w, c, 0);
+      if constexpr (kGateUp) {
+        cp_async_wait<0>();
+        __syncwarp();
+        lds_unit<kT>(w, mine);
+        __syncwarp();
+        if (c + ks < chunks) moe_issue_one<kT>(base0, chunks, c + ks, slot);
+        dot_chunk(w, c, 1);
       }
     }
   }
@@ -1704,14 +1727,17 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMo
 }
 
 template <GgType kT, bool kGateUp>
-void moe_launch_grouped_vec(int slot, int max_tiles, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
-  // Match moe_launch_one's nw/ks across all quant types for bit-exactness; stage activations in smem whenever they fit.
-  constexpr int kMax = 99 * 1024, kRed = kMoeWarps * 2 * 32 * 4;
-  constexpr int kRefDyn = kMax - int(sizeof(MoeAct)) - kRed;
+void moe_launch_grouped_vec(int ref_slot, int max_tiles, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
+  // Match moe_launch_one's nw/ks across all quant types for bit-exactness; stage activations in smem only when
+  // doing so preserves 2 CTAs/SM (<= 49 KiB on sm_120's 100 KiB smem) or when already at 1 CTA/SM.
+  constexpr int kMax = 99 * 1024, kHalf = 49 * 1024, kRed = kMoeWarps * (kGateUp ? 2 : 1) * 32 * 4;
+  constexpr int kRefDyn = kMax - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
   int nw = kMoeWarps;
-  while (nw > 1 && nw * slot > kRefDyn) nw /= 2;
+  while (nw > 1 && nw * ref_slot > kRefDyn) nw /= 2;
+  const int slot = 32 * gg_unit_bytes(kT);
   const int act_bytes = kMoeVecTile * moe_act_bytes(p.K);
-  const bool smem_act = nw * slot + act_bytes + kRed <= kMax;
+  const int base_smem = nw * slot + kRed;
+  const bool smem_act = (base_smem <= kHalf) ? (base_smem + act_bytes <= kHalf) : (base_smem + act_bytes <= kMax);
   const int dyn = nw * slot + (smem_act ? act_bytes : 0);
   const auto launch = [&](auto kernel) {
     static thread_local std::vector<const void*> set;
