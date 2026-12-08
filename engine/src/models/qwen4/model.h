@@ -794,6 +794,11 @@ class Qwen4Model {
   unsigned long long* runi_ = nullptr;
   std::string rstat_path_;
   void route_stats_dump();
+  // The shared expert as the one expert of gg_moe_grouped_vec_* (batched steps): the identity map [kMaxBatchRows] and
+  // a tile table per row count T, at sh_tiles_ + sh_toff_[T] (built once: they depend on T only).
+  int32_t* sh_map_ = nullptr;
+  int4* sh_tiles_ = nullptr;
+  std::vector<int> sh_toff_;
   // PLE
   int32_t* prow_ = nullptr;
   float *pemb_ = nullptr, *pkey_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr;

@@ -1750,7 +1750,35 @@ __global__ void __launch_bounds__(kGroupThreads) moe_group_kernel(const int32_t*
   __syncthreads();
   for (int a = threadIdx.x; a < A; a += blockDim.x) slot[a] = atomicAdd(&cnt[eids[a]], 1);
   __syncthreads();
-  if (threadIdx.x == 0) {  // (E is small: a serial scan)
+  if (E <= int(blockDim.x)) {  // exclusive scans of the counts and the tile counts across the block
+    __shared__ int2 wsum[kGroupThreads / 32];
+    __shared__ int2 total;
+    const int e = threadIdx.x, lane = e % 32, w = e / 32;
+    const int c = e < E ? cnt[e] : 0, tc = (c + tile_rows - 1) / tile_rows;
+    int o = c, to = tc;  // (inclusive within the warp)
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int a = __shfl_up_sync(0xffffffffu, o, d), b = __shfl_up_sync(0xffffffffu, to, d);
+      if (lane >= d) o += a, to += b;
+    }
+    if (lane == 31) wsum[w] = make_int2(o, to);
+    __syncthreads();
+    if (w == 0) {
+      const int nw = int(blockDim.x) / 32;
+      int2 v = lane < nw ? wsum[lane] : make_int2(0, 0);
+      int so = v.x, st = v.y;
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        const int a = __shfl_up_sync(0xffffffffu, so, d), b = __shfl_up_sync(0xffffffffu, st, d);
+        if (lane >= d) so += a, st += b;
+      }
+      if (lane < nw) wsum[lane] = make_int2(so - v.x, st - v.y);  // (exclusive: the warps before)
+      if (lane == nw - 1) total = make_int2(so, st);
+    }
+    __syncthreads();
+    if (e < E) off[e] = wsum[w].x + o - c, toff[e] = wsum[w].y + to - tc;
+    for (int i = total.y + threadIdx.x; i < max_tiles; i += blockDim.x) tiles[i] = make_int4(-1, 0, 0, 0);
+  } else if (threadIdx.x == 0) {  // (a serial scan)
     int o = 0, to = 0;
     for (int e = 0; e < E; e++) {
       off[e] = o, toff[e] = to;

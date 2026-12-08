@@ -1471,6 +1471,23 @@ void Qwen4Model::alloc_buffers() {
   pos_d_ = dalloc_t<int>(1);
   zeros_ = dalloc_t<int32_t>(kMaxBatchRows);
   Q27_CUDA(cudaMemset(zeros_, 0, kMaxBatchRows * 4));
+  {  // the shared expert's identity map and tile tables (tiles of gg_moe_vec_tile_rows() rows of expert 0)
+    std::vector<int32_t> map(kMaxBatchRows);
+    for (int i = 0; i < kMaxBatchRows; i++) map[i] = i;
+    sh_map_ = dalloc_t<int32_t>(kMaxBatchRows);
+    Q27_CUDA(cudaMemcpy(sh_map_, map.data(), kMaxBatchRows * 4, cudaMemcpyHostToDevice));
+    const int tr = gg_moe_vec_tile_rows();
+    std::vector<int4> tiles;
+    sh_toff_.assign(kMaxBatchRows + 1, 0);
+    for (int T = 1; T <= kMaxBatchRows; T++) {
+      sh_toff_[T] = int(tiles.size());
+      const int n = gg_moe_vec_tiles(T, 1);
+      for (int t = 0; t < n; t++)
+        tiles.push_back(t * tr < T ? make_int4(0, t * tr, T, 0) : make_int4(-1, 0, 0, 0));
+    }
+    sh_tiles_ = dalloc_t<int4>(tiles.size());
+    Q27_CUDA(cudaMemcpy(sh_tiles_, tiles.data(), tiles.size() * sizeof(int4), cudaMemcpyHostToDevice));
+  }
   io_ids_ = std::max(C, int(kSpecMax));
   Q27_CUDA(cudaHostAlloc(&h_io_, (size_t(io_ids_) + 2 * kSpecMax * 64 + 2 + kSpecMax) * 4, cudaHostAllocDefault));
 
@@ -2079,8 +2096,21 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   if (vec) {  // the shared expert on the side stream, as one expert of gg_moe_* (id 0 for every token)
     fork();
     const uint8_t* up = L.sh_gu.w + gg_tiled_bytes(L.sh_gu.type, M::kSharedInter, kD);
-    gg_moe_gate_up(L.sh_gu.type, T, 1, M::kSharedInter, kD, xq_, xds_, zeros_, L.sh_gu.w, up, shq_, shds_, s2_);
-    gg_moe_down(L.sh_down.type, T, kD, M::kSharedInter, shq_, shds_, zeros_, L.sh_down.w, sh_, s2_);
+    // Many rows (batched steps): tiles of rows decode each weight chunk once for the tile (the same per-row
+    // arithmetic as gg_moe_gate_up / gg_moe_down; QWEN4_SH_GRP_MIN, 0 = never).
+    static const int sh_grp_min = [] {
+      if (const char* e = getenv("QWEN4_SH_GRP_MIN"); e && *e) return atoi(e);
+      return 8;
+    }();
+    if (sh_grp_min > 0 && T >= sh_grp_min && T <= kMaxBatchRows) {
+      const int4* tiles = sh_tiles_ + sh_toff_[T];
+      gg_moe_grouped_vec_gate_up(L.sh_gu.type, T, 1, M::kSharedInter, kD, xq_, xds_, sh_map_, tiles, L.sh_gu.w, up,
+                                 shq_, shds_, s2_);
+      gg_moe_grouped_vec_down(L.sh_down.type, T, 1, kD, M::kSharedInter, shq_, shds_, tiles, L.sh_down.w, sh_, s2_);
+    } else {
+      gg_moe_gate_up(L.sh_gu.type, T, 1, M::kSharedInter, kD, xq_, xds_, zeros_, L.sh_gu.w, up, shq_, shds_, s2_);
+      gg_moe_down(L.sh_down.type, T, kD, M::kSharedInter, shq_, shds_, zeros_, L.sh_down.w, sh_, s2_);
+    }
   }
   // router | shared gate (a batched verify: gemv, every row as a single step's)
   if (T > kTcRows && !lanes_on_) {  // (prefill: x as BF16 on tensor cores)
