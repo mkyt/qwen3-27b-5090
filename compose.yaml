@@ -84,6 +84,7 @@ services:
       QWEN4_PLE_IO: ${QWEN4_PLE_IO:-}              # Qwen4-35B-A3B: the n-gram table read from its file on demand (ssd, default; ~0.7 GB of RAM) | in pinned RAM (ram; 11.5 GB, decode 2-9% faster)
       QWEN4_EXPERTS_RAM_GIB: ${QWEN4_EXPERTS_RAM_GIB:-}  # Qwen4-35B-A3B: GiB of experts in pinned host RAM instead of VRAM (0, default; frees VRAM for the KV, decode slower)
       QWEN4_EXPERTS_ADAPT: ${QWEN4_EXPERTS_ADAPT:-}      # with QWEN4_EXPERTS_RAM_GIB: swap experts between VRAM and RAM as the routing changes (1, default: 2:16) | 0 | every:swaps
+      QWEN4_EXPERTS_STAGE: ${QWEN4_EXPERTS_STAGE:-}      # with QWEN4_EXPERTS_RAM_GIB: prefill copies a layer's RAM experts to VRAM ahead from this many tokens (unset: auto | 0: never)
       QJET_KV_RAM_GIB: ${QJET_KV_RAM_GIB:-}              # Qwen4-35B-A3B: GiB of pinned host RAM for prefix-cache checkpoints' KV pages instead of dropping them (0, default)
       QJET_RAM_RESERVE_GIB: ${QJET_RAM_RESERVE_GIB:-}    # host RAM kept available: no start if pinned memory would leave less (2, default)
       Q27_DRAFT_BLOCK: ${Q27_DRAFT_BLOCK:-}        # DSpine: rows of a single sequence's draft block, 2..16 (default 16)

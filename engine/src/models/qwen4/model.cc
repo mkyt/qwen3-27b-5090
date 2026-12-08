@@ -150,6 +150,9 @@ Qwen4Model::~Qwen4Model() {
     cudaFreeHost(ex_host_);
   }
   if (ex_tab_h_) cudaFreeHost(ex_tab_h_);
+  if (sc_) cudaStreamDestroy(sc_);
+  for (cudaEvent_t e : {ev_copied_[0], ev_copied_[1], ev_used_[0], ev_used_[1]})
+    if (e) cudaEventDestroy(e);
   if (kvh_moved_) log("qwen4: %lld checkpoints moved to host RAM, %lld brought back", (long long)kvh_moved_, (long long)kvh_back_);
   for (char* m : kvh_chunks_) cudaFreeHost(m);
   if (ex_cnt_h_) cudaFreeHost(ex_cnt_h_);
@@ -366,6 +369,34 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
     Q27_CUDA(cudaFree(ex_scratch_));
     ex_scratch_ = nullptr, ex_scratch_bytes_ = 0;
   }
+  if (ex_host_) {
+    if (const char* st = getenv("QWEN4_EXPERTS_STAGE"); st && *st) ex_stage_min_ = atoi(st);
+    ex_stage_on_ = ex_stage_min_ != 0;
+  }
+  if (ex_stage_on_) {
+    size_t mx = 0;
+    ex_k_.assign(M::kLayers, -1);
+    for (int i = 0; i < M::kLayers; i++)
+      if (ex_hbase_[i]) ex_k_[i] = int(ex_order_.size()), ex_order_.push_back(i), mx = std::max(mx, ex_hlen_[i]);
+    size_t sum = 0;
+    for (int i : ex_order_) sum += ex_hlen_[i];
+    if (ex_stage_min_ < 0) ex_stage_min_ = std::max(64, int(8.0 * sum / ex_order_.size() / 1048576.0));
+    for (auto& b : ex_sbuf_) b = static_cast<uint8_t*>(dalloc(mx));
+    ex_ptab_.assign(M::kLayers, nullptr);
+    for (int i : ex_order_) {
+      ex_ptab_[i] = dalloc_t<const uint8_t*>(size_t(3) * M::kExperts);
+      ex_ptab_upload(i);
+    }
+    Q27_CUDA(cudaStreamSynchronize(s_));
+    Q27_CUDA(cudaStreamCreateWithFlags(&sc_, cudaStreamNonBlocking));
+    for (int j = 0; j < 2; j++) {
+      Q27_CUDA(cudaEventCreateWithFlags(&ev_copied_[j], cudaEventDisableTiming));
+      Q27_CUDA(cudaEventCreateWithFlags(&ev_used_[j], cudaEventDisableTiming));
+      Q27_CUDA(cudaEventRecord(ev_used_[j], s_));
+    }
+    log("qwen4: forwards of %d+ tokens stage the experts in RAM of %zu layers through 2 x %.0f MiB of VRAM",
+        ex_stage_min_, ex_order_.size(), mx / 1048576.0);
+  }
   out_norm_ = load_f32(f, "output_hc_norm.weight", kHD);
   load_linear(f, "output_hc_down.weight", out_down_);
   load_linear(f, "output_hc_up.weight", out_up_);
@@ -555,6 +586,8 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
   if (nram == 0) return false;
   LinearGg* const ls[3] = {&L.gate_e, &L.up_e, &L.down_e};
   std::vector<const uint8_t*> tab(3 * E);
+  if (ex_hbase_.empty()) ex_hbase_.assign(M::kLayers, nullptr), ex_hlen_.assign(M::kLayers, 0);
+  ex_hbase_[i] = ex_host_ + ex_host_used_;  // (the layer's experts in RAM follow one another from here)
   for (int m = 0; m < 3; m++) {
     const std::string name = "blk." + std::to_string(i) + "." + kExpertMats[m];
     const TensorInfo& info = f.info(name);
@@ -594,8 +627,29 @@ bool Qwen4Model::load_experts(const SafeTensors& f, int i, Layer& L) {
   auto* t = dalloc_t<const uint8_t*>(tab.size());
   Q27_CUDA(cudaMemcpy(t, tab.data(), tab.size() * sizeof(tab[0]), cudaMemcpyHostToDevice));
   memcpy(ex_tab_h_ + size_t(i) * 3 * E, tab.data(), tab.size() * sizeof(tab[0]));
+  ex_hlen_[i] = size_t(ex_host_ + ex_host_used_ - ex_hbase_[i]);
   L.etab = t;
   return true;
+}
+
+void Qwen4Model::ex_ptab_upload(int i) {
+  constexpr int E = M::kExperts;
+  static thread_local std::vector<const uint8_t*> pt;  // (pageable: the copy is synchronous with the host)
+  pt.assign(ex_tab_h_ + size_t(i) * 3 * E, ex_tab_h_ + size_t(i + 1) * 3 * E);
+  uint8_t* buf = ex_sbuf_[ex_k_[i] % 2];
+  for (auto& p : pt)
+    if (p >= ex_hbase_[i] && p < ex_hbase_[i] + ex_hlen_[i]) p = buf + (p - ex_hbase_[i]);
+  Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(ex_ptab_[i]), pt.data(), pt.size() * sizeof(void*),
+                           cudaMemcpyHostToDevice, s_));
+  Q27_CUDA(cudaStreamSynchronize(s_));
+}
+
+void Qwen4Model::ex_stage_issue(int k) {
+  const int i = ex_order_[k], b = k % 2;
+  Q27_CUDA(cudaStreamWaitEvent(sc_, ev_used_[b], 0));  // (the layer that used the buffer before is done with it)
+  Q27_CUDA(cudaMemcpyAsync(ex_sbuf_[b], ex_hbase_[i], ex_hlen_[i], cudaMemcpyHostToDevice, sc_));
+  Q27_CUDA(cudaEventRecord(ev_copied_[b], sc_));
+  ex_staged_ = k;
 }
 
 void Qwen4Model::ex_adapt() {
@@ -642,6 +696,7 @@ void Qwen4Model::ex_adapt() {
     ex_ram_[size_t(w.layer) * E + w.hot] = 0, ex_ram_[size_t(w.layer) * E + w.cold] = 1;
     Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[w.layer].etab), tab, size_t(3) * E * sizeof(void*),
                              cudaMemcpyHostToDevice, s_));
+    if (ex_stage_on_) ex_ptab_upload(w.layer);
     ex_swaps_++;
   }
 }
@@ -1285,6 +1340,13 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     return;
   }
   // Routed experts, many tokens: the assignments grouped by expert on the device, one grouped GEMM per projection.
+  // (Experts in RAM: staged into VRAM ahead, ex_stage_issue.)
+  const int sk = ex_stage_on_ && T >= ex_stage_min_ && layer >= 0 && L.etab ? ex_k_[layer] : -1;
+  if (sk >= 0) {
+    if (ex_staged_ < sk) ex_stage_issue(sk);  // (the chunk's first such layer: not ahead)
+    Q27_CUDA(cudaStreamWaitEvent(s_, ev_copied_[sk % 2], 0));
+    tg = ex_ptab_[layer], tu = tg + M::kExperts, td = tg + 2 * M::kExperts;
+  }
   const int tiles = gg_moe_tiles(A, M::kExperts);
   qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_tile_rows(), tiles, eslot_, emap_, etiles_, s_);
   qw4::gather_q8_1(xq_, xds_, emap_, A, kD, exq_, exds_, s_);
@@ -1292,6 +1354,11 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   gg_moe_grouped(L.up_e.type, A, M::kExperts, I, kD, exq_, exds_, etiles_, L.up_e.w, eu_, s_, tu);
   silu_mul_quant_q8_1(eg_, eu_, I, A, I, ehq_, ehds_, s_);
   gg_moe_grouped(L.down_e.type, A, M::kExperts, kD, I, ehq_, ehds_, etiles_, L.down_e.w, ey_, s_, td);
+  if (sk >= 0) {
+    Q27_CUDA(cudaEventRecord(ev_used_[sk % 2], s_));
+    if (sk + 1 < int(ex_order_.size())) ex_stage_issue(sk + 1);  // (the next layer's copy beside this one's rest)
+    else ex_staged_ = -1;                                         // (the next chunk starts over)
+  }
   moe_out(eslot_, T);
 }
 

@@ -251,6 +251,24 @@ class Qwen4Model {
   uint8_t* ex_stage_ = nullptr;         // VRAM: one expert's matrix while two swap
   int64_t ex_swaps_ = 0, ex_seen_ = 0, ex_seen_ram_ = 0;  // swaps, decode / verify assignments (from RAM)
   void ex_adapt();                      // between steps
+  // Prefill staging (QWEN4_EXPERTS_STAGE, on by default for long enough forwards): a layer's experts in RAM are one contiguous block of host
+  // memory (ex_hbase_, ex_hlen_; swaps keep the block). A prefill chunk copies the next such layer's block into one of
+  // two VRAM buffers on a copy stream while the current layer runs, and the grouped GEMMs read the layer's prefill
+  // table (ex_ptab_: its RAM experts pointing into the buffer, at their offsets in the block).
+  bool ex_stage_on_ = false;
+  int ex_stage_min_ = -1;  // tokens from which a forward stages (QWEN4_EXPERTS_STAGE=N; 0: never; default: 8 per MiB
+                           // of the average layer's block, where the copy starts to hide behind the GEMMs)
+  std::vector<uint8_t*> ex_hbase_;      // [kLayers] (null: no expert in RAM)
+  std::vector<size_t> ex_hlen_;
+  std::vector<int> ex_order_;           // the layers with experts in RAM, in order; ex_k_[layer]: its index (-1)
+  std::vector<int> ex_k_;
+  uint8_t* ex_sbuf_[2] = {};
+  std::vector<const uint8_t**> ex_ptab_;  // [kLayers] device tables [3][kExperts] for prefill
+  cudaStream_t sc_ = nullptr;
+  cudaEvent_t ev_copied_[2] = {}, ev_used_[2] = {};
+  int ex_staged_ = -1;                  // the index in ex_order_ whose copy was issued last in this chunk
+  void ex_ptab_upload(int layer);       // (on s_) the prefill table from ex_tab_h_
+  void ex_stage_issue(int k);           // copy ex_order_[k]'s block into buffer k % 2 (after its last use)
   void load_mtp(const std::string& path);
   void load_dflash(const std::string& dir);
   void load_draft_vocab();
