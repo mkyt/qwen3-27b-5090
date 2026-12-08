@@ -29,8 +29,8 @@ structured output and the full 262K context, with the same API and the same sett
   published as GGUF load the same way, and smaller files leave more room for the KV cache.
 - **Qwen4-35B-A3B** is a mixture of experts with 3B active parameters: the fastest of the three, 2.1x `gdnfp4`'s prefill at
   152K tokens and 1.6x its decode on code and prose (level on JSON).
-  It needs 32 GB of host RAM (an 11.5 GB n-gram embedding table stays in pinned host memory; `QWEN4_PLE_IO=ssd` reads
-  it from the SSD instead, decode 2–3% slower on Windows, 5–9% under WSL2); it is a little weaker
+  Its 11.5 GB n-gram embedding table is read from the SSD as tokens need it (`QWEN4_PLE_IO=ram` pins it in host RAM
+  instead, with 32 GB of RAM: decode 2–3% faster on Windows, 5–9% under WSL2); it is a little weaker
   than Qwen3.8-27B at parallel tool calls and Japanese ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
 
 It is not a general engine: the kernels, the memory plan and the scheduler are written for these models on this one
@@ -147,11 +147,12 @@ scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
 
 - **Weights.** 24.7 GB on the GPU as unsloth's `UD-Q4_K_XL` stores them (the experts in Q4_K to Q6_K, the other
   projections in Q8_0), run on int8 tensor cores without requantizing.
-- **The n-gram table stays in host memory.** Its 11.5 GB (IQ4_NL) are pinned in RAM, and the GPU reads the 16 rows a
-  token needs over PCIe itself, inside the CUDA graph, with no round trip to the host. With `QWEN4_PLE_IO=ssd` the table
-  stays on the SSD instead: a kernel hands the row ids to a host thread that reads them with direct I/O (kernel AIO on
-  Linux, IoRing on Windows) behind the first layer, with a row cache and read-ahead of the prompt (the same outputs;
-  [configuration](docs/configuration.md)).
+- **The n-gram table stays on the SSD.** Of its 11.5 GB (IQ4_NL) a token needs 16 rows: a kernel hands the row ids to
+  a host thread that reads them with direct I/O (kernel AIO on Linux, IoRing on Windows) behind the first layer, with a
+  row cache and read-ahead of the prompt. With `QWEN4_PLE_IO=ram` the table is pinned in RAM instead and the GPU reads
+  the rows over PCIe itself, inside the CUDA graph (the same outputs, a few percent faster;
+  [configuration](docs/configuration.md)). Host RAM is better spent on experts moved out of VRAM
+  (`QWEN4_EXPERTS_RAM_GIB`).
 - **A small KV cache.** Only the 10 attention layers keep one, in FP8 with FP8 indexer keys: 12,160 bytes per token,
   so the full 262K context fits next to the weights with four requests, the vision tower and the drafter.
 - **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
@@ -175,8 +176,8 @@ options that were tried and dropped. Task IDs in code comments (such as `P7-8`) 
   - **Linux or WSL2** with Docker and the NVIDIA Container Toolkit, or
   - **Windows** (64-bit, native): nothing else, the [Windows package](#windows-native) brings its own Python.
 - Host RAM: at least 16 GB for Qwen3.8-27B (the engine pins about 8 GB: the embedding table, the prefix cache, the
-  vision tower); 32 GB for Qwen4-35B-A3B (its n-gram table pins 11.5 GB more; with `QWEN4_PLE_IO=ssd` it stays on the
-  SSD, about 0.7 GB).
+  vision tower); 16 GB for Qwen4-35B-A3B (its n-gram table stays on the SSD, about 0.7 GB of RAM;
+  `QWEN4_PLE_IO=ram` pins 11.5 GB more, and `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM).
 - Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 280 MB
   for the serving image (an 80 MB download) or 60 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).

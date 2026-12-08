@@ -169,16 +169,54 @@ void Qwen4Model::area_free(Area& A, bool pages) {
   A.kind = kFree;
 }
 
-bool Qwen4Model::evict_one() {
-  if (ckpts_.empty()) return false;
-  auto it = std::min_element(ckpts_.begin(), ckpts_.end(),
-                             [](const Ckpt& a, const Ckpt& b) { return a.last_use < b.last_use; });
+bool Qwen4Model::evict_one(bool pages) {
+  auto lru = [&](bool on_device) {
+    auto best = ckpts_.end();
+    for (auto it = ckpts_.begin(); it != ckpts_.end(); ++it)
+      if ((!on_device || it->hp.empty()) && (best == ckpts_.end() || it->last_use < best->last_use)) best = it;
+    return best;
+  };
+  auto it = lru(pages);
+  if (it == ckpts_.end()) return false;
   Q27_CUDA(cudaStreamSynchronize(s_));  // (a restore reading its pages or its slot: done)
+  if (pages && kvh_budget_ && !it->h.pt.empty()) {
+    std::vector<int> hp;
+    if (kvh_take(int(it->h.pt.size()), hp)) {  // to RAM: the copies run before any later use of the pages (s_)
+      for (size_t i = 0; i < hp.size(); i++) page_xfer(it->h.pt[i], kvh_page(hp[i]), true);
+      for (int p : it->h.pt) page_unref(p);
+      it->h.pt.clear();
+      it->hp = std::move(hp);
+      kvh_moved_++;
+      return true;
+    }
+  }
   for (int p : it->h.pt) page_unref(p);
+  kvh_free_.insert(kvh_free_.end(), it->hp.begin(), it->hp.end());
   slot_used_[it->slot] = false;
   ckpts_.erase(it);
   cache_stats_[5]++;
   return true;
+}
+
+Qwen4Model::Ckpt& Qwen4Model::ckpt_upload(Ckpt& c0) {
+  if (c0.hp.empty()) return c0;
+  const uint64_t key = c0.last_use;  // (page_alloc may evict other checkpoints: c0 moves in ckpts_)
+  const size_t n = c0.hp.size();
+  std::vector<int> pt;
+  try {
+    for (size_t i = 0; i < n; i++) pt.push_back(page_alloc());  // (evicts only checkpoints on the device)
+  } catch (...) {
+    for (int p : pt) page_unref(p);
+    throw;
+  }
+  Ckpt& c = *std::find_if(ckpts_.begin(), ckpts_.end(), [&](const Ckpt& x) { return x.last_use == key; });
+  for (size_t i = 0; i < pt.size(); i++) page_xfer(pt[i], kvh_page(c.hp[i]), false);
+  Q27_CUDA(cudaStreamSynchronize(s_));  // (the host pages are free once copied)
+  kvh_free_.insert(kvh_free_.end(), c.hp.begin(), c.hp.end());
+  c.hp.clear();
+  c.h.pt = std::move(pt);
+  kvh_back_++;
+  return c;
 }
 
 int Qwen4Model::take_area() {
@@ -264,7 +302,7 @@ void Qwen4Model::save_ckpt(const char* area, const SeqHost& h) {
     for (size_t i = 0; i < slot_used_.size() && slot < 0; i++)
       if (slot_mem_[i] && !slot_used_[i]) slot = int(i);
     if (slot >= 0) break;
-    if (!cache_grow(1) && !evict_one()) return;
+    if (!cache_grow(1) && !evict_one(false)) return;
   }
   Ckpt c;
   c.h = h;
@@ -291,9 +329,10 @@ void Qwen4Model::save_ckpt(const char* area, const SeqHost& h) {
 // The running sequence (reset) becomes checkpoint c's: its state from the slot, its pages shared but those the
 // sequence will write, which are copied: the partial last page, and with the MTP the pages from its first kept row on
 // (the MTP writes its cells when the next token is known, which differs between the sequences).
-void Qwen4Model::restore_ckpt(Ckpt& c) {
+void Qwen4Model::restore_ckpt(Ckpt& c0) {
   reset();
-  c.last_use = ++use_clock_;
+  c0.last_use = ++use_clock_;
+  Ckpt& c = ckpt_upload(c0);  // (KvFull: the sequence stays reset, the checkpoint in RAM)
   const char* src = slot_mem_[c.slot];
   size_t off = 0;
   for (const Region& r : seq_regions()) {

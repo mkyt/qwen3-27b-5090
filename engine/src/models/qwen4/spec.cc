@@ -262,6 +262,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   spec_last_ = out[m - 1];
   if (spec_left_ != INT_MAX) spec_left_ -= m;
   if (eos) spec_left_ = 0;
+  ex_adapt();
   if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) launch_ahead();
   return m;
 }
@@ -306,9 +307,14 @@ std::string Qwen4Model::memory_report() const {
   snprintf(buf, sizeof buf, "pool\tdevice\t0\t%zu\nitem\tdevice\tweights, KV and buffers\t%zu\n", dev_bytes_,
            dev_bytes_);
   std::string r = buf;
-  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\t%s\t%zu\nslots\t%zu\t%zu\n", table_bytes_,
-           ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_,
-           slot_mem_.size(), area_bytes_);
+  snprintf(buf, sizeof buf, "pool\thost\t1\t%zu\nitem\thost\t%s\t%zu\n", table_bytes_ + ex_host_bytes_,
+           ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_);
+  r += buf;
+  if (ex_host_bytes_) {
+    snprintf(buf, sizeof buf, "item\thost\texperts in host RAM (QWEN4_EXPERTS_RAM_GIB, pinned)\t%zu\n", ex_host_bytes_);
+    r += buf;
+  }
+  snprintf(buf, sizeof buf, "slots\t%zu\t%zu\n", slot_mem_.size(), area_bytes_);
   return r + buf;
 }
 

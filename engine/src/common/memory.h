@@ -73,6 +73,16 @@ Budget make_budget();
 // The same for a device with `free` of `total` bytes free (after the CUDA context), without CUDA (Options::plan_only).
 Budget budget_for(size_t free, size_t total);
 
+// Host RAM the OS reports as available (Linux MemAvailable, Windows the available physical memory); 0 if unknown.
+size_t host_ram_available();
+// Fails unless `bytes` more of pinned host memory (for `what`) leave QJET_RAM_RESERVE_GIB (default 2) of host RAM
+// available: pinned memory cannot be swapped out, and a host that swaps stalls everything.
+void host_ram_check(size_t bytes, const std::string& what);
+
+// QJET_KV_RAM_GIB (default 0: none): pinned host memory for KV pages moved out of VRAM (the prefix cache's least
+// recently used checkpoints, before they would be dropped), in bytes.
+size_t kv_ram_budget();
+
 // Prints a breakdown of all pools and fails if the device pools exceed the budget.
 void check_and_log(const Budget& b, const std::vector<Pool*>& pools);
 

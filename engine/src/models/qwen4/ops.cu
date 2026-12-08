@@ -2221,6 +2221,35 @@ size_t qsa_attention_ws_bytes(int T, int lane_rows) {
          4;
 }
 
+namespace {
+// One CTA of 256 threads: counts[e] += the assignments to expert e; uni[0] += the distinct experts, uni[1] += 1.
+__global__ void moe_count_kernel(const int32_t* eids, int A, uint32_t* counts, unsigned long long* uni) {
+  __shared__ int seen[M::kExperts];
+  pdl_trigger();
+  pdl_wait();
+  for (int e = threadIdx.x; e < M::kExperts; e += blockDim.x) seen[e] = 0;
+  __syncthreads();
+  for (int a = threadIdx.x; a < A; a += blockDim.x) {
+    const int e = eids[a];
+    atomicAdd(&counts[e], 1u);
+    seen[e] = 1;
+  }
+  __syncthreads();
+  if (uni && threadIdx.x < 32) {
+    int n = 0;
+    for (int e = threadIdx.x; e < M::kExperts; e += 32) n += seen[e];
+    n = __reduce_add_sync(0xffffffffu, n);
+    if (threadIdx.x == 0 && uni) atomicAdd(&uni[0], (unsigned long long)n), atomicAdd(&uni[1], 1ull);
+  }
+}
+}  // namespace
+
+void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long* uni, cudaStream_t s) {
+  if (A == 0) return;
+  launch_pdl(moe_count_kernel, dim3(1), dim3(256), 0, s, eids, A, counts, uni);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s) {
   if (T == 0) return;
   launch_pdl(moe_route_kernel, dim3(blocks(T, 4)), dim3(128), 0, s, logits, ld, T, ids, w);

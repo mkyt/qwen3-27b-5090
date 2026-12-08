@@ -1,12 +1,21 @@
 #include "memory.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 
 #include <cuda.h>
 
 #include "common.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace q27 {
 
@@ -160,6 +169,40 @@ void Pool::free_owned() {
 void Pool::commit_at(void* base) {
   Q27_CHECK(!base_ && base, "pool " + name_ + ": commit_at");
   base_ = base, owned_ = false;
+}
+
+size_t host_ram_available() {
+#ifdef _WIN32
+  MEMORYSTATUSEX st{};
+  st.dwLength = sizeof(st);
+  return GlobalMemoryStatusEx(&st) ? size_t(st.ullAvailPhys) : 0;
+#else
+  FILE* f = fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t kb = 0;
+  while (fgets(line, sizeof(line), f))
+    if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+  fclose(f);
+  return kb * 1024;
+#endif
+}
+
+void host_ram_check(size_t bytes, const std::string& what) {
+  const char* e = qjet_env("QJET_RAM_RESERVE_GIB");
+  const double reserve = e && *e ? atof(e) : 2.0;
+  const size_t avail = host_ram_available();
+  if (avail == 0) return;  // (unknown: nothing to check against)
+  const size_t keep = size_t(reserve * kGiB);
+  Q27_CHECK(bytes + keep <= avail,
+            what + " needs " + std::to_string(bytes >> 20) + " MiB of pinned host memory; " +
+                std::to_string(avail >> 20) + " MiB are available and QJET_RAM_RESERVE_GIB keeps " +
+                std::to_string(keep >> 20) + " MiB free");
+}
+
+size_t kv_ram_budget() {
+  const char* e = qjet_env("QJET_KV_RAM_GIB");
+  return e && *e ? size_t(std::max(0.0, atof(e)) * kGiB) : 0;
 }
 
 Budget make_budget() {

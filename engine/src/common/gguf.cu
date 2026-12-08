@@ -952,7 +952,8 @@ __device__ __forceinline__ int gm_swz(int r, int p) {
 // the tile table (expert, first row, end row of its group in a, or expert -1: no tile) and the weights are expert e's;
 // kSplit: K split by blockIdx.z (chunks_per_split chunks each), the partials to part[split][M][N] (gemm_gg_split).
 template <GgType kT, bool kGrp, bool kSplit = false, int kTk = kMToks>
-__device__ __forceinline__ void gg_many_body(const GgParams& p, const int4* tiles, int64_t wstride) {
+__device__ __forceinline__ void gg_many_body(const GgParams& p, const int4* tiles, int64_t wstride,
+                                             const uint8_t* const* wtab = nullptr) {
   constexpr int U = gg_unit_bytes(kT);
   constexpr int kWSlot = kMRows * U;
   constexpr int kAK = gm_ak<kT, kTk>(), kAS = gm_as<kT, kTk>(), kR = kChunk / kAK, kSub = kAK / 32;
@@ -970,7 +971,7 @@ __device__ __forceinline__ void gg_many_body(const GgParams& p, const int4* tile
     pdl_wait();
     const int4 tl = tiles[blockIdx.y];
     if (tl.x < 0) return;
-    m0 = tl.y, M = tl.z, W += tl.x * wstride;
+    m0 = tl.y, M = tl.z, W = wtab ? wtab[tl.x] : W + tl.x * wstride;  // (wtab: the experts' placement)
   }
   const int ctot = p.chunks, kb = p.K / kQ8Block;
   const int cb = kSplit ? blockIdx.z * p.chunks_per_split : 0;
@@ -1163,8 +1164,8 @@ __global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_kernel(GgParams p) {
 }
 template <GgType kT>
 __global__ void __launch_bounds__(kMWarps * 32, 1) gg_many_grouped_kernel(GgParams p, const int4* tiles,
-                                                                          int64_t wstride) {
-  gg_many_body<kT, true, false, kMoeTk>(p, tiles, wstride);
+                                                                          int64_t wstride, const uint8_t* const* wtab) {
+  gg_many_body<kT, true, false, kMoeTk>(p, tiles, wstride, wtab);
 }
 
 template <GgType kT>
@@ -1185,7 +1186,8 @@ void launch_many_split(const GgParams& p, cudaStream_t s) {
 }
 
 template <GgType kT>
-void launch_many_grouped(const GgParams& p, const int4* tiles, int max_tiles, int64_t wstride, cudaStream_t s) {
+void launch_many_grouped(const GgParams& p, const int4* tiles, int max_tiles, int64_t wstride,
+                         const uint8_t* const* wtab, cudaStream_t s) {
   constexpr int smem = gm_smem<kT, kMoeTk>();
   static const bool set = [] {
     Q27_CUDA(cudaFuncSetAttribute(gg_many_grouped_kernel<kT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -1193,7 +1195,7 @@ void launch_many_grouped(const GgParams& p, const int4* tiles, int max_tiles, in
   }();
   (void)set;
   const dim3 grid(unsigned((p.N + kMRows - 1) / kMRows), unsigned(max_tiles));
-  launch_pdl(gg_many_grouped_kernel<kT>, grid, dim3(kMWarps * 32), smem, s, p, tiles, wstride);
+  launch_pdl(gg_many_grouped_kernel<kT>, grid, dim3(kMWarps * 32), smem, s, p, tiles, wstride, wtab);
 }
 
 template <GgType kT>
@@ -1224,6 +1226,8 @@ struct GgMoeParams {
   const int32_t* eids;          // [A]: the expert of assignment a (token a / topk)
   const uint8_t *w0, *w1;       // tiled experts [E * rows][K] (gate, up; down: w0 only)
   int64_t ebytes;               // bytes per expert
+  const uint8_t* const* t0;     // (or null) expert e's tiled matrix at t0[e] (t1[e]): VRAM or mapped host memory
+  const uint8_t* const* t1;
   int8_t* hq;                   // gate / up: silu(gate) * up as q8_1 [A][rows]
   float2* hds;
   float* y;                     // down: [A][rows]
@@ -1345,9 +1349,15 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_kernel(GgMoeParams p) {
   uint8_t* const act[2] = {smem + nw * kN * 32 * U, smem + nw * kN * 32 * U + moe_act_bytes(p.K)};
   const uint32_t slot = uint32_t(__cvta_generic_to_shared(slot_p));
   auto bases = [&](int a, const uint8_t* (&b)[kN]) {
-    const int64_t off = int64_t(p.eids[a]) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
-    b[0] = p.w0 + off;
-    if constexpr (kGateUp) b[kN - 1] = p.w1 + off;
+    const int e = p.eids[a];
+    const int64_t off = int64_t(2 * k) * chunks * 16 * U;
+    if (p.t0) {
+      b[0] = p.t0[e] + off;
+      if constexpr (kGateUp) b[kN - 1] = p.t1[e] + off;
+    } else {
+      b[0] = p.w0 + int64_t(e) * p.ebytes + off;
+      if constexpr (kGateUp) b[kN - 1] = p.w1 + int64_t(e) * p.ebytes + off;
+    }
   };
   auto stage = [&](int a, uint8_t* m) {
     const int64_t r = kGateUp ? a / p.topk : a;  // (gate / up: the token's row; down: the assignment's)
@@ -1521,8 +1531,9 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_gate_up_kernel(GgMoePar
   const bool live = 32 * k < p.rows;
   const int tok = a / p.topk, e = p.eids[a];
   float acc[2] = {0.f, 0.f};
-  const int64_t off = int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U;
-  const uint8_t* const base[2] = {p.w0 + off, p.w1 + off};
+  const int64_t off = int64_t(2 * k) * chunks * 16 * U;
+  const uint8_t* const base[2] = {p.t0 ? p.t0[e] + off : p.w0 + int64_t(e) * p.ebytes + off,
+                                  p.t0 ? p.t1[e] + off : p.w1 + int64_t(e) * p.ebytes + off};
   uint8_t* slot = smem + warp * 2 * 32 * U;
   moe_row_dots_one<kT, 2>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
     moe_stage_one(act, p.a + int64_t(tok) * p.K, p.ds + int64_t(tok) * (p.K / kQ8Block), p.K);
@@ -1562,7 +1573,8 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_kernel(GgMoeParams
   const bool live = 32 * k < p.rows;
   const int e = p.eids[a];
   float acc[1] = {0.f};
-  const uint8_t* const base[1] = {p.w0 + int64_t(e) * p.ebytes + int64_t(2 * k) * chunks * 16 * U};
+  const int64_t off = int64_t(2 * k) * chunks * 16 * U;
+  const uint8_t* const base[1] = {p.t0 ? p.t0[e] + off : p.w0 + int64_t(e) * p.ebytes + off};
   uint8_t* slot = smem + warp * 32 * U;
   moe_row_dots_one<kT, 1>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
     moe_stage_one(act, p.a + int64_t(a) * p.K, p.ds + int64_t(a) * (p.K / kQ8Block), p.K);
@@ -1685,11 +1697,12 @@ void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds
 
 void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a, const float2* ds,
                     const int32_t* eids, const uint8_t* wg, const uint8_t* wu, int8_t* hq, float2* hds,
-                    cudaStream_t s) {
+                    cudaStream_t s, const uint8_t* const* tg, const uint8_t* const* tu) {
   if (A == 0) return;
   Q27_CHECK(I % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_gate_up: I a multiple of 256, K of 256");
   GgMoeParams p{};
   p.A = A, p.K = K, p.rows = I, p.topk = topk, p.a = a, p.ds = ds, p.eids = eids, p.w0 = wg, p.w1 = wu;
+  p.t0 = tg, p.t1 = tu;
   p.ebytes = gg_tiled_bytes(type, I, K), p.hq = hq, p.hds = hds;
   switch (type) {
 #define Q27_GG_MOE(T) \
@@ -1706,11 +1719,11 @@ void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a,
 }
 
 void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
-                 const uint8_t* w, float* y, cudaStream_t s) {
+                 const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw) {
   if (A == 0) return;
   Q27_CHECK(N % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_down: N a multiple of 256, K of 256");
   GgMoeParams p{};
-  p.A = A, p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w;
+  p.A = A, p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w, p.t0 = tw;
   p.ebytes = gg_tiled_bytes(type, N, K), p.y = y;
   switch (type) {
 #define Q27_GG_MOE(T) \
@@ -1730,7 +1743,7 @@ int gg_moe_tiles(int A, int experts) { return (A + kMoeTk - 1) / kMoeTk + std::m
 int gg_moe_tile_rows() { return kMoeTk; }
 
 void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
-                    const uint8_t* w, float* d, cudaStream_t s) {
+                    const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw) {
   if (A == 0) return;
   Q27_CHECK(N % 16 == 0 && K % kChunk == 0, "gg_moe_grouped: N a multiple of 16, K of 256");
   GgParams p{};
@@ -1739,7 +1752,7 @@ void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t*
   const int64_t wstride = gg_tiled_bytes(type, N, K);
   switch (type) {
 #define Q27_GG_GRP(T) \
-  case T: launch_many_grouped<T>(p, tiles, gg_moe_tiles(A, experts), wstride, s); break;
+  case T: launch_many_grouped<T>(p, tiles, gg_moe_tiles(A, experts), wstride, tw, s); break;
     Q27_GG_TYPES(Q27_GG_GRP)
 #undef Q27_GG_GRP
   }

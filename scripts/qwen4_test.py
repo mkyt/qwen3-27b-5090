@@ -407,7 +407,8 @@ def suite_ckpt(eng):
         q1, q2 = [271, 33, 2308] + conv[:40], [271, 33, 1957] + conv[40:90]
         eng.reset()
         cached = eng.prefix_begin(doc + q2, at=[len(doc)])
-        check(cached == 0, f"a new document starts at 0 ({cached})")
+        # (with QJET_KV_RAM_GIB the previous drafter's checkpoint of the document survived in host RAM)
+        check(cached == 0 or (kv_ram and cached == cut), f"a new document starts at 0 ({cached})")
         out = [eng.spec_begin((doc + q2)[cached:], max_new=30, ignore_eos=True)]
         while len(out) < 30:
             out += eng.spec_step()
@@ -430,8 +431,8 @@ def suite_ckpt(eng):
         s0 = st()
         out = gen(big[:9000], 20, begin=False)[1]
         s1 = st()
-        check(s0["checkpoints"] >= 2 and s1["evicted"] > s0["evicted"],
-              f"a long prompt evicted checkpoints (evicted {s0['evicted']} -> {s1['evicted']}, "
+        check(s0["checkpoints"] >= 2 and (s1["evicted"] > s0["evicted"] or (kv_ram and s1["checkpoints"] == s0["checkpoints"])),
+              f"a long prompt evicted checkpoints (or moved them to host RAM) (evicted {s0['evicted']} -> {s1['evicted']}, "
               f"checkpoints {s0['checkpoints']} -> {s1['checkpoints']})")
         check(out == ref, "output with evictions == without")
         cached, _ = gen(big[2:6002] + o2 + [11, 12, 13], 4)
@@ -501,6 +502,9 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
 
 
 # ---------------------------------------------------------------------------------------------------------------
+kv_ram = float(os.environ.get("QJET_KV_RAM_GIB") or 0) > 0  # checkpoints move to host RAM instead of being evicted
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--suites", default=",".join(SUITES), help=f"comma-separated: {', '.join(SUITES)}")

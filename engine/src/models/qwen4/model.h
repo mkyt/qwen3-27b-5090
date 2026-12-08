@@ -210,6 +210,10 @@ class Qwen4Model {
     // MoE
     const bf16* router = nullptr;  // [264][2048]: ffn_gate_inp | ffn_gate_inp_shexp (F32 in the GGUF), rows past 257 zero
     LinearGg gate_e, up_e, down_e;  // all experts: [256 * out][in]
+    // QWEN4_EXPERTS_RAM_GIB: the experts' placement, a device table [3][kExperts] (gate, up, down) of each expert's
+    // tiled matrix, in VRAM (gate_e.w ... holding only those) or mapped pinned host memory. Null: every expert in
+    // VRAM at gate_e.w + e * its bytes.
+    const uint8_t* const* etab = nullptr;
     LinearGg sh_gu, sh_down;  // sh_gu: gate | up
     // PLE (layer kPleLayer)
     const bf16 *ple_key = nullptr, *ple_value = nullptr;
@@ -223,6 +227,30 @@ class Qwen4Model {
 
   void load(const std::string& model_path, const std::string& table_path);
   void load_layer(const SafeTensors& f, int i, Layer& L);
+  // QWEN4_EXPERTS_RAM_GIB: the experts to place in host RAM (the least used first, by the calibration's routing
+  // frequencies), and their pinned memory.
+  void plan_experts(const SafeTensors& f);
+  bool load_experts(const SafeTensors& f, int i, Layer& L);  // false: none of layer i's in RAM (loaded as before)
+  std::vector<uint8_t> ex_ram_;  // [kLayers][kExperts]: 1 in host RAM
+  uint8_t* ex_host_ = nullptr;   // the experts in RAM (pinned, mapped)
+  size_t ex_host_bytes_ = 0, ex_host_used_ = 0;
+  uint8_t* ex_scratch_ = nullptr;  // (load time: one matrix of all experts, tiled)
+  size_t ex_scratch_bytes_ = 0;
+  // Adaptive placement (QWEN4_EXPERTS_ADAPT, on by default with experts in RAM): decode / verify routing counts on
+  // the device (ex_cnt_), every ex_every_ steps read and decayed into ex_score_; then, per layer, the most used
+  // expert in RAM swaps places with the least used one in VRAM (at most ex_max_swaps_ a round) on s_ between steps:
+  // the same kernels read the table, so the outputs do not change.
+  int ex_every_ = 2, ex_max_swaps_ = 16;  // (QWEN4_EXPERTS_ADAPT=every:swaps)
+  static constexpr float kAdaptDecay = 0.85f;
+  bool ex_adapt_ = false;
+  int ex_tick_ = 0;
+  uint32_t *ex_cnt_ = nullptr, *ex_cnt_h_ = nullptr;  // [kLayers][kExperts] (ex_cnt_h_ pinned)
+  std::vector<float> ex_score_;
+  const uint8_t** ex_tab_h_ = nullptr;  // pinned mirror of the layers' tables [kLayers][3][kExperts]
+  int64_t ex_eb_[64][3] = {};           // one expert's bytes per layer and matrix
+  uint8_t* ex_stage_ = nullptr;         // VRAM: one expert's matrix while two swap
+  int64_t ex_swaps_ = 0, ex_seen_ = 0, ex_seen_ram_ = 0;  // swaps, decode / verify assignments (from RAM)
+  void ex_adapt();                      // between steps
   void load_mtp(const std::string& path);
   void load_dflash(const std::string& dir);
   void load_draft_vocab();
@@ -347,7 +375,7 @@ class Qwen4Model {
   void ple(const Layer& L, int T);
   void gdn(int i, int T);
   void qsa(const Layer& L, State& S, const int* pos, int T);  // (pos: the first token's position, device)
-  void moe(const Layer& L, int T);
+  void moe(const Layer& L, int T, int layer = -1);  // (layer: the routing statistics' row; -1 the MTP's)
   void moe_out(const int32_t* slot, int T);  // the MoE's residual update (+ rms_quant with next_norm_)
   const float* next_norm_ = nullptr;
 
@@ -529,6 +557,7 @@ class Qwen4Model {
     SeqHost h;             // h.hist: its tokens; h.pt: its pages (ceil(pos / kPageTokens), a reference each)
     int slot = -1;         // slot_mem_[slot]: its seq_regions as an area holds them
     uint64_t last_use = 0;
+    std::vector<int> hp;   // QJET_KV_RAM_GIB: its pages moved to host RAM (kvh_page), h.pt then empty
   };
   std::vector<Ckpt> ckpts_;
   std::vector<char*> slot_mem_;  // pinned [area_bytes_] each, allocated as needed (null: not yet)
@@ -545,7 +574,19 @@ class Qwen4Model {
   Area& parked(int a);
   void area_copy(Area& A, bool to_area);  // the running sequence's device state -> A (or back)
   void area_free(Area& A, bool pages);     // (pages: its pages back to the pool)
-  bool evict_one();  // the least recently used checkpoint; false: none
+  // The least recently used checkpoint; false: none. pages (a page is needed): with QJET_KV_RAM_GIB, a checkpoint on
+  // the device moves its pages to host RAM first, else one on the device is dropped (one in RAM frees no page).
+  bool evict_one(bool pages = true);
+  // QJET_KV_RAM_GIB: KV pages in pinned host memory, in chunks of kKvhChunk pages allocated as needed up to the budget.
+  static constexpr int kKvhChunk = 32;
+  std::vector<char*> kvh_chunks_;
+  std::vector<int> kvh_free_;
+  size_t kvh_budget_ = 0, kvh_page_bytes_ = 0;
+  int64_t kvh_moved_ = 0, kvh_back_ = 0;  // checkpoints moved to RAM, brought back
+  char* kvh_page(int i) const { return kvh_chunks_[i / kKvhChunk] + size_t(i % kKvhChunk) * kvh_page_bytes_; }
+  bool kvh_take(int n, std::vector<int>& out);  // n host pages (false: over the budget)
+  void page_xfer(int p, char* host, bool to_host);  // a KV page's every layer <-> host, on s_
+  Ckpt& ckpt_upload(Ckpt& c);  // its pages back from RAM (KvFull: they stay there); c's place in ckpts_ after it
   int take_area();   // a free area, -1: none
   void save_ckpt(const char* area, const SeqHost& h);  // the state in `area` (null: the running sequence's)
   void restore_ckpt(Ckpt& c);
@@ -610,6 +651,12 @@ class Qwen4Model {
   int8_t *exq_ = nullptr, *ehq_ = nullptr, *shq_ = nullptr;  // shq_: the shared expert's hidden (side stream)
   float2 *exds_ = nullptr, *ehds_ = nullptr, *shds_ = nullptr;
   int4* etiles_ = nullptr;  // gg_moe_grouped's tile table
+  // Routing statistics (QWEN4_ROUTE_STATS=file): counts [2 (decode / verify, prefill)][kLayers][kExperts] and per
+  // layer and rows (1..kMaxBatchRows) {distinct experts summed, calls}; a JSON line appended at reset() and close.
+  uint32_t* rstat_ = nullptr;
+  unsigned long long* runi_ = nullptr;
+  std::string rstat_path_;
+  void route_stats_dump();
   // PLE
   int32_t* prow_ = nullptr;
   float *pemb_ = nullptr, *pkey_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr;

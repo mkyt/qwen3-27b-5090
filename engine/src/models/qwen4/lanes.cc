@@ -311,6 +311,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   }
   lane_last_ = lanes_;
   lanes_.clear();
+  ex_adapt();
 }
 
 }  // namespace q27

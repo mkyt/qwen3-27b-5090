@@ -193,6 +193,9 @@ size_t qsa_attention_ws_bytes(int T, int lane_rows = 0);
 // Router: probs = softmax(logits [T][256], rows ld apart); ids / w [T][8]: the top 8 (descending), w normalized to
 // sum 1.
 void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s);
+// Routing statistics (QWEN4_ROUTE_STATS): counts [kExperts] += the A assignments eids [A]; uni[0] += the distinct
+// experts among them, uni[1] += 1.
+void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long* uni, cudaStream_t s);
 // The assignments (eids [A], token a / topk) grouped by expert on the device: slot [A] their grouped rows, map [A] the
 // token of each grouped row, tiles [max_tiles] the table of gg_moe_grouped (tile_rows rows each).
 void moe_group(const int32_t* eids, int A, int topk, int E, int tile_rows, int max_tiles, int32_t* slot, int32_t* map,
