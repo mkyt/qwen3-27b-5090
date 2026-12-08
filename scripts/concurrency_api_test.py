@@ -3,7 +3,8 @@
 1. turns: two conversations each get a first turn, an unrelated short request runs (a chat client's title request),
    then each conversation's second turn reuses its first turn (cached_tokens covers the prompt but its new tail),
    from the parking areas or their checkpoints;
-2. images with text at once: two image requests and two text requests sent together give the text each gives alone.
+2. images with text at once: two image requests and two text requests sent together give the text each gives alone
+   (each alone twice first, so that all of them resume from the same prefix-cache checkpoints).
    (Skipped with --no-images, e.g. a server started with VISION=off.)
 
     python3 scripts/concurrency_api_test.py [--base-url http://127.0.0.1:8000]   # (standard library only)
@@ -69,6 +70,11 @@ def main():
                 [img("astronaut.jpg"), {"type": "text", "text": "Describe this picture in detail."}],
                 [{"type": "text", "text": "List ten prime numbers and explain why each is prime."}]]
         ask = lambda content: chat([{"role": "user", "content": content}], 96)[0]
+        # Each request alone twice: the first run leaves prefix-cache checkpoints, so the second and the run together
+        # resume from the same ones. (A run that resumes cuts its prefill differently from a cold one; a chunk of 64
+        # rows or fewer takes the decode GEMMs, which round differently, and can change a greedy image description.)
+        for c in reqs:
+            ask(c)
         alone = [ask(c) for c in reqs]
         with ThreadPoolExecutor(len(reqs)) as ex:
             together = list(ex.map(ask, reqs))

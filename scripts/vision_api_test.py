@@ -6,8 +6,8 @@
 3. the same question with another image -> no reuse of the first image's tokens beyond the system prefix;
 4. two images in one message; 5. a non-data URL -> HTTP 400;
 6. the video bench/vision/colors.mp4 (red, green, blue for 3 s each; ffmpeg's lavfi colors and a drawbox moving
-   right) -> the colors in order, the change near 3 s; 7. an image and the video in one message; 8. bytes that
-   are not a video -> HTTP 400.
+   right) -> the colors in order, the change near 3 s (3 or 4 s: the model sees a time per second); 7. an image
+   and the video in one message; 8. bytes that are not a video -> HTTP 400.
 
     python3 scripts/vision_api_test.py [--base-url http://127.0.0.1:8000]   # (standard library only)
 """
@@ -120,7 +120,9 @@ def main():
     low = a6.lower()
     at = [low.find(c) for c in ("red", "green", "blue")]
     check(-1 not in at and at == sorted(at), "video colors named in order (red, green, blue)")
-    check(re.search(r"\b(00:0)?3(\.\d)?\s*(s\b|sec|second)|\b00:03\b", a6), "video: the first change near 3 seconds")
+    # (the model sees one time per pair of frames, 1 s at 2 fps: "4 s", the pair after the change, is within one step;
+    # broken timestamps miss by more)
+    check(re.search(r"\b(00:0)?[34](\.\d)?[\s-]*(s\b|sec|second)|\b00:0[34]\b", a6), "video: the first change near 3 seconds")
 
     r = chat([{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": data_url("chart.png")}}, video,
