@@ -296,8 +296,11 @@ class Qwen4Model {
   size_t vram_keep_ = 0;  // VRAM left free when the pool grows or experts come back (WDDM_MARGIN_GIB)
   int64_t kv_grows_ = 0, kv_shrinks_ = 0, ex_lends_ = 0, ex_reclaims_ = 0;
   float ex_key(int id) const;  // how much expert id is used: the adaptive score, then the calibration
-  bool kv_more();   // a page freed or added: a checkpoint to RAM, the pool grown, a checkpoint dropped (false: none)
-  bool kv_grow();
+  // A page freed or added (false: none): a checkpoint to RAM, the pool grown into free VRAM, a checkpoint dropped,
+  // the pool grown with VRAM from the experts (lent for the sequences only, not to keep the prefix cache).
+  bool kv_more();
+  bool kv_grow(bool lend);
+  void kv_compact();  // pages only checkpoints hold, above the starting pool, moved down into free ones
   void kv_shrink();
   bool ex_lend_chunk();
   bool ex_reclaim_chunk();

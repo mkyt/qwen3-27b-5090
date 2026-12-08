@@ -892,7 +892,7 @@ bool Qwen4Model::ex_reclaim_chunk() {
   return true;
 }
 
-bool Qwen4Model::kv_grow() {
+bool Qwen4Model::kv_grow(bool lend) {
   if (!lend_on_ || pool_pages_ >= kv_cap_pages_) return false;
   const int to = std::min(kv_cap_pages_, pool_pages_ + kKvUnit);
   size_t need = 0;
@@ -905,7 +905,7 @@ bool Qwen4Model::kv_grow() {
     size_t fr = 0, tot = 0;
     Q27_CUDA(cudaMemGetInfo(&fr, &tot));
     if (fr >= need + vram_keep_) break;
-    if (!ex_lend_chunk()) return false;
+    if (!lend || !ex_lend_chunk()) return false;
   }
   for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(to) * kv_bpp_[a]);
   for (int p = pool_pages_; p < to; p++) free_pages_.insert(free_pages_.end(), p);
@@ -915,8 +915,32 @@ bool Qwen4Model::kv_grow() {
   return true;
 }
 
+void Qwen4Model::kv_compact() {
+  std::vector<int> cref(size_t(pool_pages_), 0);  // (references from checkpoints)
+  for (const Ckpt& c : ckpts_)
+    for (int p : c.h.pt) cref[size_t(p)]++;
+  std::vector<int> to(size_t(pool_pages_), -1);
+  int moved = 0;
+  for (int p = pool_pages_ - 1; p >= kv_base_pages_; p--) {
+    if (!page_refs_[p] || page_refs_[p] != cref[size_t(p)]) continue;
+    const auto q = free_pages_.begin();
+    if (q == free_pages_.end() || *q >= p) break;
+    const int d = *q;
+    free_pages_.erase(q);
+    page_copy(d, p);  // (on s_; kv_shrink synchronizes before it unmaps)
+    page_refs_[d] = page_refs_[p], page_refs_[p] = 0;
+    free_pages_.insert(p);
+    to[size_t(p)] = d, moved++;
+  }
+  if (!moved) return;
+  for (Ckpt& c : ckpts_)
+    for (int& p : c.h.pt)
+      if (to[size_t(p)] >= 0) p = to[size_t(p)];
+}
+
 void Qwen4Model::kv_shrink() {
   if (!lend_on_) return;
+  if (ex_lent_ > 0 && pool_pages_ > kv_base_pages_) kv_compact();
   bool synced = false;
   const int pool0 = pool_pages_;
   const size_t lent0 = ex_lent_;
@@ -1263,8 +1287,9 @@ void Qwen4Model::page_unref(int p) {
 
 bool Qwen4Model::kv_more() {
   if (kvh_budget_ && evict_one(true, false)) return true;
-  if (kv_grow()) return true;
-  return evict_one();
+  if (kv_grow(false)) return true;
+  if (evict_one()) return true;
+  return kv_grow(true);
 }
 
 void Qwen4Model::page_copy(int dst, int src) {
