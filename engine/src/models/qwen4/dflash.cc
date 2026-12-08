@@ -179,8 +179,6 @@ void Qwen4Model::df_alloc() {
   const std::vector<int32_t> mask(B, DF::kMaskId);
   Q27_CUDA(cudaMemcpy(df_ids_, mask.data(), B * 4, cudaMemcpyHostToDevice));
   df_lids_ = dalloc_t<int32_t>(B);
-  df_masks_ = dalloc_t<int32_t>(B);
-  Q27_CUDA(cudaMemcpy(df_masks_, mask.data(), B * 4, cudaMemcpyHostToDevice));
   df_x_ = dalloc_t<float>(B * kD);
   df_hn_ = dalloc_t<float>(B * kD);
   df_hc_ = dalloc_t<float>(B * kD);
@@ -284,7 +282,7 @@ void Qwen4Model::df_draft_body() {
 // attention on lane z's ring at its position, its selector -> df_out_ + nd z. A block is its first nd + 1 rows only
 // (the anchor and the nd masks whose drafts are verified): the drafter is causal (attention, the convolutions'
 // previous row), so they are the same as a whole block's (QWEN4_DF_TRIM=0: whole blocks).
-void Qwen4Model::df_draft_lanes_body(int nd) {
+int Qwen4Model::df_draft_lanes_body(int nd) {
   constexpr int AQ = DF::kHeads * DF::kHeadDim;
   const int ND = std::clamp(nd, 1, DF::kDraft);
   static const bool trim = [] {
@@ -295,10 +293,8 @@ void Qwen4Model::df_draft_lanes_body(int nd) {
   const int n = int(lanes_.size()), R = n * B;
   float* ws = lin_ws_[0];
   const size_t wsb = lin_ws_bytes_;
-  Q27_CUDA(cudaMemcpyAsync(df_lids_, df_masks_, size_t(R) * 4, cudaMemcpyDeviceToDevice, s_));
-  each_lane([&](int z, int, int) {
-    Q27_CUDA(cudaMemcpyAsync(df_lids_ + z * B, h_io_, 4, cudaMemcpyHostToDevice, s_));
-  });
+  Q27_CUDA(cudaMemcpyAsync(lane_anc_d_, lane_anc_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+  qw4::df_lanes_ids(lane_anc_d_, n, B, DF::kMaskId, df_lids_, s_);
   qw4::iq4nl_rows(embed_, embed_row_bytes_, df_lids_, R, kD, df_x_, s_);
   const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
   for (int l = 0; l < DF::kLayers; l++) {
@@ -337,6 +333,7 @@ void Qwen4Model::df_draft_lanes_body(int nd) {
   if (vocab_lm_.out) qw4::map_ids(df_ci_, n * ND * DF::kSelK, vocab_ids_d_, s_);
   qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
   qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_lids_, B, n, ND, df_lat_, df_out_, s_);
+  return B;
 }
 
 void Qwen4Model::dflash_draft_launch(int32_t anchor) {

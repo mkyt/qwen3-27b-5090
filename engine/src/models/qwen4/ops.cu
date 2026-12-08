@@ -2743,6 +2743,38 @@ void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, cons
   Q27_CUDA(cudaGetLastError());
 }
 
+namespace {
+__global__ void df_lanes_ids_kernel(const int32_t* anc, int n, int B, int32_t mask, int32_t* lids) {
+  pdl_trigger();
+  pdl_wait();
+  const int i = threadIdx.x;
+  if (i < n * B) lids[i] = i % B == 0 ? anc[i / B] : mask;
+}
+
+__global__ void df_lanes_rows_kernel(const int32_t* lids, int B, const int32_t* drafts, int nd, DfLaneRows L, int n,
+                                     int32_t* ids) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = threadIdx.x / 32, i = threadIdx.x % 32;
+  if (z >= n) return;
+  if (i == 0) ids[L.r[z]] = lids[z * B];
+  if (i < L.D[z]) ids[L.r[z] + 1 + i] = drafts[z * nd + i];
+}
+}  // namespace
+
+void df_lanes_ids(const int32_t* anc, int n, int B, int32_t mask, int32_t* lids, cudaStream_t s) {
+  Q27_CHECK(n * B <= 1024, "df_lanes_ids: at most 1024 rows");
+  launch_pdl(df_lanes_ids_kernel, dim3(1), dim3(n * B), 0, s, anc, n, B, mask, lids);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, const DfLaneRows& L, int n, int32_t* ids,
+                   cudaStream_t s) {
+  Q27_CHECK(n <= kMaxLanes && nd <= 32, "df_lanes_rows: lanes / drafts");
+  launch_pdl(df_lanes_rows_kernel, dim3(1), dim3(32 * n), 0, s, lids, B, drafts, nd, L, n, ids);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
                      cudaStream_t s) {
