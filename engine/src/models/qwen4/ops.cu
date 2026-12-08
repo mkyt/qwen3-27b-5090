@@ -2346,7 +2346,7 @@ namespace {
 using DF = Qwen4DFlash2;
 
 __global__ void df_conv_kernel(const float* h, const float* coef, int side, const float* base, int T, float* out,
-                               bool acc) {
+                               bool acc, int blk) {
   pdl_trigger();
   pdl_wait();
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2356,7 +2356,7 @@ __global__ void df_conv_kernel(const float* h, const float* coef, int side, cons
   const float c0 = base[(side * 2 + 0) * DF::kHidden + d] + cf[g];
   const float c1 = base[(side * 2 + 1) * DF::kHidden + d] + cf[DF::kGroups + g];
   float v = c0 * h[i];
-  if (n % DF::kBlock > 0) v += c1 * h[i - DF::kHidden];
+  if (n % blk > 0) v += c1 * h[i - DF::kHidden];
   out[i] = acc ? out[i] + v : v;
 }
 
@@ -2498,7 +2498,9 @@ __global__ void __launch_bounds__(DF::kBlock * 32) df_attn_lanes_kernel(const fl
   if (t >= B) return;
   const int g = h / (DF::kHeads / DF::kKvHeads);
   const int p0 = *L.pos[z], qp = p0 + t, lo = max(0, qp - (DF::kWindow - 1));
-  const int all_lo = max(0, p0 + B - 1 - (DF::kWindow - 1)), n = p0 + B - all_lo, per = (n + kDfSplits - 1) / kDfSplits;
+  // (the splits of a whole block's keys, as df_attn_kernel's: a trimmed block's rows the same as the whole block's)
+  constexpr int BK = DF::kBlock;
+  const int all_lo = max(0, p0 + BK - 1 - (DF::kWindow - 1)), n = p0 + BK - all_lo, per = (n + kDfSplits - 1) / kDfSplits;
   const int k0 = max(lo, all_lo + sp * per), k1 = min(qp, all_lo + (sp + 1) * per - 1);
   const float scale = rsqrtf(float(DF::kHeadDim));
   const int64_t r = int64_t(z) * B + t;
@@ -2740,9 +2742,9 @@ __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int3
 }  // namespace
 
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
-             cudaStream_t s) {
+             cudaStream_t s, int blk) {
   launch_pdl(df_conv_kernel, dim3(blocks(int64_t(T) * DF::kHidden, 256)), dim3(256), 0, s, h, coef, side, base, T, out,
-             acc);
+             acc, blk > 0 ? blk : DF::kBlock);
   Q27_CUDA(cudaGetLastError());
 }
 
