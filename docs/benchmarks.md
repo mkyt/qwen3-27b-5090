@@ -322,6 +322,28 @@ the first token of a later turn). Decode is unchanged (code / JSON / prose 670 /
 with `MAX_SEQS=8`; 148,480 with an f16 KV cache. Other KV types and drafters:
 [configuration.md](configuration.md#qwen4-35b-a3b).
 
+### A 1M-token context
+
+`MAX_TOKENS=1048576 QWEN4_KV_RAM_GIB=12 QWEN4_EXPERTS_RAM_GIB=3`, otherwise the defaults (the KV pool: 339,264 tokens
+in VRAM and 1,114,112 in host RAM, a 1 GiB staging range for prefill). `scripts/needle_test.py --tokens 1000000`
+(8 access codes spread through filler code, `temperature` 0), measured on 2026-12-08:
+
+| `PREFILL_CHUNK` | KV in VRAM | Prompt | Time to first token | Decode | Needles |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 2048 (default) | 339,264 tokens | 1,002,176 tokens | 255.5 s | 113.7 tok/s | 7 of 8 |
+| 4096 | 243,712 tokens | | 249.9 s | 103.6 tok/s | 7 of 8 |
+| 8192 | 52,480 tokens | | 234.0 s | 98.9 tok/s | 7 of 8 |
+
+The missed code is the same in all three (the outputs do not depend on where the KV pages are). A larger prefill chunk
+takes about 0.54 MiB of VRAM per token of the chunk for its work buffers, so the KV in VRAM shrinks and decode slows.
+Without the drafter, through the engine library with an 8,192-token chunk: 1,002,390 tokens in 127 s, all 8
+needles found, decode 107 tok/s without speculation. With all experts in VRAM the server starts the same
+1M context with 110,208 tokens of the KV in VRAM.
+
+Where the KV pages are does not change the outputs. A 146K-token prompt (f16 KV, 111K of it in host RAM against all in
+VRAM): prefill 10.5 against 10.1 s, decode 162 against 173 tok/s; native Windows, 100K tokens (FP8 KV, 70K in RAM):
+prefill 7.2 against 6.7 s, decode 226 against 243 tok/s.
+
 ### Qwen4-35B-A3B quality
 
 There is no reference recording of the BF16 model (113.6 GB); the engine is checked against llama.cpp (`db7654fe`) on

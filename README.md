@@ -14,11 +14,12 @@ three models, chosen with one setting, `WEIGHTS`:
 | --- | --- | ---: | --- | ---: | ---: |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), NVFP4 (default) | `gdnfp4` | 23 GB | 262,144 tokens, KV cache for 601,856 | 407 / 742 / 250 | 6,852 (22.2 s) |
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 380 / 552 / 213 | 3,203 (47.4 s) |
-| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once | 669 / 729 / 411 | 14,097 (10.8 s) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 669 / 729 / 411 | 14,097 (10.8 s) |
 
 All three serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
 draft is downloaded with it), a prefix cache for agents' growing conversations, images, videos, tool calls,
-structured output and the full 262K context, with the same API and the same settings.
+structured output and the full 262K context, with the same API and the same settings; Qwen4-35B-A3B also its native
+**1M-token context** on the one card, its KV cache going on into host RAM ([below](#a-1m-token-context-qwen4-35b-a3b)).
 
 - **Qwen3.8-27B in NVFP4** (`gdnfp4`, the default) is the fastest way to run the 27B model:
   [juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), NVIDIA's NVFP4 checkpoint with
@@ -42,7 +43,8 @@ GPU, and each model has its own engine library over the shared kernels. That buy
   1.07–1.6x the throughput of eight concurrent requests, and a 152K-token prompt answered in 22 s instead of 31–51 s.
 - **The full 262K context with room to spare.** With Qwen3.8-27B, a 602K-token KV cache on a 32 GB card, 2.7–6.1x what
   the other engines fit in the settings measured, with up to eight requests, images and speculative decoding all
-  enabled at once; Qwen4-35B-A3B keeps 24.7 GB of weights on the card and still fits 262K tokens for four requests.
+  enabled at once; Qwen4-35B-A3B keeps 24.7 GB of weights on the card and still fits 262K tokens for four requests,
+  or a 1,048,576-token request with 12 GB of host RAM.
 
 All numbers are measured at a **400 W power limit** (the card's default is 575 W) with the same scripts:
 [docs/benchmarks.md](docs/benchmarks.md) has the conditions, the dates and versions, each engine's settings and the
@@ -160,9 +162,37 @@ scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
 - **The same prefix cache** as Qwen3.8-27B's, with checkpoints inside a prompt (the end of the system prompt, of a
   document) as well as after each request: a later agent turn starts in 0.52 s (four agents at once: 0.21 s), and a
   new question on a 73K-token document in 0.10 s instead of 4.8 s.
+- **A 1M-token context.** See [below](#a-1m-token-context-qwen4-35b-a3b).
 - **What it does not do as well.** The model is weaker than Qwen3.8-27B at parallel tool calls
   (BFCL 81.5% against 90.1%, the same as llama.cpp's 80.8% on the same file) and a little at Japanese
   ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
+
+### A 1M-token context (Qwen4-35B-A3B)
+
+Qwen4-35B-A3B's native context is 1,048,576 tokens. Its sparse attention reads only 2,048 cells of the context per
+token and layer, so the KV cache does not have to be on the card: with
+
+```
+MAX_TOKENS=1048576
+QWEN4_KV_RAM_GIB=12
+```
+
+the KV pool fills the free VRAM first (about 110K tokens next to all the weights) and then goes on into 12 GB of pinned
+host RAM (1.11M tokens at 12,160 bytes a token). Pages in RAM are mapped into the same arrays as the VRAM ones (CUDA
+virtual memory with host-located memory, under WSL2 and on Windows), so the same kernels read them over PCIe and the
+outputs are the same as with everything in VRAM; only the indexer's pooled keys, which every token reads in full,
+and a staging range for prefill (about 1 GB at 1M tokens) take VRAM.
+
+| One RTX 5090 at 400 W, through the server | 1,002,176-token prompt |
+| --- | ---: |
+| Time to first token | 255 s |
+| Decode (DFlash 2) | 114 tok/s |
+| Needles found (`scripts/needle_test.py --tokens 1000000`) | 7 of 8 |
+
+Measured on 2026-12-08 with 3 GiB of experts in RAM as well (`QWEN4_EXPERTS_RAM_GIB=3`, 339K tokens of the KV in VRAM).
+A 146K-token prompt with 111K of it in RAM: outputs identical, prefill 10.5 s against 10.1 s, decode 7% slower (f16 KV).
+On native Windows, 100K tokens with 70K in RAM: outputs identical, prefill and decode 7% slower. Shorter requests
+use VRAM pages first and run as before. Details: [configuration](docs/configuration.md) (`QWEN4_KV_RAM_GIB`).
 
 The full measurements, each engine's settings and the caveats (NInfer's memory sizing under WSL2, for one) are in
 [docs/benchmarks.md](docs/benchmarks.md); [docs/architecture.md](docs/architecture.md) explains the
@@ -177,7 +207,8 @@ options that were tried and dropped. Task IDs in code comments (such as `P7-8`) 
   - **Windows** (64-bit, native): nothing else, the [Windows package](#windows-native) brings its own Python.
 - Host RAM: at least 16 GB for Qwen3.8-27B (the engine pins about 8 GB: the embedding table, the prefix cache, the
   vision tower); 16 GB for Qwen4-35B-A3B (its n-gram table stays on the SSD, about 0.7 GB of RAM;
-  `QWEN4_PLE_IO=ram` pins 11.5 GB more, and `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM).
+  `QWEN4_PLE_IO=ram` pins 11.5 GB more, `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM, and a 1M context
+  pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all).
 - Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 280 MB
   for the serving image (an 80 MB download) or 60 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).
@@ -446,7 +477,7 @@ to change it. The most useful ones:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MAX_TOKENS` | 262144 | Context limit of one request |
+| `MAX_TOKENS` | 262144 | Context limit of one request (Qwen4-35B-A3B: up to 1048576, with `QWEN4_KV_RAM_GIB` [for its KV cache](#a-1m-token-context-qwen4-35b-a3b)) |
 | `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
 | `KV_DTYPE` | `nvfp4` (`fp8` for Qwen4-35B-A3B) | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` (f16 for Qwen4-35B-A3B) |
 | `WEIGHTS` | `gdnfp4` | The model and its weights ([Models and downloads](#models-and-downloads)): `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF of Qwen3.8-27B or Qwen4-35B-A3B named as llama.cpp names it (`ORG/NAME:QUANT` or a `.gguf` file), another checkpoint of Qwen3.8-27B on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |

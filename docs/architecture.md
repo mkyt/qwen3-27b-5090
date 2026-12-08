@@ -602,6 +602,24 @@ The table is the reason this model fits on a 32 GB card: in VRAM it would leave 
 reads only 16 of its rows, so PCIe carries little, and reading it from the GPU with no round trip keeps decode in
 one CUDA graph.
 
+**A 1M-token context: the KV cache in host RAM** (`QWEN4_KV_RAM_GIB`). The model's native context is 1,048,576
+tokens; its KV cache would take 12 GB. The KV pool is a set of CUDA virtual-memory arrays (a K, V, raw-key and
+pooled-key array per attention layer, indexed by page): when the VRAM pages run out it maps the next range of every
+K, V and raw-key array to pinned host memory (`cuMemCreate` with a host location, 65,536 tokens at a time, one
+allocation per array since WSL2 allows a process about a thousand), while the pooled keys of those pages stay in VRAM.
+The page tables and the kernels are unchanged: the selection reads the pooled keys of every group in VRAM, and the
+attention reads the 512 groups it picks wherever their pages are, over PCIe for host pages (scattered 2 KiB reads run
+at 27–29 GB/s). Decode selections change a lot from one token to the next (50–74% of the groups stay, and only
+10–19% are among the last 4K tokens), so caching recent or recently selected groups in VRAM would save little; reading
+host pages directly costs about 7% of decode at 146K tokens with three quarters in RAM. Prefill is different: each
+of a chunk's rows picks its own 512 groups and together they read nearly every page many times. A prefill layer
+therefore copies the sequence's host pages into a VRAM staging range first (one allocation mapped into every layer's K
+and V arrays, as many pages as one request may have in RAM: about 1 GB at 1M tokens) and its attention reads them
+through a page table that points there; the pages written before the chunk are copied on a side stream while the
+three GDN layers before the attention layer run. A smaller range (`QWEN4_KV_STAGE_MIB`, the most-read pages staged and
+the rest read over PCIe) was 6–16 times slower at prefill. The pool takes host pages only after the VRAM, and returns
+them when a reset leaves them free (checkpoint pages move down into VRAM first).
+
 **Steps.** Decode and speculative verify run batched steps over the requests in decode, as with Qwen3.8-27B (each
 request's tokens and logprobs are the same as alone). The experts each request routes to differ, so a step's MoE
 reads grow with the requests: a step of four takes about 2.3 times one request's. Prefill runs in chunks; at 16K
