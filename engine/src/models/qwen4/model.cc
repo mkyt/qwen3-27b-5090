@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -556,10 +557,16 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
   memset(ex_tab_h_, 0, size_t(L) * 3 * E * sizeof(void*));
   const char* ad = getenv("QWEN4_EXPERTS_ADAPT");
   ex_adapt_ = !(ad && *ad == '0');
-  if (ad && strchr(ad, ':')) {
-    ex_every_ = std::max(1, atoi(ad)), ex_max_swaps_ = std::max(0, atoi(strchr(ad, ':') + 1));
-    log("qwen4: experts swapped every %d steps, at most %d at a time", ex_every_, ex_max_swaps_);
+  if (ad && strchr(ad, ':')) {  // every:swaps for both, or the speculative single sequence's then the rest's
+    int v[4];
+    const int n = sscanf(ad, "%d:%d:%d:%d", &v[0], &v[1], &v[2], &v[3]);
+    Q27_CHECK(n == 2 || n == 4, "QWEN4_EXPERTS_ADAPT: 0, 1, every:swaps or every:swaps:every:swaps");
+    for (int m = 0; m < 2; m++)
+      ex_every_[m] = std::max(1, v[n == 4 ? 2 * m : 0]), ex_max_swaps_[m] = std::max(0, v[n == 4 ? 2 * m + 1 : 1]);
   }
+  if (ex_adapt_)
+    log("qwen4: experts swapped every %d steps, at most %d at a time (speculative, one sequence); %d, %d (others)",
+        ex_every_[0], ex_max_swaps_[0], ex_every_[1], ex_max_swaps_[1]);
   if (ex_adapt_) {
     ex_cnt_ = dalloc_t<uint32_t>(size_t(L) * E);
     Q27_CUDA(cudaMemset(ex_cnt_, 0, size_t(L) * E * 4));
@@ -652,9 +659,9 @@ void Qwen4Model::ex_stage_issue(int k) {
   ex_staged_ = k;
 }
 
-void Qwen4Model::ex_adapt() {
+void Qwen4Model::ex_adapt(int mode) {
   constexpr int L = M::kLayers, E = M::kExperts;
-  if (!ex_adapt_ || ++ex_tick_ % ex_every_) return;
+  if (!ex_adapt_ || ++ex_tick_ % ex_every_[mode]) return;
   Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, size_t(L) * E * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, size_t(L) * E * 4, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));  // (and every earlier copy of a round: the mirror may change)
@@ -681,7 +688,7 @@ void Qwen4Model::ex_adapt() {
       cand.push_back({sc[hot] - sc[cold], i, hot, cold});
   }
   std::sort(cand.begin(), cand.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-  if (int(cand.size()) > ex_max_swaps_) cand.resize(size_t(ex_max_swaps_));
+  if (int(cand.size()) > ex_max_swaps_[mode]) cand.resize(size_t(ex_max_swaps_[mode]));
   for (const Swap& w : cand) {
     const uint8_t** tab = ex_tab_h_ + size_t(w.layer) * 3 * E;
     for (int m = 0; m < 3; m++) {

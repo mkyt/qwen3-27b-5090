@@ -239,8 +239,10 @@ class Qwen4Model {
   // Adaptive placement (QWEN4_EXPERTS_ADAPT, on by default with experts in RAM): decode / verify routing counts on
   // the device (ex_cnt_), every ex_every_ steps read and decayed into ex_score_; then, per layer, the most used
   // expert in RAM swaps places with the least used one in VRAM (at most ex_max_swaps_ a round) on s_ between steps:
-  // the same kernels read the table, so the outputs do not change.
-  int ex_every_ = 2, ex_max_swaps_ = 16;  // (QWEN4_EXPERTS_ADAPT=every:swaps)
+  // the same kernels read the table, so the outputs do not change. [0]: one sequence's speculative steps, which a
+  // larger budget helps (its few experts a layer follow the text); [1]: plain decode and batched lanes (the lanes'
+  // union is wide: more swaps churn).
+  int ex_every_[2] = {1, 2}, ex_max_swaps_[2] = {32, 16};  // (QWEN4_EXPERTS_ADAPT=every:swaps[:every:swaps])
   static constexpr float kAdaptDecay = 0.85f;
   bool ex_adapt_ = false;
   int ex_tick_ = 0;
@@ -250,7 +252,7 @@ class Qwen4Model {
   int64_t ex_eb_[64][3] = {};           // one expert's bytes per layer and matrix
   uint8_t* ex_stage_ = nullptr;         // VRAM: one expert's matrix while two swap
   int64_t ex_swaps_ = 0, ex_seen_ = 0, ex_seen_ram_ = 0;  // swaps, decode / verify assignments (from RAM)
-  void ex_adapt();                      // between steps
+  void ex_adapt(int mode = 1);          // between steps (mode: the index of ex_every_)
   // Prefill staging (QWEN4_EXPERTS_STAGE, on by default for long enough forwards): a layer's experts in RAM are one contiguous block of host
   // memory (ex_hbase_, ex_hlen_; swaps keep the block). A prefill chunk copies the next such layer's block into one of
   // two VRAM buffers on a copy stream while the current layer runs, and the grouped GEMMs read the layer's prefill

@@ -991,7 +991,10 @@ class Scheduler:
                     'q27:admission_blocked{reason="kv"}': int(self.blocked == "kv"),
                     'q27:admission_blocked{reason="speed"}': int(self.blocked == "speed"),
                     "q27:kv_free_pages": st["free_pages"], "q27:kv_checkpoint_only_pages": st["checkpoint_only_pages"],
-                    "q27:prefix_cache_checkpoints": st["checkpoints"], "q27:prefix_cache_evictions_total": st["evicted"]})
+                    "q27:prefix_cache_checkpoints": st["checkpoints"], "q27:prefix_cache_evictions_total": st["evicted"],
+                    "q27:kv_ram_pages": st.get("ram_pages", 0),
+                    "q27:prefix_cache_to_ram_total": st.get("moved_to_ram", 0),
+                    "q27:prefix_cache_from_ram_total": st.get("back_from_ram", 0)})
         return out
 
 

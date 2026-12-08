@@ -262,7 +262,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   spec_last_ = out[m - 1];
   if (spec_left_ != INT_MAX) spec_left_ -= m;
   if (eos) spec_left_ = 0;
-  ex_adapt();
+  ex_adapt(0);
   if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) launch_ahead();
   return m;
 }
@@ -295,10 +295,12 @@ void Qwen4Model::bias_set(const int32_t* ids, const float* vals, int n, int eos_
 
 void Qwen4Model::cache_stats(int64_t* out) const {
   // lookups, hits, prompt tokens, cached tokens, saved, evicted, checkpoints, free KV pages, pages only checkpoints
-  // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page)
-  const int64_t v[12] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
+  // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page); then
+  // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, checkpoints moved there, brought back
+  const int64_t v[15] = {cache_stats_[0], cache_stats_[1], cache_stats_[2], cache_stats_[3], cache_stats_[4],
                          cache_stats_[5], ckpt_count(), int64_t(free_pages_.size()), ckpt_pages(), pool_pages_, 0,
-                         int64_t(std::count_if(slot_mem_.begin(), slot_mem_.end(), [](char* m) { return m != nullptr; }))};
+                         int64_t(std::count_if(slot_mem_.begin(), slot_mem_.end(), [](char* m) { return m != nullptr; })),
+                         int64_t(kvh_chunks_.size()) * kKvhChunk - int64_t(kvh_free_.size()), kvh_moved_, kvh_back_};
   memcpy(out, v, sizeof v);
 }
 
