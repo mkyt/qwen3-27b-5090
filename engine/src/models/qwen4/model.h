@@ -436,6 +436,8 @@ class Qwen4Model {
   float2* df_xds_ = nullptr;
   void df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y);  // q8_1 of x, then y = x . W^T
   int32_t* df_ids_ = nullptr;  // [8]: the anchor, mask x 7
+  // a batched step's blocks (df_draft_lanes_body: nd + 1 rows each when trimmed) and the mask ids they start from
+  int32_t *df_lids_ = nullptr, *df_masks_ = nullptr;
   float *df_x_ = nullptr, *df_hn_ = nullptr, *df_hc_ = nullptr, *df_coef_ = nullptr, *df_qkv_ = nullptr, *df_q_ = nullptr,
         *df_ao_ = nullptr, *df_y_ = nullptr, *df_gu_ = nullptr, *df_act_ = nullptr;  // block rows
   float *df_hp_ = nullptr, *df_cv_ = nullptr, *df_lat_ = nullptr;

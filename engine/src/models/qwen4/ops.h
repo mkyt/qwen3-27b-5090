@@ -204,9 +204,10 @@ void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float*
 // rms_rows with one weight row (another order of the sums: the drafter's only; float4 rows when D is 1024 N <= 8192).
 void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s);
 // The 2-tap dynamic convolution: v[n] = c0 h[n] + c1 h[n - 1] (no second term on a block's first row), c_tap[d] =
-// base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v).
+// base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v). Blocks of blk rows (a batched step's
+// trimmed blocks; else DF::kBlock).
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
-             cudaStream_t s);
+             cudaStream_t s, int blk = 0);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
 // the values at voff into the ring cells of positions *pos_d + pos_add + t.
 struct DfLanes {
