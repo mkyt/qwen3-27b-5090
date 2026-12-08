@@ -1543,7 +1543,8 @@ void Qwen4Model::alloc_buffers() {
   shq_ = dalloc_t<int8_t>(size_t(kMaxBatchRows) * M::kSharedInter);
   shds_ = dalloc_t<float2>(size_t(kMaxBatchRows) * M::kSharedInter / 32);
   ehds_ = dalloc_t<float2>(A * M::kExpertInter / 32);
-  etiles_ = dalloc_t<int4>(gg_moe_tiles(int(A), M::kExperts));
+  etiles_ = dalloc_t<int4>(std::max(gg_moe_tiles(int(A), M::kExperts),
+                                    gg_moe_vec_tiles(kMaxBatchRows * M::kExpertsUsed, M::kExperts)));
 
   prow_ = dalloc_t<int32_t>(size_t(C) * M::kPleHeads);
   if (!table_path_.empty()) {
@@ -2109,6 +2110,20 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   const uint8_t* const* tu = tg ? tg + M::kExperts : nullptr;
   const uint8_t* const* td = tg ? tg + 2 * M::kExperts : nullptr;
   if (vec) {  // few tokens: the experts read on the device
+    static const int grp_min = [] {
+      if (const char* e = getenv("QWEN4_MOE_GRP_MIN"); e && *e) return atoi(e);
+      return 16;
+    }();
+    if (T >= grp_min) {
+      const int tiles = gg_moe_vec_tiles(A, M::kExperts);
+      qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_vec_tile_rows(), tiles, eslot_, emap_, etiles_, s_);
+      gg_moe_grouped_vec_gate_up(L.gate_e.type, A, M::kExperts, I, kD, xq_, xds_, emap_, etiles_, L.gate_e.w, L.up_e.w,
+                                 ehq_, ehds_, s_, tg, tu);
+      gg_moe_grouped_vec_down(L.down_e.type, A, M::kExperts, kD, I, ehq_, ehds_, etiles_, L.down_e.w, ey_, s_, td);
+      join();
+      moe_out(eslot_, T);
+      return;
+    }
     gg_moe_gate_up(L.gate_e.type, A, E, I, kD, xq_, xds_, eids_, L.gate_e.w, L.up_e.w, ehq_, ehds_, s_, tg, tu);
     gg_moe_down(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ey_, s_, td);
     join();
