@@ -199,8 +199,10 @@ SCHEMA = [
       "more wait", lo=1, hi=8),
     S("engine.vram_budget_gib", "VRAM_BUDGET_GIB", "float", None, "engine", "VRAM budget of the engine (only lowers the "
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),
-    S("engine.min_kv_tokens", "MIN_KV_TOKENS", "int", 0, "engine", "Do not start if the KV pool would hold fewer tokens", lo=0),
-    S("engine.kv_pool_tokens", "KV_POOL_TOKENS", "int", 0, "engine", "KV pool size in tokens (0: what the budget leaves)", lo=0),
+    S("engine.min_kv_tokens", "MIN_KV_TOKENS", "int", 0, "engine", "Do not start if the KV pool would hold fewer tokens", lo=0,
+      family="qwen3_5"),
+    S("engine.kv_pool_tokens", "KV_POOL_TOKENS", "int", 0, "engine", "KV pool size in tokens (0: what the budget leaves)", lo=0,
+      family="qwen3_5"),
     S("engine.prefill_chunk", "PREFILL_CHUNK", "int", 2048, "engine", "Prefill chunk in tokens", lo=64, hi=8192),
     S("engine.state_host_cache", "STATE_HOST_CACHE", "float", 4.0, "engine", "GiB of pinned host memory for "
       "prefix-cache checkpoints (0: no prefix cache)", lo=0),
@@ -846,13 +848,20 @@ def schema_markdown():
     the sections "Global settings" and "Profile settings" of docs/configuration.md."""
     from settings_doc import DETAILS
 
+    # (which model a setting is for, where the family alone does not say all)
+    models = {"model.mmproj": "both (GGUF weights)", "engine.act_a4x2": "Qwen3.8-27B: NVFP4 weights"}
     titles = {"model": "`[model]`: the model", "engine": "`[engine]`: memory and the engine",
               "scheduler": "`[scheduler]`: requests at once", "request_defaults": "`[request_defaults]`: a request's options"}
     out = ["## Global settings", "",
-           "The top level and `[server]` of the file: the server and the machine, the same whatever profile runs.", ""]
+           "The top level and `[server]` of the file: the server and the machine, the same whatever profile runs, for "
+           "both models.", "",
+           "**Key** is the name in the file (under `[server]`, except `profile`). **Variable** is the environment "
+           "variable of the same setting, which wins over the file: for `.env` with Docker, the shell, or a test run; "
+           "the code reads the variables, and the server sets them from the file.", ""]
 
-    def table(rows, keyed):
-        out.extend(["| Key | Variable | Default | Takes effect | Meaning |", "| --- | --- | --- | --- | --- |"])
+    def table(rows, keyed, model_column):
+        out.extend(["| Key | Variable | " + ("Models | " if model_column else "") + "Default | Takes effect | Meaning |",
+                    "| --- | --- | " + ("--- | " if model_column else "") + "--- | --- | --- |"])
         for s in rows:
             if s.auto is not None:
                 d = s.auto
@@ -866,16 +875,22 @@ def schema_markdown():
                 apply = "the next request"
             meaning = DETAILS.get(s.key) or (s.doc + ("" if s.kind != "choice" else f": {', '.join(f'`{c}`' for c in s.choices)}"))
             meaning = re.sub(r"(?<!\\)[|]", r"\\|", meaning)  # (a | of the text, not one already escaped)
-            out.append(f"| `{keyed(s)}` | {f'`{s.env}`' if s.env else ''} | {d} | {apply} | {meaning} |")
+            which = ""
+            if model_column:
+                which = models.get(s.key) or {None: "both", QWEN4: "Qwen4-35B-A3B"}.get(s.family, "Qwen3.8-27B")
+                which += " | "
+            out.append(f"| `{keyed(s)}` | {f'`{s.env}`' if s.env else ''} | {which}{d} | {apply} | {meaning} |")
         out.append("")
 
-    table([s for s in SCHEMA if is_global(s)], lambda s: s.key.replace("server.", ""))
+    table([s for s in SCHEMA if is_global(s)], lambda s: s.key.replace("server.", ""), False)
     out += ["## Profile settings", "",
             "The tables of a profile (`[profiles.NAME.model]` and so on in the file; `[model]` and so on in a shipped "
-            "one). Each also has a variable, which wins over every profile.", ""]
+            "one). Each setting but `[request_defaults]` also has a variable, which wins over every profile. "
+            "**Models** says which model a setting is for: a setting of the other model's is ignored (the server's "
+            "log and `config.py show` say so), and a default that differs by model is given for each.", ""]
     for sec in ("model", "engine", "scheduler", "request_defaults"):
         out += [f"### {titles[sec]}", ""]
-        table([s for s in SCHEMA if s.section == sec], lambda s: s.name)
+        table([s for s in SCHEMA if s.section == sec], lambda s: s.name, True)
     return "\n".join(out)
 
 
