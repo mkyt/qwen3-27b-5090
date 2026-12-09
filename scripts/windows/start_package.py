@@ -44,6 +44,7 @@ def server_env(environ, settings, root):
     env.setdefault("HOST", "127.0.0.1")
     env.setdefault("PORT", "8000")
     env["HF_HOME"] = os.path.abspath(os.path.join(root, env.get("HF_HOME", "huggingface")))
+    env.setdefault("QJET_CONFIG", os.path.join(root, "qjet.toml"))  # (the settings file next to the program)
     return env, notes
 
 

@@ -5,7 +5,7 @@ the Windows package runs it before the server (no huggingface_hub, uv or symlink
                                        [--also nvidia|quasar|bf16|ORG/NAME[@REVISION][:QUANT]]...
 
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
-more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A profile's
+more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A weight variant's
 revision is pinned (reference/qwen27b/paths.py); a repository's branch or tag (default main) is resolved to its
 commit, recorded under refs/ as huggingface_hub does, and stays at that commit when the repository changes (--update
 moves it to the newest; a commit already downloaded is never downloaded again). Before downloading a repository, its safetensors headers (a few
@@ -55,7 +55,7 @@ from qwen27b import ggufmeta, paths  # noqa: E402
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
 RETRIES = 8  # per file, on network errors (each resumes from the .incomplete file), 5 s doubling up to 2 min apart
-PROFILE_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET]}
+VARIANT_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET]}
 # What the server reads besides the weights (frontend/tokenizer.py, launch.py); a chat template in
 # chat_template.jinja or tokenizer_config.json.
 SERVER_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json")
@@ -277,7 +277,7 @@ def fix_links():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=os.environ.get("WEIGHTS") or "gdnfp4",
-                    help="a profile (gdnfp4, nvidia, quasar), a Hugging Face repository ORG/NAME[@REVISION], or a GGUF "
+                    help="a weight variant (gdnfp4, nvidia, quasar), a Hugging Face repository ORG/NAME[@REVISION], or a GGUF "
                          "file of one as llama.cpp names it: ORG/NAME[@REVISION]:QUANT")
     ap.add_argument("--no-draft", action="store_true", default=os.environ.get("SPEC") == "none",
                     help="without the draft of SPEC (DSpine by default; speculative decoding off: SPEC=none)")
@@ -315,8 +315,8 @@ def main():
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         spec = ggufmeta.parse(w)
         main = opt == "--weights"
-        if w in PROFILE_PINS or w == "bf16":
-            add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in PROFILE_PINS.get(w, [paths.BF16])])
+        if w in VARIANT_PINS or w == "bf16":
+            add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in VARIANT_PINS.get(w, [paths.BF16])])
             if main and not args.no_draft:
                 add(draft27)
         elif spec and spec[0] == "repo":  # (a GGUF: its header says what else, needs())
@@ -331,7 +331,7 @@ def main():
         elif repo := paths.hf_repo(w):
             add((repo[0], repo[1] or "main", "check-main" if main else "check", None))
         else:
-            sys.exit(f"{opt}: a profile ({', '.join(PROFILE_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
+            sys.exit(f"{opt}: a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
                      f"not {w!r}")
 
     todo, total = [], 0

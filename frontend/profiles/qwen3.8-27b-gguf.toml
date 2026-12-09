@@ -1,0 +1,13 @@
+# Qwen3.8-27B from unsloth's GGUF: closer to the BF16 original than NVFP4, prefill about 0.35x and decode about 0.85x
+# as fast. The vision tower is the repository's mmproj-BF16.gguf; the drafts are DSpine's, as with NVFP4.
+description = "Qwen3.8-27B GGUF (unsloth UD-Q4_K_XL), DSpine, 262K context"
+
+[model]
+weights = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"
+spec = "dspine"
+vision = "host"
+
+[engine]
+kv_dtype = "nvfp4"
+max_tokens = 262144
+max_seqs = 8

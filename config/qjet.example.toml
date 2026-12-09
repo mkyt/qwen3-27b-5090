@@ -1,0 +1,35 @@
+# QJet settings. Copy this file to qjet.toml (Docker and a checkout: config/qjet.toml; the Windows package: qjet.toml
+# next to qjet-tray.exe) and change what you need; an update does not touch qjet.toml. All keys and their defaults:
+# docs/configuration.md. A variable of the environment (.env with Docker) wins over this file.
+#
+#   python frontend/config.py list       the profiles        python frontend/config.py show   the settings in effect
+
+# The profile the engine starts with: one shipped in frontend/profiles/ or one of yours below. Without one, the
+# server runs on the built-in defaults (Qwen3.8-27B NVFP4, as WEIGHTS and the other variables say).
+#   qwen3.8-27b       Qwen3.8-27B NVFP4 (gdnfp4), DSpine, 262K context, 8 requests at once
+#   qwen3.8-27b-gguf  Qwen3.8-27B GGUF (unsloth UD-Q4_K_XL)
+#   qwen4-35b         Qwen4-35B-A3B GGUF (unsloth UD-Q4_K_XL), DFlash 2, 262K context, 4 requests at once
+#   qwen4-35b-1m      Qwen4-35B-A3B with a 1,048,576-token context (KV and some experts in host RAM)
+#profile = "qwen3.8-27b"
+
+[server]
+# The address and port (Docker: HOST and PORT in .env, which publish the container's port).
+#host = "127.0.0.1"
+#port = 8000
+# Seconds without a request before the engine frees its VRAM (0: never).
+#idle_unload_s = 0
+
+# Your own profiles: a table [profiles.NAME] with the tables of a shipped profile ([model], [engine], [scheduler],
+# [request_defaults], [env]); `extends` takes the rest from another profile. A profile of a shipped one's name that
+# extends that name changes only what it sets.
+#
+#[profiles.agents]
+#extends = "qwen4-35b"
+#description = "Qwen4-35B-A3B, 8 requests at once, no reasoning by default"
+#
+#[profiles.agents.engine]
+#max_seqs = 8
+#
+#[profiles.agents.request_defaults]
+#temperature = 0.7
+#chat_template_kwargs = { enable_thinking = false }    # a request's own keys win, key by key

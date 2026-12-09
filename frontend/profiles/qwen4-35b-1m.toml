@@ -1,0 +1,10 @@
+# Qwen4-35B-A3B with its native 1M-token context: the KV pool fills the free VRAM, then goes on into 12 GiB of pinned
+# host RAM (outputs as with everything in VRAM); 3 GiB of experts in RAM leave more of the KV on the card. Takes about
+# 16 GiB of pinned host RAM besides the server's own: a PC with 32 GB or more.
+description = "Qwen4-35B-A3B with a 1,048,576-token context (KV and some experts in host RAM)"
+extends = "qwen4-35b"
+
+[engine]
+max_tokens = 1048576
+kv_ram_gib = 12
+experts_ram_gib = 3

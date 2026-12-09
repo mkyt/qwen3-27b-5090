@@ -1,0 +1,15 @@
+# Qwen4-35B-A3B from unsloth's GGUF with RadixArk's DFlash 2 drafter: the full 262K context with 4 requests at once.
+# The 11.5 GB n-gram table is read from the SSD as needed.
+description = "Qwen4-35B-A3B GGUF (unsloth UD-Q4_K_XL), DFlash 2, 262K context, 4 requests at once"
+
+[model]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
+spec = "dflash2"
+vision = "host"
+
+[engine]
+kv_dtype = "fp8"
+max_tokens = 262144
+max_seqs = 4
+idx_dtype = "fp8"
+ple_io = "ssd"

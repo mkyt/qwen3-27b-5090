@@ -20,7 +20,7 @@ DRAFTS = {"dflash2": DFLASH2, "dspine": DSPINE}  # SPEC value -> draft checkpoin
 # so the engine takes the NVFP4 lm_head of TARGET (Q27_LM_HEAD_CKPT).
 QUASAR = ("QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4", "15d2e47bffe5d8ad23928879f8f7d2f74909e259")
 BF16 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")  # the original (Phase Q quality reference)
-# The gdnfp4 weight profile as published: scripts/build-gdnfp4.sh + scripts/export_gdnfp4.py (the GDN projections in
+# The gdnfp4 weight variant as published: scripts/build-gdnfp4.sh + scripts/export_gdnfp4.py (the GDN projections in
 # NVFP4, the rest as TARGET). The serve default; scripts/download-weights.sh fetches it.
 GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41e25")
 # A GGUF (Phase G): llama.cpp blocks, read by reference/qwen27b/gguf.py (repo, revision, file). The one measured
@@ -44,7 +44,7 @@ MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b")
 # a copy here comes from the page cache. Used when present, e.g.
 #   cp -L <HF cache>/models--nvidia--Qwen3.8-27B-NVFP4/snapshots/<rev>/* cache/weights/nvidia--Qwen3.8-27B-NVFP4/<rev>/
 LOCAL_COPIES = pathlib.Path(__file__).resolve().parents[2] / "cache/weights"
-# A local build of the gdnfp4 profile (scripts/build-gdnfp4.sh: a shard of NVFP4 GDN projections + links to TARGET),
+# A local build of the gdnfp4 weight variant (scripts/build-gdnfp4.sh: a shard of NVFP4 GDN projections + links to TARGET),
 # used when the published GDNFP4 is not downloaded. Its outputs are the same as the published one's.
 GDNFP4_DIR = "allfp4-gdn"
 
@@ -72,7 +72,7 @@ def draft_snapshot(spec: str | None = None) -> pathlib.Path:
     return snapshot(*DRAFTS[spec or os.environ.get("SPEC") or "dspine"])
 
 
-PROFILES = ("gdnfp4", "nvidia", "quasar")
+WEIGHT_VARIANTS = ("gdnfp4", "nvidia", "quasar")
 
 
 def qwen4_model() -> pathlib.Path:
@@ -201,8 +201,8 @@ HF_REPO = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
 
 
 def hf_repo(weights: str):
-    """(repo, revision or None) if `weights` names a Hugging Face repository (not a profile or an existing path)."""
-    if weights in PROFILES or not HF_REPO.fullmatch(weights) or pathlib.Path(weights).exists():
+    """(repo, revision or None) if `weights` names a Hugging Face repository (not a weight variant or an existing path)."""
+    if weights in WEIGHT_VARIANTS or not HF_REPO.fullmatch(weights) or pathlib.Path(weights).exists():
         return None
     repo, _, rev = weights.partition("@")
     return repo, rev or None
@@ -297,7 +297,7 @@ _vocab_checked = {}
 
 
 def downloaded_repos():
-    """{weights value: snapshot} of the checkpoints of this model in the cache besides the profiles' (by config.json:
+    """{weights value: snapshot} of the checkpoints of this model in the cache besides the weight variants' (by config.json:
     Qwen3.8-27B's dimensions and a quantization config; the engine checks the rest when it plans them)."""
     pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DFLASH2, DSPINE)}
     out = {}
@@ -342,7 +342,7 @@ def is_model(path: pathlib.Path) -> bool:
 
 
 def engine_target(weights: str = "nvidia") -> pathlib.Path:
-    """The model directory the engine opens for a weight profile (nvidia | gdnfp4 | quasar), a Hugging Face repository
+    """The model directory the engine opens for a weight variant (nvidia | gdnfp4 | quasar), a Hugging Face repository
     (hf_repo: "org/name[@revision]", downloaded) or a directory, e.g. one from scripts/quantize_proj.py. QUASAR keeps
     the BF16 original lm_head, so the engine reads TARGET's NVFP4 one (Q27_LM_HEAD_CKPT, set here); other BF16
     lm_heads are quantized at load. A GGUF (gguf_path: ORG/NAME[@REVISION]:QUANT or a .gguf file) of either model:

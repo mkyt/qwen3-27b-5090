@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from server import (ENGINE_ENV_DEFAULTS, _partial_suffix, normalize_messages, parse_tool_calls,  # noqa: E402
+from server import (_partial_suffix, normalize_messages, parse_tool_calls,  # noqa: E402
                     split_reasoning)
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {
@@ -205,13 +205,3 @@ def test_compose_passes_the_documented_settings():
     outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES"}  # (the ports line; the image's tag; the server sets it)
     assert names > outside
     assert not {n for n in names - outside if not re.search(rf"^\s+{n}: ", compose, re.M)}
-
-
-def test_engine_env_defaults_match_compose():
-    """The server's own engine defaults are those of the serve service in compose.yaml (a start without compose,
-    e.g. on Windows, runs the same engine)."""
-    import re
-    compose = (pathlib.Path(__file__).resolve().parents[2] / "compose.yaml").read_text()
-    for k, v in ENGINE_ENV_DEFAULTS.items():
-        m = re.search(rf"^\s+{k}: \$\{{{k}:-([^}}]*)\}}", compose, re.M)
-        assert m and m.group(1) == v, (k, m and m.group(1), v)

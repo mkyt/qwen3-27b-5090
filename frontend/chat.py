@@ -364,6 +364,30 @@ QWEN4_EFFORT = {"low": "low", "minimal": "low", "medium": "high", "high": "high"
                 "off": "off"}
 
 
+THINKING_KEYS = ("enable_thinking", "reasoning_effort")
+
+
+def with_profile(kw, profile, efforts):
+    """A request's chat_template_kwargs (its reasoning settings in) over the profile's (Server.profile_kwargs:
+    chat_template_kwargs and reasoning_effort), key by key. When the request sets its reasoning, none of the
+    profile's reasoning settings stay (an effort with the profile's enable_thinking=false would conflict)."""
+    if not profile:
+        return kw
+    base = dict(profile.get("chat_template_kwargs") or {})
+    if any(k in kw for k in THINKING_KEYS):
+        for k in THINKING_KEYS:
+            base.pop(k, None)
+    elif (effort := profile.get("reasoning_effort")) and not any(k in base for k in THINKING_KEYS):
+        if effort == "none":
+            base["enable_thinking"] = False
+        elif effort in efforts:
+            base["reasoning_effort"] = efforts[effort]
+    base.update(kw)
+    if "reasoning_effort" in base:
+        base["reasoning_effort"] = efforts.get(base["reasoning_effort"], base["reasoning_effort"])
+    return base
+
+
 def _thinking(kw, thinking_default, efforts):
     if efforts is QWEN4_EFFORT and kw.get("reasoning_effort") == "off":
         del kw["reasoning_effort"]
@@ -372,7 +396,7 @@ def _thinking(kw, thinking_default, efforts):
     return kw
 
 
-def template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
+def template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT, profile=None):
     """chat_template_kwargs of a request (OpenAI: `chat_template_kwargs`, `reasoning_effort`); efforts: the model's
     reasoning_effort values (REASONING_EFFORT, QWEN4_EFFORT)."""
     kw = dict(body.get("chat_template_kwargs") or {})
@@ -384,7 +408,7 @@ def template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
             kw["reasoning_effort"] = efforts[effort]
     if "reasoning_effort" in kw:
         kw["reasoning_effort"] = efforts.get(kw["reasoning_effort"], kw["reasoning_effort"])
-    return _thinking(kw, thinking_default, efforts)
+    return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)
 
 
 # ---------------------------------------------------------------- Anthropic Messages API
@@ -543,7 +567,7 @@ def anthropic_messages(body):
     return msgs, anthropic_tools(body.get("tools"))
 
 
-def anthropic_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
+def anthropic_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT, profile=None):
     """`thinking` (enabled / adaptive / disabled) as enable_thinking; `chat_template_kwargs` wins."""
     kw = {}
     th = body.get("thinking")
@@ -555,7 +579,7 @@ def anthropic_template_kwargs(body, thinking_default=True, efforts=REASONING_EFF
     if isinstance(effort, str) and effort in efforts and not qwen4_off:
         kw["reasoning_effort"] = efforts[effort]
     kw.update(body.get("chat_template_kwargs") or {})
-    return _thinking(kw, thinking_default, efforts)
+    return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)
 
 
 STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use", "stop_sequence": "stop_sequence"}
@@ -696,7 +720,7 @@ def responses_messages(body):
     return msgs, tools, namespaces, custom
 
 
-def responses_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT):
+def responses_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT, profile=None):
     kw = dict(body.get("chat_template_kwargs") or {})
     effort = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
     if isinstance(effort, str) and "enable_thinking" not in kw and "reasoning_effort" not in kw:
@@ -704,4 +728,4 @@ def responses_template_kwargs(body, thinking_default=True, efforts=REASONING_EFF
             kw["enable_thinking"] = False
         elif effort in efforts:
             kw["reasoning_effort"] = efforts[effort]
-    return _thinking(kw, thinking_default, efforts)
+    return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)

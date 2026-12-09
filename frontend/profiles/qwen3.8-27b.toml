@@ -1,0 +1,12 @@
+# Qwen3.8-27B in NVFP4 (GDN projections NVFP4, attention FP8), DSpine drafts, the full 262K context with 8 requests.
+description = "Qwen3.8-27B NVFP4 (gdnfp4), DSpine, 262K context, 8 requests at once"
+
+[model]
+weights = "gdnfp4"
+spec = "dspine"
+vision = "host"
+
+[engine]
+kv_dtype = "nvfp4"
+max_tokens = 262144
+max_seqs = 8

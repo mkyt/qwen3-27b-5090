@@ -13,7 +13,7 @@ import multiprocessing as mp
 import os
 import threading
 
-from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, PROFILES, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
+from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, qwen4_spec_drafts, snapshot, unreadable_repos)
 from tokenizer import fingerprint
 
@@ -149,7 +149,7 @@ def auto_budget(free, total):
 
 
 def model_dir(weights):
-    """The model directory of a weight profile (or a directory; the one made from a GGUF's header for a GGUF);
+    """The model directory of a weight variant (or a directory; the one made from a GGUF's header for a GGUF);
     FileNotFoundError when it is not downloaded."""
     path = engine_target(weights)
     if not (path / "config.json").is_file():
@@ -184,15 +184,15 @@ class Launch:
         self.lock = threading.Lock()
         self.plans_cache = {}
         self.planner = None
-        self.extra_weights = () if settings["weights"] in PROFILES else (settings["weights"],)
+        self.extra_weights = () if settings["weights"] in WEIGHT_VARIANTS else (settings["weights"],)
         self.settings = self.at_start = self.validate(settings, check_budget=False)
 
     # ------------------------------------------------------------ settings
 
     def weights_list(self):
-        """The profiles, the server's own weights, and the checkpoints of the model downloaded from other repositories
+        """The weight variants, the server's own weights, and the checkpoints of the model downloaded from other repositories
         (paths.downloaded_repos: "org/name" or "org/name@commit")."""
-        listed = PROFILES + self.extra_weights
+        listed = WEIGHT_VARIANTS + self.extra_weights
         return listed + tuple(w for w in downloaded_repos() if w not in listed)
 
     def weights_choices(self):

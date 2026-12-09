@@ -13,7 +13,7 @@ import os
 import threading
 import time
 
-SAMPLE_S = float(os.environ.get("STATS_SAMPLE_S", 1.0))  # s between GPU samples (0: no sampling)
+SAMPLE_S = float(os.environ.get("STATS_SAMPLE_S") or 1.0)  # s between GPU samples (0: no sampling; read again at start)
 HISTORY_S = 600   # s of samples kept
 LOG_SIZE = 500    # log entries kept
 PREVIEW = 160     # characters of the last user message in a log entry
@@ -140,7 +140,11 @@ class Hub:
         self.nvml_total = None
 
     def start(self):
-        """Starts the GPU sampler (server.main; not at import: the engine process imports server.py again)."""
+        """Starts the GPU sampler (server.main; not at import: the engine process imports server.py again). The
+        interval is the environment's then (the settings files are applied to it in server.main)."""
+        global SAMPLE_S
+        SAMPLE_S = float(os.environ.get("STATS_SAMPLE_S") or 1.0)
+        self.samples = collections.deque(self.samples, maxlen=int(HISTORY_S / max(SAMPLE_S, 0.1)))
         try:
             self.nvml = Nvml()
         except OSError:

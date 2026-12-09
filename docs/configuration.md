@@ -1,8 +1,145 @@
 # Configuration
 
-All settings are environment variables of `frontend/server.py`, with the same names and defaults however it is started
-(the exceptions are in the first table below, and `HOST`). The startup log prints the memory plan. Task IDs such as `P7-13` refer to
+Settings are kept in a TOML file of global settings and profiles ([below](#settings-files-and-profiles)), or set as
+environment variables of `frontend/server.py`, with the same names and defaults however it is started (the exceptions
+are in the first table of [How settings work](#how-settings-work), and `HOST`). The startup log prints the memory plan. Task IDs such as `P7-13` refer to
 [decisions.md](decisions.md).
+
+## Settings files and profiles
+
+The settings can live in one TOML file, the same for Docker and the Windows package: **global settings** (the server
+and the machine) and **profiles**, each a model with its memory, scheduling and the defaults of a request's options.
+QJet ships a profile for each model it serves; yours can extend one and change what you need.
+
+| Profile (`frontend/profiles/`) | What it serves |
+| --- | --- |
+| `qwen3.8-27b` | Qwen3.8-27B NVFP4 (`gdnfp4`), DSpine, 262K context, 8 requests at once (the built-in defaults) |
+| `qwen3.8-27b-gguf` | Qwen3.8-27B from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](#gguf-files)) |
+| `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](#qwen4-35b-a3b)) |
+| `qwen4-35b-1m` | `qwen4-35b` with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
+
+- **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
+  package: `qjet.toml` next to the program). Start from `config/qjet.example.toml`. An update does not touch it.
+- **The profile** the engine starts with: `profile = "NAME"` at the top of the file, or `QJET_PROFILE`. Without one,
+  the server runs on the built-in defaults and the variables, as before profiles existed.
+- **Order**, the later winning: the built-in default (some depend on the model: the next tables) → the global settings
+  → the profile and the ones it `extends` → a variable of the environment that is set and not empty (`.env` with
+  Docker, `settings.ini` with the Windows package) → the stats page and the admin API, until a restart → for
+  `[request_defaults]`, the request's own value. A table such as `chat_template_kwargs` merges key by key; when a
+  request sets its reasoning (`reasoning_effort`, Anthropic `thinking`, `chat_template_kwargs.enable_thinking`),
+  the profile's reasoning settings do not apply to it.
+- `GET /admin/config` lists the profiles and each setting in effect with where it came from;
+  `python frontend/config.py show` does the same without a server, `list` lists the profiles, `env` prints the
+  variables a profile sets, `set KEY VALUE [--profile NAME]` writes one into the file (keeping its comments), and
+  `migrate .env` (or `settings.ini`) writes a `qjet.toml` from variables.
+- Unknown keys and bad values stop the server with the key named. A profile's `[env]` table passes other variables
+  (such as the [development switches](#development-switches)) to the server and the engine; variables of the
+  environment win over it, including those `compose.yaml` sets with a value.
+- With Docker, `HOST`, `PORT` and the weights folder stay in `.env` and `./hf`: compose publishes the port and mounts
+  the folder before the server reads the file.
+
+```toml
+profile = "agents"
+
+[server]
+idle_unload_s = 1800
+
+[profiles.agents]
+extends = "qwen4-35b"
+
+[profiles.agents.engine]
+max_seqs = 8
+
+[profiles.agents.request_defaults]
+temperature = 0.7
+chat_template_kwargs = { enable_thinking = false }
+```
+
+### All settings of the file
+
+##### Global settings (the top level and `[server]`)
+
+| Key | Variable | Default | Takes effect | Meaning |
+| --- | --- | --- | --- | --- |
+| `profile` | `QJET_PROFILE` | unset | engine restart | The profile the engine starts with (none: the built-in defaults) |
+| `host` | `HOST` | 0.0.0.0 run directly; 127.0.0.1 with Docker and the Windows package | server restart | Address to listen on (0.0.0.0: the network; /admin has no authentication). With Docker, the address published on the host: set it in .env |
+| `port` | `PORT` | `8000` | server restart | Port of the API and the web UI (Docker: set it in .env) |
+| `hf_home` | `HF_HOME` | the Hugging Face default; Windows package: huggingface in its folder | server restart | Hugging Face cache the weights are downloaded to and loaded from (Docker: ./hf, a symlink moves it) |
+| `trusted_origins` | `TRUSTED_ORIGINS` | unset | server restart | Web origins whose pages may POST from a browser, besides the server's own (`*`: any) |
+| `engine_autostart` | `ENGINE_AUTOSTART` | true; the tray app: false | server restart | Load the engine at the start (false: at the first request, or from /ui) |
+| `idle_unload_s` | `ENGINE_IDLE_UNLOAD_S` | 0; the tray app: 1800 | at once (admin API) | Seconds without a request after which the engine frees its VRAM (0: never) |
+| `stats_sample_s` | `STATS_SAMPLE_S` | `1.0` | server restart | Seconds between the GPU samples of /ui (0: none) |
+| `api_dump_dir` | `API_DUMP_DIR` | unset | server restart | Debugging: write every POST body to this directory |
+| `wddm_margin_gib` | `WDDM_MARGIN_GIB` | `0.6` | engine restart | VRAM kept free for the display driver |
+| `ram_reserve_gib` | `QJET_RAM_RESERVE_GIB` | `2.0` | engine restart | Host RAM kept available: no start if the pinned memory an engine would add leaves less |
+| `load_threads` | `QJET_LOAD_THREADS` | `8` | engine restart | Threads reading the weight files ahead of the uploads |
+| `open_ui` | `OPEN_UI` | `true` | server restart | Windows package, start.cmd: open the web UI at the start |
+
+##### `[model]`
+
+| Key | Variable | Default | Takes effect | Meaning |
+| --- | --- | --- | --- | --- |
+| `weights` | `WEIGHTS` | `"gdnfp4"` | engine restart | The weights: a weight variant of Qwen3.8-27B NVFP4 (gdnfp4, nvidia, quasar), ORG/NAME[@REVISION] of a checkpoint, a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT or a .gguf file), or a model directory |
+| `spec` | `SPEC` | dspine (dflash2 when only DFlash2 is downloaded) | engine restart | Speculative decoding: dspine, dflash2 or none (Qwen4-35B-A3B: on, with the drafter of model.drafter, or none): `dspine`, `dflash2`, `none` |
+| `drafter` | `QWEN4_SPEC` | dflash:7 | engine restart | Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) or mtp:D |
+| `vision` | `VISION` | `"host"` | engine restart | Image and video input: the vision tower in pinned host memory (host), in VRAM (fp8, bf16), or none (off): `host`, `fp8`, `bf16`, `off` |
+| `mmproj` | `QJET_MMPROJ` | mmproj-BF16.gguf of the GGUF's repository | engine restart | A GGUF's vision tower: the mmproj GGUF file |
+| `served_model_name` | `SERVED_MODEL_NAME` | Qwen3.8-27B `"qwen3.8-27b"`; Qwen4-35B-A3B `"qwen4-35b-a3b"` | engine restart | The model's name in /v1/models (requests may use any name) |
+
+##### `[engine]`
+
+| Key | Variable | Default | Takes effect | Meaning |
+| --- | --- | --- | --- | --- |
+| `kv_dtype` | `KV_DTYPE` | Qwen3.8-27B `"nvfp4"`; Qwen4-35B-A3B `"fp8"` | engine restart | KV cache type (Qwen4-35B-A3B: bf16 is f16): `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` |
+| `max_tokens` | `MAX_TOKENS` | `262144` | engine restart | Context limit of one request (Qwen3.8-27B at most 262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with engine.kv_ram_gib) |
+| `max_tokens_fit` | `MAX_TOKENS_FIT` | `true` | engine restart | Lower max_tokens to what the KV pool holds (false: do not start instead) |
+| `max_seqs` | `MAX_SEQS` | Qwen3.8-27B `8`; Qwen4-35B-A3B `4` | engine restart | Requests the engine can run at once; more wait |
+| `vram_budget_gib` | `VRAM_BUDGET_GIB` | free VRAM minus server.wddm_margin_gib | engine restart | VRAM budget of the engine (only lowers the automatic one) |
+| `min_kv_tokens` | `MIN_KV_TOKENS` | `0` | engine restart | Do not start if the KV pool would hold fewer tokens |
+| `kv_pool_tokens` | `KV_POOL_TOKENS` | `0` | engine restart | KV pool size in tokens (0: what the budget leaves) |
+| `prefill_chunk` | `PREFILL_CHUNK` | `2048` | engine restart | Prefill chunk in tokens |
+| `state_host_cache` | `STATE_HOST_CACHE` | `4.0` | engine restart | GiB of pinned host memory for prefix-cache checkpoints (0: no prefix cache) |
+| `checkpoint_interval` | `CHECKPOINT_INTERVAL` | `8192` | engine restart | Distance between checkpoints inside a long prompt (a multiple of 64) |
+| `act_a4x2` | `Q27_ACT_A4X2` | `"off"` | engine restart | Qwen3.8-27B NVFP4, the quality mode: two-term NVFP4 activations in every NVFP4 layer (all) or in decode / verify only (decode): `off`, `decode`, `all` |
+| `image_max_pixels` | `IMAGE_MAX_PIXELS` | `4194304` | engine restart | Images are resized to at most this many pixels |
+| `image_tokens` | `IMAGE_TOKENS` | 16,384, or what engine.prefill_chunk and engine.image_max_pixels need | engine restart | Rows of the image table in pinned host memory |
+| `video_max_tokens` | `VIDEO_MAX_TOKENS` | the checkpoint's 12,288 | engine restart | Tokens of a video at most |
+| `video_max_frames` | `VIDEO_MAX_FRAMES` | the checkpoint's 768 | engine restart | Frames sampled from a video at most |
+| `idx_dtype` | `QWEN4_IDX_DTYPE` | `"fp8"` | engine restart | Qwen4-35B-A3B: the indexer's keys in the KV: `fp8`, `bf16`, `fp32` |
+| `ple_io` | `QWEN4_PLE_IO` | ssd | engine restart | Qwen4-35B-A3B: the n-gram table read from its file as needed (ssd) or held in pinned RAM (ram, 11.5 GB): `ssd`, `ram` |
+| `experts_ram_gib` | `QWEN4_EXPERTS_RAM_GIB` | 0 | engine restart | Qwen4-35B-A3B: GiB of experts in pinned host RAM instead of VRAM |
+| `experts_adapt` | `QWEN4_EXPERTS_ADAPT` | 1 (1:32:2:16) | engine restart | Qwen4-35B-A3B with experts in RAM: swap them as the routing changes (1, 0, or every:swaps[:every:swaps]) |
+| `experts_stage` | `QWEN4_EXPERTS_STAGE` | 8 tokens per MiB of a layer's experts in RAM | engine restart | Qwen4-35B-A3B with experts in RAM: a prefill of at least this many tokens copies a layer's RAM experts ahead (0: never) |
+| `experts_lend_gib` | `QWEN4_EXPERTS_LEND` | 0 | engine restart | Qwen4-35B-A3B: GiB of VRAM experts the KV pool may borrow |
+| `kv_ram_gib` | `QWEN4_KV_RAM_GIB` | 0 | engine restart | Qwen4-35B-A3B: GiB of pinned host RAM the KV pool goes on into past the VRAM |
+| `kv_stage_mib` | `QWEN4_KV_STAGE_MIB` | one sequence's worth | engine restart | Qwen4-35B-A3B with engine.kv_ram_gib: MiB of VRAM prefill stages host KV pages through |
+| `ckpt_kv_ram_gib` | `QJET_KV_RAM_GIB` | 0 | engine restart | Qwen4-35B-A3B: GiB of pinned host RAM for prefix-cache checkpoints' KV pages instead of dropping them |
+
+##### `[scheduler]`
+
+| Key | Variable | Default | Takes effect | Meaning |
+| --- | --- | --- | --- | --- |
+| `admit_kv` | `ADMIT_KV` | `true` | at once (admin API) | A waiting request starts only when the KV pool can take it |
+| `kv_reserve_tokens` | `KV_RESERVE_TOKENS` | `4096` | at once (admin API) | Output tokens per request admit_kv keeps room for |
+| `min_seq_tps` | `MIN_SEQ_TPS` | `0.0` | at once (admin API) | Start another request only if each keeps this many tok/s (0: off) |
+| `decode_share` | `DECODE_SHARE` | `0.5` | engine restart | Seconds of decoding per second of prefill |
+| `sched_quantum_ms` | `SCHED_QUANTUM_MS` | `50.0` | engine restart | Decode turn of a request |
+| `batch_decode` | `BATCH_DECODE` | `true` | engine restart | Requests in decode step together |
+
+##### `[request_defaults]`
+
+| Key | Variable | Default | Takes effect | Meaning |
+| --- | --- | --- | --- | --- |
+| `temperature` |  | `1.0` | the next request | Sampling temperature |
+| `top_p` |  | `0.95` | the next request | top_p |
+| `top_k` |  | `20` | the next request | top_k (0 or less: none) |
+| `min_p` |  | `0.0` | the next request | min_p |
+| `presence_penalty` |  | `0.0` | the next request | presence_penalty |
+| `frequency_penalty` |  | `0.0` | the next request | frequency_penalty |
+| `max_tokens` |  | up to the context limit | the next request | Output tokens of a request that sets none (OpenAI chat and Responses; Anthropic requests always set it; completions: 16) |
+| `reasoning_effort` |  | the model's default (high) | the next request | reasoning_effort of a request that does not set its reasoning (none: no reasoning) |
+| `chat_template_kwargs` |  | unset | the next request | chat_template_kwargs, merged key by key under the request's own |
+
 
 ## How settings work
 
@@ -359,7 +496,7 @@ The same from a script:
 
 - `GET /admin/engine`: the state, `running` (the running engine's settings), `settings` (the next start's),
   `at_start` (those the service started with), `keep_env`,
-  `weights` (null for each profile that can be loaded, else why not) and `device` (the free and total memory the
+  `weights` (null for each weight variant that can be loaded, else why not) and `device` (the free and total memory the
   plans assume).
 - `POST /admin/engine/plan` with `{"settings": {...}}` (changes to the next start's settings): `plan` (`max_tokens`,
   `kv_tokens`, `budget`, `device` and `pools` in bytes, `fits`, or `error`), `variants` (the plans with each
@@ -557,7 +694,7 @@ about 110, or `HF_HOME` elsewhere.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OPEN_UI` | 1 | `start.cmd`: 1 opens the web UI in the browser at the start, 0 does not |
-| `WEIGHTS` | gdnfp4 | Weights downloaded before the start and served: a profile or `ORG/NAME[@REVISION]` ([Other checkpoints](#other-checkpoints)) |
+| `WEIGHTS` | gdnfp4 | Weights downloaded before the start and served: a weight variant or `ORG/NAME[@REVISION]` ([Other checkpoints](#other-checkpoints)) |
 | `HF_HOME` | `huggingface` in the folder | Hugging Face cache the weights are downloaded to and loaded from (23 GB) |
 | `HF_TOKEN` | (none) | Sent with the downloads if set (needed for gated repositories; otherwise it only raises the rate limit) |
 

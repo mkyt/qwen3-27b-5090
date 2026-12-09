@@ -49,6 +49,7 @@ services:
       memlock: -1
     volumes:
       - ./hf:/hf
+      - ./config:/config                         # the settings file, config/qjet.toml (docs/configuration.md)
     gpus: all
     container_name: qjet
     ports:
@@ -56,31 +57,36 @@ services:
       # /admin has no authentication).
       - "${HOST:-127.0.0.1}:${PORT:-8000}:8000"
     environment:
+      # The settings: config/qjet.toml (global settings and profiles), the profile it or QJET_PROFILE names. A variable
+      # set here (in .env or the shell) wins over the file, so the values below are passed unset unless you set them.
+      QJET_CONFIG: /config/qjet.toml
+      QJET_PROFILE: ${QJET_PROFILE:-}              # the profile (frontend/profiles/, or one of config/qjet.toml)
+      QJET_MMPROJ: ${QJET_MMPROJ:-}                # a GGUF's vision tower (unset: mmproj-BF16.gguf of the repository)
       SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}  # empty: qwen3.8-27b (the vLLM / SGLang environments' name), qwen4-35b-a3b for Qwen4-35B-A3B
-      ENGINE_AUTOSTART: ${ENGINE_AUTOSTART:-1}     # 0: the server starts with the engine stopped (no VRAM; start it at /ui)
-      MIN_KV_TOKENS: ${MIN_KV_TOKENS:-0}           # do not start if the KV pool would hold fewer tokens (0: any size)
+      ENGINE_AUTOSTART: ${ENGINE_AUTOSTART:-}     # 0: the server starts with the engine stopped (no VRAM; start it at /ui) (unset: 1)
+      MIN_KV_TOKENS: ${MIN_KV_TOKENS:-}           # do not start if the KV pool would hold fewer tokens (0: any size)
       VRAM_BUDGET_GIB: ${VRAM_BUDGET_GIB:-}        # empty: automatic (free memory minus WDDM_MARGIN_GIB); only lowers it
-      WDDM_MARGIN_GIB: ${WDDM_MARGIN_GIB:-0.6}     # VRAM kept free for the display driver
-      QJET_LOAD_THREADS: ${QJET_LOAD_THREADS:-${Q27_LOAD_THREADS:-8}}  # threads reading the weight files ahead of the uploads
-      STATS_SAMPLE_S: ${STATS_SAMPLE_S:-1}         # seconds between the GPU samples of /ui (0: none)
+      WDDM_MARGIN_GIB: ${WDDM_MARGIN_GIB:-}     # VRAM kept free for the display driver (unset: 0.6)
+      QJET_LOAD_THREADS: ${QJET_LOAD_THREADS:-${Q27_LOAD_THREADS:-}}  # threads reading the weight files ahead of the uploads (unset: 8)
+      STATS_SAMPLE_S: ${STATS_SAMPLE_S:-}         # seconds between the GPU samples of /ui (0: none) (unset: 1)
       API_DUMP_DIR: ${API_DUMP_DIR:-}              # debugging: write every POST body to this directory in the container
       TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}        # web origins whose pages may POST from a browser (besides the server's own)
-      ENGINE_IDLE_UNLOAD_S: ${ENGINE_IDLE_UNLOAD_S:-0}  # seconds without a request before the engine frees its VRAM (0: off)
-      MAX_TOKENS: ${MAX_TOKENS:-262144}
-      MAX_TOKENS_FIT: ${MAX_TOKENS_FIT:-1}         # 1: lower MAX_TOKENS to what the VRAM fits (since P7-13 MAX_SEQS=8 fits 262144)
+      ENGINE_IDLE_UNLOAD_S: ${ENGINE_IDLE_UNLOAD_S:-}  # seconds without a request before the engine frees its VRAM (0: off)
+      MAX_TOKENS: ${MAX_TOKENS:-}  # unset: 262144
+      MAX_TOKENS_FIT: ${MAX_TOKENS_FIT:-}         # 1: lower MAX_TOKENS to what the VRAM fits (since P7-13 MAX_SEQS=8 fits 262144)
       MAX_SEQS: ${MAX_SEQS:-}                      # requests the engine can run at once (fewer while the KV pool is short; more wait); unset: 8 (Qwen4-35B-A3B: 4)
-      MIN_SEQ_TPS: ${MIN_SEQ_TPS:-0}               # start another request only if each keeps this many tok/s (0: off)
-      ADMIT_KV: ${ADMIT_KV:-1}                     # 1: a request waits for room in the KV pool (rather than suspend one later)
-      KV_RESERVE_TOKENS: ${KV_RESERVE_TOKENS:-4096} # output tokens per request the KV admission keeps room for
-      DECODE_SHARE: ${DECODE_SHARE:-0.5}           # decode time of running requests per second of prefill
-      SCHED_QUANTUM_MS: ${SCHED_QUANTUM_MS:-50}    # decode turn of a request while several decode
-      BATCH_DECODE: ${BATCH_DECODE:-1}             # 1: decoding requests step together (P6-10); 0: they take turns
-      PREFILL_CHUNK: ${PREFILL_CHUNK:-2048}
+      MIN_SEQ_TPS: ${MIN_SEQ_TPS:-}               # start another request only if each keeps this many tok/s (0: off)
+      ADMIT_KV: ${ADMIT_KV:-}                     # 1: a request waits for room in the KV pool (rather than suspend one later)
+      KV_RESERVE_TOKENS: ${KV_RESERVE_TOKENS:-} # output tokens per request the KV admission keeps room for (unset: 4096)
+      DECODE_SHARE: ${DECODE_SHARE:-}           # decode time of running requests per second of prefill (unset: 0.5)
+      SCHED_QUANTUM_MS: ${SCHED_QUANTUM_MS:-}    # decode turn of a request while several decode (unset: 50)
+      BATCH_DECODE: ${BATCH_DECODE:-}             # 1: decoding requests step together (P6-10); 0: they take turns
+      PREFILL_CHUNK: ${PREFILL_CHUNK:-}  # unset: 2048
       KV_DTYPE: ${KV_DTYPE:-}                     # (unset: nvfp4 since 2026-10-11, P7-9; fp8 for Qwen4-35B-A3B) | fp8k_nvfp4v (PK-7) | fp8 | bf16 (P4-11; f16 for Qwen4)
-      WEIGHTS: ${WEIGHTS:-gdnfp4}                  # gdnfp4 (GDN projections NVFP4, juzbox/Qwen3.8-27B-NVFP4-GDN) | nvidia (FP8 projections) | quasar | ORG/NAME[@REV] | a GGUF as llama.cpp names it, ORG/NAME[@REV]:QUANT (e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL) (a GGUF of Qwen4-35B-A3B too: unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL) | a model dir
+      WEIGHTS: ${WEIGHTS:-}                  # gdnfp4 (GDN projections NVFP4, juzbox/Qwen3.8-27B-NVFP4-GDN) | nvidia (FP8 projections) | quasar | ORG/NAME[@REV] | a GGUF as llama.cpp names it, ORG/NAME[@REV]:QUANT (e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL) (a GGUF of Qwen4-35B-A3B too: unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL) | a model dir
       SPEC: ${SPEC:-}                              # dspine (default; tencent/Qwen3.8-27B-DSpine-b16) | dflash2 | none
       QWEN4_SPEC: ${QWEN4_SPEC:-}                  # Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (default dflash:7) | mtp:D | none (SPEC=none loads none)
-      QWEN4_IDX_DTYPE: ${QWEN4_IDX_DTYPE:-fp8}     # Qwen4-35B-A3B: the indexer's keys in the KV, fp8 (raw E4M3, pooled BF16) | bf16 | fp32 (the library's default)
+      QWEN4_IDX_DTYPE: ${QWEN4_IDX_DTYPE:-}     # Qwen4-35B-A3B: the indexer's keys in the KV, fp8 (raw E4M3, pooled BF16) | bf16 | fp32 (the library's default)
       QWEN4_PLE_IO: ${QWEN4_PLE_IO:-}              # Qwen4-35B-A3B: the n-gram table read from its file on demand (ssd, default; ~0.7 GB of RAM) | in pinned RAM (ram; 11.5 GB, decode 2-9% faster)
       QWEN4_EXPERTS_RAM_GIB: ${QWEN4_EXPERTS_RAM_GIB:-}  # Qwen4-35B-A3B: GiB of experts in pinned host RAM instead of VRAM (0, default; frees VRAM for the KV, decode slower)
       QWEN4_EXPERTS_ADAPT: ${QWEN4_EXPERTS_ADAPT:-}      # with QWEN4_EXPERTS_RAM_GIB: swap experts between VRAM and RAM as the routing changes (1, default: 1:32:2:16) | 0 | every:swaps[:every:swaps]
@@ -103,11 +109,11 @@ services:
       Q27_BATCH_DEV_ROWS: ${Q27_BATCH_DEV_ROWS:-}  # batched steps: 1 (default) = kernels read the row split from device memory (no graph re-capture per split), 0 = in the kernel arguments
       Q27_DRAFT_QUANT: ${Q27_DRAFT_QUANT:-fp4}     # draft linear layers: fp4 | fp8 | bf16
       Q27_DRAFT_VOCAB: ${Q27_DRAFT_VOCAB:-/work/bench/draft-vocab/vocab-128k.txt}  # candidate vocabulary; none: full
-      STATE_HOST_CACHE: ${STATE_HOST_CACHE:-4}     # prefix cache: GiB of pinned state checkpoints (0: off)
-      KV_POOL_TOKENS: ${KV_POOL_TOKENS:-0}         # 0: what the VRAM budget leaves
-      CHECKPOINT_INTERVAL: ${CHECKPOINT_INTERVAL:-8192}
-      VISION: ${VISION:-host}                      # off | host | fp8 | bf16: image input (P4-12)
-      IMAGE_MAX_PIXELS: ${IMAGE_MAX_PIXELS:-4194304}  # images are resized to at most this many pixels
+      STATE_HOST_CACHE: ${STATE_HOST_CACHE:-}     # prefix cache: GiB of pinned state checkpoints (0: off) (unset: 4)
+      KV_POOL_TOKENS: ${KV_POOL_TOKENS:-}         # 0: what the VRAM budget leaves
+      CHECKPOINT_INTERVAL: ${CHECKPOINT_INTERVAL:-}  # unset: 8192
+      VISION: ${VISION:-}                      # off | host | fp8 | bf16: image input (P4-12)
+      IMAGE_MAX_PIXELS: ${IMAGE_MAX_PIXELS:-}  # images are resized to at most this many pixels (unset: 4194304)
       IMAGE_TOKENS: ${IMAGE_TOKENS:-}              # rows of the image table (pinned host, 10 KiB each), reused within a request; empty: 16384 or what PREFILL_CHUNK and IMAGE_MAX_PIXELS need
       VIDEO_MAX_TOKENS: ${VIDEO_MAX_TOKENS:-}      # tokens of a video at most; empty: the checkpoint's 12288
       VIDEO_MAX_FRAMES: ${VIDEO_MAX_FRAMES:-}      # frames sampled from a video at most (and a request's bound); empty: the checkpoint's 768

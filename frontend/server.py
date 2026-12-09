@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "frontend"))
 sys.path.insert(0, str(ROOT / "engine/python"))
 sys.path.insert(0, str(ROOT / "reference"))
 
+import config  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
 from launch import (ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
@@ -53,7 +54,9 @@ from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END,
                   split_reasoning, template_kwargs, thinking_signature, tool_choice_of)
 
 MODEL_NAME = os.environ.get("SERVED_MODEL_NAME") or "qwen3.8-27b"
-DEFAULTS = {"temperature": 1.0, "top_k": 20, "top_p": 0.95}  # generation_config.json of the checkpoint
+# The defaults of a request's options: generation_config.json of the checkpoint (sampling), else the profile's
+# [request_defaults] (Server.defaults).
+DEFAULTS = {k: v for k, v in ((s.name, s.default) for s in config.SCHEMA if s.section == "request_defaults")}
 SPEC_MARGIN = 16  # a verify block writes up to 16 positions past the committed length (DSpine; DFlash2 8)
 KEEPALIVE_S = 10.0
 DUMP_DIR = os.environ.get("API_DUMP_DIR")  # debug: write every POST body there
@@ -750,6 +753,8 @@ class Server:
         self._images = None
         self.max_tokens_conf = max_tokens
         self.thinking_default = thinking_default
+        self.defaults = dict(DEFAULTS)  # the profile's [request_defaults] (config.Resolved.request_defaults)
+        self.environ = self.resolved = None  # (main: config.Environ, config.Resolved)
         self.pads = tuple(tok.token_id(t) for t in ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"))
 
     @property
@@ -778,6 +783,12 @@ class Server:
     def encode(self, text):
         with self.tok_lock:
             return self.tok.encode(text)
+
+    @property
+    def profile_kwargs(self):
+        """The profile's chat_template_kwargs and reasoning_effort, under a request's own (chat.with_profile)."""
+        return {"chat_template_kwargs": self.defaults.get("chat_template_kwargs"),
+                "reasoning_effort": self.defaults.get("reasoning_effort")}
 
     @property
     def efforts(self):
@@ -861,14 +872,16 @@ class Server:
 MAX_LOGPROBS = 20  # (kMaxTopLogprobs)
 
 
-def sampling_of(body, top_k_key="top_k"):
+def sampling_of(body, top_k_key="top_k", defaults=None):
+    """The sampling of a request: its own values, else defaults' (the profile's [request_defaults], else DEFAULTS)."""
+    d = DEFAULTS if defaults is None else defaults
     temp = body.get("temperature")
     top_p = body.get("top_p")
     top_k = body.get(top_k_key)
     try:
-        temp = float(DEFAULTS["temperature"] if temp is None else temp)
-        top_p = float(DEFAULTS["top_p"] if top_p is None else top_p)
-        top_k = DEFAULTS["top_k"] if top_k is None else top_k
+        temp = float(d["temperature"] if temp is None else temp)
+        top_p = float(d["top_p"] if top_p is None else top_p)
+        top_k = d["top_k"] if top_k is None else top_k
         if isinstance(top_k, bool) or not isinstance(top_k, (int, float)) or top_k != int(top_k):
             raise ValueError
         top_k = int(top_k)
@@ -882,7 +895,7 @@ def sampling_of(body, top_k_key="top_k"):
     for key, lo, hi in (("min_p", 0.0, 1.0), ("presence_penalty", -2.0, 2.0), ("frequency_penalty", -2.0, 2.0)):
         v = body.get(key)
         try:
-            v = 0.0 if v is None else float(v)
+            v = float(d.get(key) or 0.0) if v is None else float(v)
         except (TypeError, ValueError):
             raise ApiError(400, f"{key}: a number is required") from None
         if not lo <= v <= hi:
@@ -1119,6 +1132,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, self.srv.engine.config)
         elif path == "/admin/engine":
             self._json(200, self.engine_settings())
+        elif path == "/admin/config":
+            self._json(200, self.config_settings())
         elif path == "/version":
             self._json(200, {"version": "q27-phase6"})
         elif path in ("/ui", "/chat"):
@@ -1215,7 +1230,7 @@ class Handler(BaseHTTPRequestHandler):
         if (body.get("n") or 1) != 1:
             raise ApiError(400, "n > 1 is not supported")
         nlp = logprobs_of(body, chat=True)
-        kwargs = template_kwargs(body, self.srv.thinking_default, self.srv.efforts)
+        kwargs = template_kwargs(body, self.srv.thinking_default, self.srv.efforts, self.srv.profile_kwargs)
         thinking = kwargs.get("enable_thinking", True) is not False
         tools = body.get("tools") or None
         choice = tool_choice_of(body.get("tool_choice"), tools)
@@ -1223,13 +1238,13 @@ class Handler(BaseHTTPRequestHandler):
         messages = normalize_messages(body.get("messages"))
         ids, images = self.srv.render(messages, tools, kwargs, body.get("mm_processor_kwargs"))
         left = self.srv.limit(len(ids))
-        max_new = body.get("max_completion_tokens") or body.get("max_tokens") or left
+        max_new = body.get("max_completion_tokens") or body.get("max_tokens") or self.srv.defaults.get("max_tokens") or left
         if max_new <= 0:
             raise ApiError(400, "max_tokens must be positive")
         stream = bool(body.get("stream"))
         keep = (lambda: self._keepalive_comment()) if stream else None
         grammar = self.srv.constrain(lambda: structured.chat_format(body), choice, tools, thinking)
-        sampling = dict(sampling_of(body), logprobs=nlp, **token_controls_of(body, self.srv.vocab, min(max_new, left)))
+        sampling = dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp, **token_controls_of(body, self.srv.vocab, min(max_new, left)))
         gen = Generation(self.srv, ids, min(max_new, left), sampling,
                          stops_of(body.get("stop")), images, self.connection, keep, self.srv.force(choice, thinking),
                          grammar, marked=True)
@@ -1328,11 +1343,11 @@ class Handler(BaseHTTPRequestHandler):
         if not ids:
             raise ApiError(400, "empty prompt")
         left = self.srv.limit(len(ids))
-        max_new = min(body.get("max_tokens") or 16, left)
+        max_new = min(body.get("max_tokens") or self.srv.defaults.get("max_tokens") or 16, left)
         stream = bool(body.get("stream"))
         nlp = logprobs_of(body, chat=False)
         grammar = self.srv.constrain(lambda: structured.chat_format(body), ("auto", None), None, False)
-        sampling = dict(sampling_of(body), logprobs=nlp, **token_controls_of(body, self.srv.vocab, max_new))
+        sampling = dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp, **token_controls_of(body, self.srv.vocab, max_new))
         gen = Generation(self.srv, ids, max_new, sampling, stops_of(body.get("stop")),
                          None, self.connection, (lambda: self._keepalive_comment()) if stream else None, None, grammar)
         rid, created, model = f"cmpl-{gen.rid[4:]}", int(time.time()), self._model(body)
@@ -1361,7 +1376,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _anthropic_prompt(self, body):
         messages, tools = anthropic_messages(body)
-        kwargs = anthropic_template_kwargs(body, self.srv.thinking_default, self.srv.efforts)
+        kwargs = anthropic_template_kwargs(body, self.srv.thinking_default, self.srv.efforts, self.srv.profile_kwargs)
         ids, images = self.srv.render(normalize_messages(messages), tools, kwargs)
         return ids, images, tools, kwargs.get("enable_thinking", True) is not False
 
@@ -1381,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         keep = (lambda: self._sse({"type": "ping"}, "ping")) if stream else None
         grammar = self.srv.constrain(lambda: structured.anthropic_format(body), choice, tools, thinking)
-        gen = Generation(self.srv, ids, min(body["max_tokens"], left), sampling_of(body),
+        gen = Generation(self.srv, ids, min(body["max_tokens"], left), sampling_of(body, defaults=self.srv.defaults),
                          stops_of(body.get("stop_sequences")), images, self.connection, keep, self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = OutputParser(thinking, tools if parse_tools else None, marked=True)
@@ -1491,17 +1506,17 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("previous_response_id"):
             raise ApiError(400, "previous_response_id is not supported (the server stores no responses; send the input)")
         messages, tools, namespaces, custom = responses_messages(body)
-        kwargs = responses_template_kwargs(body, self.srv.thinking_default, self.srv.efforts)
+        kwargs = responses_template_kwargs(body, self.srv.thinking_default, self.srv.efforts, self.srv.profile_kwargs)
         thinking = kwargs.get("enable_thinking", True) is not False
         ids, images = self.srv.render(normalize_messages(messages), tools, kwargs, body.get("mm_processor_kwargs"))
         left = self.srv.limit(len(ids))
-        max_new = min(body.get("max_output_tokens") or left, left)
+        max_new = min(body.get("max_output_tokens") or self.srv.defaults.get("max_tokens") or left, left)
         choice = tool_choice_of(body.get("tool_choice"), tools)
         parse_tools = bool(tools) and choice[0] != "none"
         stream = bool(body.get("stream"))
         grammar = self.srv.constrain(lambda: structured.responses_format(body), choice, tools, thinking)
         nlp = responses_logprobs_of(body)
-        gen = Generation(self.srv, ids, max_new, dict(sampling_of(body), logprobs=nlp), (), images, self.connection,
+        gen = Generation(self.srv, ids, max_new, dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp), (), images, self.connection,
                          (lambda: self._keepalive_comment()) if stream else None, self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = OutputParser(thinking, tools if parse_tools else None, marked=True)
@@ -1576,6 +1591,15 @@ class Handler(BaseHTTPRequestHandler):
                 "weights": launch.weights_choices(), "device": {"free": device[0], "total": device[1], "source": source}
                 if device else None}
 
+    def config_settings(self):
+        """GET /admin/config: the profiles, and the settings the server started with and where each came from."""
+        try:
+            listed = config.Config().profiles()
+        except config.ConfigError as e:
+            listed = {"error": str(e)}
+        return {"file": str(config.user_path()), "profiles": listed,
+                **(self.srv.resolved.as_json() if self.srv.resolved else {})}
+
     def engine_plan(self, body):
         """{"settings": {...}} (changes to the next start's settings): their memory plan and, for each setting, the
         plans of its other values."""
@@ -1642,7 +1666,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def tokenize(self, body):
         if "messages" in body:
-            kwargs = template_kwargs(body, self.srv.thinking_default, self.srv.efforts)
+            kwargs = template_kwargs(body, self.srv.thinking_default, self.srv.efforts, self.srv.profile_kwargs)
             ids, _ = self.srv.render(normalize_messages(body["messages"]), body.get("tools"), kwargs,
                                      body.get("mm_processor_kwargs"))
         else:
@@ -1766,7 +1790,22 @@ class ResponsesOut:
 START_TIME = time.time()
 
 
+def load_config():
+    """Applies the global settings and the profile (config.py) to this process's environment, before anything reads
+    it; returns (the config.Environ, the resolved settings). Exits on a bad file."""
+    environ = config.Environ()
+    try:
+        resolved = config.Config().resolve()
+    except config.ConfigError as e:
+        sys.exit(f"settings: {e}")
+    environ.apply(resolved)
+    return environ, resolved
+
+
 def main():
+    global DUMP_DIR
+    environ, resolved = load_config()
+    DUMP_DIR = os.environ.get("API_DUMP_DIR")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     env = os.environ.get
     ap.add_argument("--host", default=env("HOST", "0.0.0.0"))
@@ -1805,8 +1844,7 @@ def main():
         qwen4 = is_qwen4(args.weights)
     except (FileNotFoundError, ValueError) as e:
         sys.exit(f"WEIGHTS={args.weights}: {e}")
-    if qwen4 and not env("SERVED_MODEL_NAME"):
-        MODEL_NAME = "qwen4-35b-a3b"
+    MODEL_NAME = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "qwen3.8-27b")
 
     from tokenizer import Tokenizer, fingerprint
 
@@ -1840,6 +1878,10 @@ def main():
                           idle_unload=max(0.0, args.idle_unload))
     HUB.engine_idle = engine.idle_state
     Handler.srv = Server(engine, tok, args.max_tokens, launch)
+    Handler.srv.environ, Handler.srv.resolved = environ, resolved
+    Handler.srv.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
+    log(f"settings: {f'profile {resolved.profile}' if resolved.profile else 'no profile (the built-in defaults)'}, "
+        f"file {config.user_path()}" + "".join(f"; {n}" for n in resolved.notes))
     server = HTTPServer((args.host, args.port), Handler)
 
     def stop(*_):
