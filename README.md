@@ -259,10 +259,14 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
 
 ```bash
-scripts/download-weights.sh --weights unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
-echo 'WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL' >> .env
-docker compose up -d serve                  # recreates the container with the new WEIGHTS
+scripts/download-weights.sh --profile qwen4-35b     # its weights and drafter into ./hf
+scripts/serve.sh up --profile qwen4-35b             # or profile = "qwen4-35b" in config/qjet.toml, kept for later starts
+# the same with a variable: WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL in .env, then
+# scripts/download-weights.sh and docker compose up -d serve (which recreates the container with it)
 ```
+
+Without `--profile` or `--weights`, `scripts/download-weights.sh` downloads what the server would start with: the
+profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of the environment or `.env` over it.
 
 - **Resuming and checking.** An interrupted download resumes when the command is run again; every file is checked
   against its SHA-256 before it takes its final name, and files already there are not downloaded again. Before it
@@ -270,8 +274,8 @@ docker compose up -d serve                  # recreates the container with the n
   so a wrong name fails in seconds rather than after 20 GB. `--dry-run` lists the files without downloading them.
 - **Where the weights go.** `./hf` is a Hugging Face cache (`hub/models--<org>--<name>/`), so it can be shared with
   other tools; make it a symlink first to keep the weights on another disk. Several models can be there at once: the
-  stats page switches among the downloaded weights of the model the server started with, and another model takes a
-  restart of the server with its `WEIGHTS`.
+  stats page switches among the downloaded weights of the model the server started with, and to another model with
+  its profile (an engine restart).
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
   as GGUF too; of Qwen4-35B-A3B, `UD-IQ1_S` to `UD-Q4_K_XL`

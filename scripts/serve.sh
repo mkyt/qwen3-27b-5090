@@ -4,12 +4,13 @@
 #                                # the image is the one pulled (or built) last, built here if there is none
 #   scripts/serve.sh up --idle   # the same with ENGINE_AUTOSTART=0: no VRAM until the engine is started at /ui
 #   scripts/serve.sh up --build  # with the image built from this checkout (after a code change)
+#   scripts/serve.sh up --profile NAME  # with that profile (QJET_PROFILE) instead of the one config/qjet.toml chooses
 #   scripts/serve.sh update      # pull the published image (ghcr.io), then up
 #   scripts/serve.sh down        # docker compose down
 #   scripts/serve.sh status      # the container's state and /health
 #   scripts/serve.sh keepalive   # block while the container exists: keeps the WSL distro from shutting down when idle
 #   scripts/serve.sh port        # the port on the host (PORT)
-# The settings are those of compose.yaml, .env and the environment (MAX_SEQS=4 scripts/serve.sh up, ...).
+# The settings are those of config/qjet.toml, then .env and the environment (MAX_SEQS=4 scripts/serve.sh up, ...).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,12 +22,15 @@ NAME=qjet
 case "${1:-}" in
   up)
     build=()
-    for arg in "${@:2}"; do
-      case "$arg" in
+    set -- "${@:2}"
+    while [ $# -gt 0 ]; do
+      case "$1" in
         --idle) export ENGINE_AUTOSTART=0 ;;
         --build) build=(--build) ;;
-        *) echo "unknown option $arg" >&2; exit 2 ;;
+        --profile) [ $# -ge 2 ] || { echo "--profile NAME" >&2; exit 2; }; export QJET_PROFILE=$2; shift ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
       esac
+      shift
     done
     # Another environment on the port (vLLM, SGLang) also holds the GPU: say so instead of a bind error.
     other=$(docker ps --filter "publish=$PORT" --format '{{.Names}}' | grep -vx "$NAME" || true)
@@ -73,7 +77,7 @@ case "${1:-}" in
     done
     ;;
   *)
-    echo "usage: $0 up [--idle] [--build] | update [--idle] | down | status | port | keepalive" >&2
+    echo "usage: $0 up [--idle] [--build] [--profile NAME] | update [--idle] [--profile NAME] | down | status | port | keepalive" >&2
     exit 2
     ;;
 esac
