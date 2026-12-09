@@ -842,14 +842,17 @@ def set_vars(path, request):
 
 
 def schema_markdown():
-    """The settings as Markdown tables, one per table of the files (docs/configuration.md)."""
-    titles = {"": "Global settings (the top level and `[server]`)", "model": "`[model]`", "engine": "`[engine]`",
-              "scheduler": "`[scheduler]`", "request_defaults": "`[request_defaults]`"}
-    out = []
-    for sec in ("", "model", "engine", "scheduler", "request_defaults"):
-        rows = [s for s in SCHEMA if (s.section == sec if sec else is_global(s))]
-        out += [f"#### {titles[sec]}", "", "| Key | Variable | Default | Takes effect | Meaning |",
-                "| --- | --- | --- | --- | --- |"]
+    """The settings as Markdown, one table per table of the files, with their meaning in detail (settings_doc.py):
+    the sections "Global settings" and "Profile settings" of docs/configuration.md."""
+    from settings_doc import DETAILS
+
+    titles = {"model": "`[model]`: the model", "engine": "`[engine]`: memory and the engine",
+              "scheduler": "`[scheduler]`: requests at once", "request_defaults": "`[request_defaults]`: a request's options"}
+    out = ["## Global settings", "",
+           "The top level and `[server]` of the file: the server and the machine, the same whatever profile runs.", ""]
+
+    def table(rows, keyed):
+        out.extend(["| Key | Variable | Default | Takes effect | Meaning |", "| --- | --- | --- | --- | --- |"])
         for s in rows:
             if s.auto is not None:
                 d = s.auto
@@ -861,10 +864,18 @@ def schema_markdown():
             apply = {"now": "at once (admin API)", "engine": "engine restart", "server": "server restart"}[s.apply]
             if s.section == "request_defaults":
                 apply = "the next request"
-            meaning = s.doc + ("" if s.kind != "choice" else f": {', '.join(f'`{c}`' for c in s.choices)}")
-            out.append(f"| `{s.name if sec else s.key.replace('server.', '')}` | {f'`{s.env}`' if s.env else ''} | {d} | "
-                       f"{apply} | {meaning.replace('|', chr(92) + '|')} |")
+            meaning = DETAILS.get(s.key) or (s.doc + ("" if s.kind != "choice" else f": {', '.join(f'`{c}`' for c in s.choices)}"))
+            meaning = re.sub(r"(?<!\\)[|]", r"\\|", meaning)  # (a | of the text, not one already escaped)
+            out.append(f"| `{keyed(s)}` | {f'`{s.env}`' if s.env else ''} | {d} | {apply} | {meaning} |")
         out.append("")
+
+    table([s for s in SCHEMA if is_global(s)], lambda s: s.key.replace("server.", ""))
+    out += ["## Profile settings", "",
+            "The tables of a profile (`[profiles.NAME.model]` and so on in the file; `[model]` and so on in a shipped "
+            "one). Each also has a variable, which wins over every profile.", ""]
+    for sec in ("model", "engine", "scheduler", "request_defaults"):
+        out += [f"### {titles[sec]}", ""]
+        table([s for s in SCHEMA if s.section == sec], lambda s: s.name)
     return "\n".join(out)
 
 

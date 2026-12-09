@@ -200,8 +200,12 @@ def test_compose_passes_the_documented_settings():
     root = pathlib.Path(__file__).resolve().parents[2]
     compose = (root / "compose.yaml").read_text()
     docs = (root / "docs/configuration.md").read_text(encoding="utf-8")
-    serving = docs[docs.index("\n## Serving"):docs.index("\n### Attention numerics")]
-    names = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", "\n".join(re.findall(r"^\| ([^|]+) \|", serving, re.M))))
-    outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES"}  # (the ports line; the image's tag; the server sets it)
+    import config
+
+    other = docs[docs.index("\n## Other variables"):docs.index("\n### Attention numerics")]
+    names = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", "\n".join(re.findall(r"^\| ([^|]+) \|", other, re.M))))
+    names |= {s.env for s in config.SCHEMA if s.env}  # (the settings of the file: a variable each)
+    # (the ports line; the image's tag and HF_HOME; the server sets it; the Windows package's)
+    outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES", "HF_HOME", "OPEN_UI"}
     assert names > outside
     assert not {n for n in names - outside if not re.search(rf"^\s+{n}: ", compose, re.M)}

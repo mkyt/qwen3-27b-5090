@@ -247,7 +247,7 @@ def test_schema_markdown_lists_every_setting():
 def test_docs_have_the_schema():
     """docs/configuration.md has the tables `config.py schema` prints (run it and paste them after a change)."""
     docs = (ROOT / "docs/configuration.md").read_text(encoding="utf-8")
-    assert config.schema_markdown().replace("#### ", "##### ") in docs
+    assert config.schema_markdown() in docs
 
 
 def test_vars_and_set_vars_as_the_tray_app_uses_them(tmp_path):

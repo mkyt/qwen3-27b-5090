@@ -477,10 +477,26 @@ bytes, which can end inside a character (its `token` then shows U+FFFD). Not for
 
 ## Configuration
 
-Settings are in `qjet.toml` (global settings and [profiles](docs/configuration.md#settings-files-and-profiles), the
-same file with Docker and the Windows package), and each has a variable of the same meaning everywhere, which wins
-over the file: in `.env` (or the shell) with Docker. [How settings work](docs/configuration.md#how-settings-work) says where each one goes and what it takes
-to change it. The most useful ones:
+Settings are in `qjet.toml` (`config/qjet.toml`; the Windows package: next to the program), the same file with Docker
+and the Windows package: global settings (address, port, weights folder, ...) and
+[profiles](docs/configuration.md#settings-files-and-profiles), each a model with its weights, context, memory and the
+defaults of a request's options. QJet ships one per model: `qwen3.8-27b` (the default settings), `qwen3.8-27b-gguf`,
+`qwen4-35b` and `qwen4-35b-1m`; yours can extend one. The stats page switches the engine to another profile, also of
+another model, with an engine restart.
+
+```toml
+profile = "qwen4-35b"          # config/qjet.toml (from config/qjet.example.toml)
+
+[profiles.qwen4-35b]
+extends = "qwen4-35b"          # the shipped one, of which this changes only what it sets
+
+[profiles.qwen4-35b.engine]
+max_seqs = 2
+```
+
+Each setting also has a variable, which wins over the file (`.env` or the shell with Docker).
+[How settings work](docs/configuration.md#how-settings-work) says what it takes to change each one. The most useful
+ones (the file's key in [the reference](docs/configuration.md#profile-settings)):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
