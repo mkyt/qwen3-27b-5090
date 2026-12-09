@@ -126,7 +126,6 @@ void Qwen4Model::seq_exchange(SeqHost& h) {
   std::swap(spec_minp_, h.spec_minp);
   std::swap(spec_topk_, h.spec_topk);
   std::swap(spec_seed_, h.spec_seed);
-  std::swap(spec_ctr_, h.spec_ctr);
   std::swap(bias_n_, h.bias_n);
   std::swap(bias_eos_before_, h.bias_eos_before);
   std::swap(last_block_, h.last_block);

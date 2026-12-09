@@ -127,14 +127,14 @@ int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int to
   });
 }
 
-// One token without speculative steps (Qwen4Model::forward_sample), libq27.so's signature; the uniform seeds the
-// sampler's numbers.
-int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, float uniform,
+// One token without speculative steps (Qwen4Model::forward_sample), libq27.so's signature: the draw keyed by the seed
+// and the token's position, as spec steps draw it.
+int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
                        float min_p, float presence, float frequency, int logprobs, int32_t* out, int masked,
                        int biased) {
   return guard([&] {
     Qwen4Model::Sampling smp = sampling(temperature, top_k, top_p, min_p, presence, frequency, logprobs, biased);
-    smp.seed = uint64_t(double(uniform) * 9007199254740992.0), smp.masked = masked != 0;
+    smp.seed = seed, smp.masked = masked != 0;
     *out = static_cast<Qwen4Model*>(m)->forward_sample(ids, n, smp);
   });
 }

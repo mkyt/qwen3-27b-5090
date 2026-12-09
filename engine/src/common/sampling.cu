@@ -246,19 +246,9 @@ __device__ int target_dist(const float* v, int k, float temperature, float top_p
   return n;
 }
 
-// Picks from p[0..n) (unnormalized, total mass) with u in [0, 1).
-__device__ int pick(const float* p, int n, float mass, float u, const int32_t* id) {
-  float c = 0.f, x = u * mass;
-  for (int i = 0; i < n; i++) {
-    c += p[i];
-    if (x < c) return id[i];
-  }
-  return id[n - 1];
-}
-
 // L: the merged list's length (k, or 64 with penalties); k: the sampler's top-k.
 __global__ void __launch_bounds__(32) merge_sample_kernel(const Pick* cand, int nseg, int L, int k, float temperature,
-                                                          float top_p, float min_p, Penalty pen, const float* uniform,
+                                                          float top_p, float min_p, Penalty pen, const uint64_t* keys,
                                                           int32_t* out, LogprobSink lp) {
   pdl_trigger();
   pdl_wait();
@@ -273,7 +263,7 @@ __global__ void __launch_bounds__(32) merge_sample_kernel(const Pick* cand, int 
   if (k > 1) {
     float p[kMaxK], mass;
     const int n = target_dist(sv, k, temperature, top_p, min_p, p, mass);
-    tok = pick(p, n, mass, uniform[row], si);
+    tok = race_pick(p, n, si, keys[row]);
   }
   out[row] = tok;
   if (pen.counts) atomicAdd(pen.counts + tok, 1u);
@@ -290,11 +280,10 @@ __global__ void __launch_bounds__(32) merge_lists_kernel(const Pick* cand, int n
   for (int i = lane; i < k; i += 32) vals[row * k + i] = sv[i], ids[row * k + i] = idmap ? idmap[si[i]] : si[i];
 }
 
-// Down the draft tree (single thread; k <= 64). Greedy: follow the child whose token is the target's
-// argmax. Sampling: at node n the target distribution p (the sampler's, over the row's top-k list) is
-// tested against n's draws in draw order; a draw x is accepted with probability min(1, p(x) / q(x)),
-// else p <- max(p - q, 0) renormalized; when every draw is rejected (or n is a leaf) the bonus token is
-// drawn from p. The draws are i.i.d. from q, so the output follows the target distribution.
+// Down the draft tree (single thread; k <= 64): at node n the target's token for the next position (greedy: the argmax;
+// sampling: the position-keyed draw from the sampler's distribution over the row's top-k list, spec.h's race_pick);
+// a child that drafted it is accepted and the walk goes on, else the token is the bonus. The output is the target's
+// own draws whatever was drafted (lossless, and the same tokens as plain steps with the seed).
 // The body of the accept step (thread 0). The top-k lists of the rows are ld entries apart (k <= ld used).
 __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_ids, const float* tv, const int32_t* ti,
                                                  int k, int ld, const DraftChoice& ch, const SpecSampling& smp,
@@ -310,62 +299,24 @@ __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_id
   // So does reaching the token budget (the caller's max_tokens): the sequence never holds tokens past it.
   auto stop = [&](int t) { return t == smp.stop[0] || t == smp.stop[1] || t == smp.stop[2]; };
   const int limit = budget ? max(1, *budget) : kSpecBlock;  // tokens this step may output
-  if (smp.temperature <= 0.f) {
-    for (;;) {
-      const int t = ti[n * ld];
-      int next = -1;
-      for (int j = 0; j < tr->ndraws[n]; j++)
-        if (tr->tok[tr->draws[n][j]] == t) next = tr->draws[n][j];
-      if (next < 0 || stop(t) || a + 2 > limit) {
-        bonus = t;
-        break;
-      }
-      acc[++a] = n = next;
-    }
-  } else {
-    float p[kMaxK];
-    for (;;) {
-      const float* v = tv + n * ld;
-      const int32_t* id = ti + n * ld;
+  const bool sampled = smp.temperature > 0.f;
+  const int L = *pos;  // (the anchor's sequence index)
+  float p[kMaxK];
+  for (;;) {
+    int t = ti[n * ld];
+    if (sampled) {
       float mass;
-      const int m = target_dist(v, k, smp.temperature, smp.top_p, smp.min_p, p, mass);
-      for (int i = 0; i < m; i++) p[i] /= mass;
-      mass = 1.f;
-      const int d = tr->depth[n];
-      int next = -1;
-      for (int j = 0; j < tr->ndraws[n] && next < 0; j++) {
-        const int c = tr->draws[n][j], x = tr->tok[c];
-        const float qx = tr->q[n][tr->cidx[c]];
-        float px = 0.f;
-        for (int i = 0; i < m; i++)
-          if (id[i] == x) px = p[i] / mass;
-        if (rng_uniform(rng, kRngAccept + 4 * n + j) * qx < px) {
-          next = c;
-          break;
-        }
-        float tot = 0.f;  // rejected: the residual max(p - q, 0)
-        for (int i = 0; i < m; i++) {
-          float qi = 0.f;
-          for (int cc = 0; cc < kSpecSelK; cc++)
-            if (ch.cand[d * kSpecSelK + cc] == id[i]) qi = tr->q[n][cc];
-          p[i] = fmaxf(p[i] / mass - qi, 0.f);
-          tot += p[i];
-        }
-        if (!(tot > 0.f)) {  // numerically empty residual: fall back to p
-          target_dist(v, k, smp.temperature, smp.top_p, smp.min_p, p, tot);
-        }
-        mass = tot;
-      }
-      if (next < 0) {
-        bonus = pick(p, m, mass, rng_uniform(rng, kRngResidual + n), id);
-        break;
-      }
-      if (stop(tr->tok[next]) || a + 2 > limit) {
-        bonus = tr->tok[next];
-        break;
-      }
-      acc[++a] = n = next;
+      const int m = target_dist(tv + n * ld, k, smp.temperature, smp.top_p, smp.min_p, p, mass);
+      t = race_pick(p, m, ti + n * ld, sample_key(rng[0], L + tr->depth[n] + 1));
     }
+    int next = -1;
+    for (int j = 0; j < tr->ndraws[n]; j++)
+      if (tr->tok[tr->draws[n][j]] == t) next = tr->draws[n][j];
+    if (next < 0 || stop(t) || a + 2 > limit) {
+      bonus = t;
+      break;
+    }
+    acc[++a] = n = next;
   }
   out->n = a + 1;
   for (int i = 1; i <= a; i++) out->tok[i - 1] = tr->tok[acc[i]];
@@ -373,7 +324,6 @@ __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_id
   out->src = *ch.src;
   if (smp.pen.counts)
     for (int i = 0; i <= a; i++) atomicAdd(smp.pen.counts + out->tok[i], 1u);
-  const int L = *pos;
   for (int i = 0; i <= a; i++) {
     cpath[i] = acc[i];
     if (hist) hist[L + i] = tr->tok[acc[i]];
@@ -423,7 +373,7 @@ __global__ void spec_advance_lanes_kernel(LaneRows lr_in, int32_t* pos, const in
   pos[z] += ncommit[z];
   budget[z] -= ncommit[z];
   par[z] ^= 1;
-  rng[2 * z + 1] += 1;
+  rng[2 * z + 1] += ncommit[z];
   prow0[z] = lr.first(z);
 }
 
@@ -472,7 +422,7 @@ __global__ void spec_advance_kernel(int32_t* pos, const int32_t* ncommit, int32_
   if (budget) *budget -= *ncommit;
   *par ^= 1;
   *sbuf ^= 1;
-  rng[1] += 1;
+  rng[1] += *ncommit;
 }
 
 // Block (r, z): row r of lane z (node r of trees[z]).
@@ -602,7 +552,7 @@ void logsoftmax_topk(const float* logits, int T, int V, int k, int32_t* ids, flo
   Q27_CUDA(cudaGetLastError());
 }
 
-void sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const float* uniform,
+void sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const uint64_t* keys,
             int32_t* out, cudaStream_t s, float min_p, Penalty pen, LogprobSink lp) {
   if (top_k <= 0 || top_k > kMaxK) top_k = kMaxK;  // candidates are capped at 64
   if (T == 0) return;
@@ -615,7 +565,7 @@ void sample(const float* logits, int T, int V, float temperature, int top_k, flo
   if (!g_cand) Q27_CUDA(cudaMalloc(&g_cand, sizeof(Pick) * kSampleMaxRows * 32 * kMaxLists * kMaxK));
   launch_pdl(topk_segments_kernel, dim3(nseg, T), dim3(32), 0, s, logits, V, L, g_cand);
   launch_pdl(merge_sample_kernel, dim3(T), dim3(32), 0, s, static_cast<const Pick*>(g_cand), nseg, L, k, temperature,
-             top_p, min_p, pen, uniform, out, lp);
+             top_p, min_p, pen, keys, out, lp);
   if (lp.n >= 0) launch_pdl(sample_logprobs_kernel, dim3(1), dim3(kThreads), 0, s, logits, V, out, lp);
 }
 

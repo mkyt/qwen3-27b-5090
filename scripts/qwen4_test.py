@@ -13,7 +13,6 @@ Suites (--suites, comma-separated; default all):
             prompt resumes from a checkpoint inside an earlier prompt (prefix_begin's `at`), the output equals a run
             without checkpoints; checkpoints are evicted when needed and their pages come back
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
-            (the sampled one with DFlash 2 only with QWEN4_ADAPTIVE_D=0: batched lanes draft fewer tokens)
 
     docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80] [--kv-dtype nvfp4]
 
@@ -129,6 +128,22 @@ def suite_features(eng, n, tokenizer):
             out.append(eng.forward_sample([out[-1]], 0.0, logprobs=3))
             lp1 += eng.logprobs()
         check(out == ref[:len(out)] and len(lp1) == len(out), "forward_sample greedy + logprobs == plain")
+        # sampled: the token at each position is drawn by (seed, position), so forward_sample and every drafter give
+        # the same tokens with one seed (and another seed other tokens)
+        for kw in (dict(temperature=0.8, top_k=20, top_p=0.95), dict(temperature=1.0, min_p=0.05, presence=0.5)):
+            pen = {k: kw.pop(k) for k in ("presence",) if k in kw}
+            eng.reset()
+            eng.penalty_init([])
+            ref_s = [eng.forward_sample(ids, seed=17, **kw, **pen)]
+            while len(ref_s) < n:
+                ref_s.append(eng.forward_sample([ref_s[-1]], seed=17, **kw, **pen))
+            for kind, D in MODES:
+                out, _ = spec(ids, n, kind, D, seed=17, ignore_eos=True, **kw, **pen)
+                k = next((j for j, (x, y) in enumerate(zip(out, ref_s)) if x != y), None)
+                check(k is None, f"{kind}{D} sampled {kw} {pen} == forward_sample with the seed"
+                      + ("" if k is None else f" (differs at {k})"))
+            other, _ = spec(ids, n, "none", 1, seed=18, ignore_eos=True, **kw, **pen)
+            check(other != ref_s, "another seed: other tokens")
         first = ref[0]
         for kind, D in MODES[:2]:
             eng.bias_set({first: -100.0})
@@ -495,18 +510,10 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
                     eng.seq_swap(a)
                     where[running] = a
                     running = nxt
-        # Batched DFlash 2 steps draft fewer tokens per lane than one sequence alone (QWEN4_ADAPTIVE_D), so a sampled
-        # sequence draws other random numbers: it can only equal its run alone with QWEN4_ADAPTIVE_D=0.
-        same_draws = kind != "dflash" or os.environ.get("QWEN4_ADAPTIVE_D") == "0"
         for k in seqs:
-            if not same_draws and seqs[k][1].get("temperature"):
-                print(f"  skip {k} batched == alone: sampled, the lanes draft fewer tokens (QWEN4_ADAPTIVE_D=0 checks it)")
-                continue
             a, b = runs[k].out[:n], ref[k].out[:n]
             check(a == b, f"{k} batched == alone ({n} tokens)" + ("" if a == b else f" (differs at {first_diff(a, b)})"))
         for k in "BC":
-            if not same_draws and seqs[k][1].get("temperature"):
-                continue
             check(runs[k].lp[:n] == ref[k].lp[:n] and len(runs[k].lp) >= n, f"{k} logprobs == alone")
         release(eng, where, pool)
 

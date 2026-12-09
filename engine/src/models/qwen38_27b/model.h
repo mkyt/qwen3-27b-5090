@@ -69,7 +69,9 @@ class Model {
   // the running sequence's output counts, which this and the speculative steps keep (see penalty_init).
   // logprobs >= 0: the token's logprobs with that many top entries (see logprobs()). masked: the logits are masked by
   // row 0 of mask_rows() first. biased: the running sequence's logit bias (bias_set) is added to the logits first.
-  int32_t forward_sample(const int32_t* ids, int n, float temperature, int top_k, float top_p, float uniform,
+  // seed: the draw of the token at sequence index i is keyed by (seed, i) (spec.h's sample_key), so the same seed
+  // gives the same tokens as speculative steps of any shape.
+  int32_t forward_sample(const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
                          float min_p = 0.f, float presence = 0.f, float frequency = 0.f, int logprobs = -1,
                          bool masked = false, bool biased = false);
   // The logprobs of the tokens the last forward_sample / spec_begin / spec_step returned (lane -1), or of lane z of
@@ -93,8 +95,7 @@ class Model {
   // the bonus token, 1..8) to out. Other forward calls may follow (pending GDN commits are flushed).
   // max_new > 0: the steps output at most max_new tokens in all (with the first one), so the sequence
   // never holds tokens past the caller's limit (the prefix cache checkpoints it at the end).
-  int32_t spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, float uniform,
-                     int max_new = 0);
+  int32_t spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, int max_new = 0);
   // ahead (default): launch the next step before returning this one (Q27_SPEC_PIPELINE); false when
   // the caller will not continue right away (another sequence runs next), so no step is wasted.
   int spec_step(int32_t* out, bool ahead = true);
@@ -246,7 +247,7 @@ class Model {
   GdnSpec gdn_spec(int gdn_layer) const;
   bool fused(int T) const;
   bf16* cap_for(int layer) const;
-  int32_t decode_step(int32_t id, float temperature, int top_k, float top_p, float uniform, float min_p, Penalty pen,
+  int32_t decode_step(int32_t id, float temperature, int top_k, float top_p, uint64_t seed, float min_p, Penalty pen,
                       LogprobSink lp, bool masked, bool biased);
   // Penalty counts [vocab]: the running sequence's (-1), or parking area a's.
   uint32_t* pen_counts(int a = -1) const { return pen_ + size_t(a + 1) * dims::kVocab; }
@@ -499,7 +500,7 @@ class Model {
   float* logits_ = nullptr;
   int32_t* topk_ids_ = nullptr;
   float* topk_logp_ = nullptr;
-  float* uniform_ = nullptr;
+  uint64_t* skey_ = nullptr;  // sample()'s draw key (spec.h's sample_key)
   int32_t* sampled_ = nullptr;
   bool mlp_bf16_ = true;                              // prefill MLP gate / up in BF16 (Q27_MLP_BF16)
   bool mlp_fused_ = true;   // prefill MLP gate | up + silu * up + NVFP4 quantization in one GEMM (Q27_MLP_FUSED)
@@ -551,9 +552,9 @@ class Model {
   std::vector<CachedGraph> dgraphs_, sgraphs_;
   uint64_t graph_clock_ = 0;
   void drop_graphs();
-  struct HostIo {  // pinned, mapped: the decode step's input id, uniform and sampled token
+  struct HostIo {  // pinned, mapped: the decode step's input id, draw key and sampled token
     int32_t id, out;
-    float uniform;
+    uint64_t key;
   }* host_io_ = nullptr;
   HostIo* host_io_dev_ = nullptr;  // its device address
   bool decode_memcpy_ = false;  // Q27_DECODE_MEMCPY=1: copy the step's input / output instead

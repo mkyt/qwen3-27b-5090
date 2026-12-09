@@ -335,7 +335,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       al.topp[z] = spec_topp_;
       al.minp[z] = spec_minp_;
       al.seed[z] = spec_seed_;
-      al.step[z] = spec_ctr_++;
+      al.pos[z] = pos_ + 1;
       lane_bind(z);
     }
     constexpr int kOutStride = 1 + kSpecMax;

@@ -1,28 +1,24 @@
-"""Losslessness of speculative sampling (docs/architecture.md §13): the tokens of a speculative step must follow
-the target distribution, i.e. the same distribution as plain sampling.
+"""Sampling with a seed (docs/decisions.md "Sampling"): the token at sequence index i is drawn by (seed, i) alone, so
+plain decoding (forward_sample) and speculative decoding (spec_begin / spec_step, any drafter, depth or tree) give the
+same tokens with the same seed, and the draws follow the target distribution.
 
-For N seeds, both modes run the same prompt; the first token is sampled by the same (plain) sampler
-with the same uniform in both, so runs are paired on it. Then plain decoding samples tokens 2 and 3,
-and speculative decoding takes them from its first step(s) (drafted and accepted, or resampled from
-the residual). The empirical distributions of token 2 given the most frequent first tokens, and of
-token 3, are compared with a chi-square test of homogeneity (categories with small counts merged).
-A wrong acceptance rule or residual shows up as tiny p-values; a lossless sampler gives p-values that
-are uniform on (0, 1) across tests.
+For N seeds, both modes run the same prompt for --gen tokens with the seed; every pair must be identical. The first
+tokens of the N plain runs are compared with N draws on the host from the engine's own distribution of that row (its
+raw top-20 logprobs with the temperature, top-k, min-p and top-p applied) by a chi-square test of homogeneity
+(categories with small counts merged): a biased sampler shows up as a tiny p-value.
 
---min-p, --presence and --frequency test those settings too (the penalties count the first tokens, so tokens 2 and 3
-are penalized when they repeat them, also on the draft path within a step).
+--min-p, --presence and --frequency test those settings too (the penalties count the earlier output, also on the draft
+path within a step). Q27_SPEC_PATHS > 1: draft trees.
 
-    docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 2000
-    docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 2000 --min-p 0.05 --presence 1.5 --frequency 0.5
+    docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 500
+    docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 500 --min-p 0.05 --presence 1.5 --frequency 0.5
 """
 
 import argparse
 import collections
 import json
-import math
 import os
 import pathlib
-import random
 import sys
 import time
 
@@ -75,17 +71,16 @@ def main():
     ap.add_argument("--prompts", default=",".join(PROMPTS))
     ap.add_argument("--out", default="")
     ap.add_argument("--draft", default="dflash2", choices=["dflash2", "dspine"])
+    ap.add_argument("--gen", type=int, default=24, help="tokens per run")
     args = ap.parse_args()
-    # Verify rows must be computed like decode rows: by default the skinny GEMMs split K differently for M = 1
-    # and M > 1, and with W4A4 that shifts the sampled distributions measurably (e.g. P(first token 'The')
-    # 0.35 vs 0.41 for the story prompt), which this test would report as a lossy sampler (2026-10-10).
-    os.environ.setdefault("QJET_SKINNY_EXACT", "1")
-    # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
-    # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
-    # So do the 16-row chains of DSpine with BF16 KV (the tensor-core verify takes up to 8 rows there).
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or args.draft == "dspine":
+    assert args.top_k <= 20, "the host reference needs the row's top-20 logprobs"
+    # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: another
+    # summation order, so a few logits differ in the last bits and now and then a draw too (greedy alike). Both on CUDA
+    # cores here, where the rows are the decode rows bit for bit.
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
+    import numpy as np
     from transformers import AutoTokenizer
 
     from q27lib import Engine
@@ -95,58 +90,61 @@ def main():
     eng = Engine(snapshot(*TARGET), max_tokens=1024, draft=snapshot(*(DSPINE if args.draft == "dspine" else DFLASH2)))
     smp = (args.temperature, args.top_k, args.top_p)
     more = dict(min_p=args.min_p, presence=args.presence, frequency=args.frequency)
-    pen = bool(args.presence or args.frequency)
-    report = {"args": vars(args), "tests": []}
+    report = {"args": vars(args), "tests": [], "differ": []}
     for name in args.prompts.split(","):
         ids = tok.apply_chat_template([{"role": "user", "content": PROMPTS[name]}], add_generation_prompt=True,
                                       enable_thinking=False)
         ids = list(ids["input_ids"]) if not isinstance(ids, list) else ids
-        plain, spec, accepted = [], [], 0
+        plain, spec, steps = [], [], 0
         t0 = time.perf_counter()
         for s in range(args.n):
-            rng = random.Random(1000003 * s + 7)
-            u1, u2, u3 = rng.random(), rng.random(), rng.random()
+            seed = 1000003 * s + 7
             eng.reset()
-            if pen:
-                eng.penalty_init([])
-            a1 = eng.forward_sample(ids, *smp, u1, **more)
-            a2 = eng.forward_sample([a1], *smp, u2, **more)
-            a3 = eng.forward_sample([a2], *smp, u3, **more)
-            plain.append((a1, a2, a3))
+            eng.penalty_init([])
+            a = [eng.forward_sample(ids, *smp, seed, **more, logprobs=20 if s == 0 else -1)]
+            if s == 0:
+                row = eng.logprobs()[0][1]  # (the raw top 20 of the first token's row)
+            while len(a) < args.gen:
+                a.append(eng.forward_sample([a[-1]], *smp, seed, **more))
+            plain.append(a)
             eng.reset()
-            if pen:
-                eng.penalty_init([])
-            b = [eng.spec_begin(ids, *smp, seed=s * 7919 + 1, uniform=u1, **more)]
-            first = eng.spec_step()
-            accepted += len(first) - 1
-            b += first
-            while len(b) < 3:
+            eng.penalty_init([])
+            b = [eng.spec_begin(ids, *smp, seed=seed, **more, ignore_eos=True)]
+            while len(b) < args.gen:
                 b += eng.spec_step()
-            spec.append(tuple(b[:3]))
-            if (s + 1) % 500 == 0:
+                steps += 1
+            spec.append(b[:args.gen])
+            if (s + 1) % 100 == 0:
                 print(f"{name}: {s + 1}/{args.n} ({time.perf_counter() - t0:.0f} s)", flush=True)
-        assert all(p[0] == q[0] for p, q in zip(plain, spec)), "first tokens differ (pairing broken)"
-        firsts = collections.Counter(p[0] for p in plain)
-        tests = []
-        for t1, cnt in firsts.most_common(3):
-            if cnt < 200:
-                break
-            a = collections.Counter(p[1] for p in plain if p[0] == t1)
-            b = collections.Counter(q[1] for q in spec if q[0] == t1)
-            tests.append((f"token 2 | token 1 = {tok.decode([t1])!r} ({cnt})", a, b))
-        tests.append(("token 2", collections.Counter(p[1] for p in plain), collections.Counter(q[1] for q in spec)))
-        tests.append(("token 3", collections.Counter(p[2] for p in plain), collections.Counter(q[2] for q in spec)))
-        print(f"--- {name}: mean accepted drafts in the first step {accepted / args.n:.2f}")
+        differ = [(s, next(i for i, (x, y) in enumerate(zip(p, q)) if x != y))
+                  for s, (p, q) in enumerate(zip(plain, spec)) if p != q]
+        report["differ"].append({"prompt": name, "runs": args.n, "differ": differ})
+        print(f"--- {name}: {args.n - len(differ)}/{args.n} runs identical (plain == spec, {args.gen} tokens); "
+              f"{args.n * (args.gen - 1) / max(steps, 1):.2f} tokens per spec step"
+              + (f"; differ (seed index, position): {differ[:10]}" if differ else ""))
+        # the first tokens against host draws from the row's distribution (the sampler's cuts on the raw top 20)
+        v = np.array([lp for _, lp in row], np.float64) / args.temperature
+        v = v[:args.top_k]
+        p = np.exp(v - v[0])
+        if args.min_p > 0:
+            p = np.where(p >= args.min_p, p, 0.0)
+        c = np.cumsum(p / p.sum())
+        p[int(np.searchsorted(c, args.top_p)) + 1:] = 0.0
+        host = np.random.default_rng(1).choice([t for t, _ in row][:args.top_k], size=args.n, p=p / p.sum())
+        tests = [("token 1 vs the host's draws", collections.Counter(x[0] for x in plain),
+                  collections.Counter(int(x) for x in host))]
         for label, a, b in tests:
-            stat, dof, p = chi2_homogeneity(a, b)
-            print(f"{label:45s} chi2 {stat:8.2f}  dof {dof:3d}  p {p:.3f}")
-            report["tests"].append({"prompt": name, "test": label, "chi2": stat, "dof": dof, "p": p})
+            stat, dof, pv = chi2_homogeneity(a, b)
+            print(f"{label:45s} chi2 {stat:8.2f}  dof {dof:3d}  p {pv:.3f}")
+            report["tests"].append({"prompt": name, "test": label, "chi2": stat, "dof": dof, "p": pv})
     eng.close()
     if args.out:
         pathlib.Path(args.out).write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
     ps = [t["p"] for t in report["tests"]]
-    print(f"min p {min(ps):.3f} over {len(ps)} tests (Bonferroni 0.01 / {len(ps)} = {0.01 / len(ps):.4f})")
-    sys.exit(0 if min(ps) > 0.01 / len(ps) else 1)
+    same = all(not d["differ"] for d in report["differ"])
+    print(f"min p {min(ps):.3f} over {len(ps)} tests (Bonferroni 0.01 / {len(ps)} = {0.01 / len(ps):.4f}); "
+          f"plain == spec in every run: {same}")
+    sys.exit(0 if min(ps) > 0.01 / len(ps) and same else 1)
 
 
 if __name__ == "__main__":

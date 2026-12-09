@@ -80,21 +80,19 @@ def main():
         print(f"{'ok  ' if good else 'FAIL'} {what}", flush=True)
 
     def plain(ids, t, k, p, pen, lp, seed=0):
-        import random
-        rng = random.Random(seed)
         eng.reset()
         eng.penalty_init([])
-        out, lps = [eng.forward_sample(ids, t, k, p, rng.random(), **pen, logprobs=lp)], []
+        out, lps = [eng.forward_sample(ids, t, k, p, seed, **pen, logprobs=lp)], []
         lps += eng.logprobs()
         while len(out) < args.gen:
-            out.append(eng.forward_sample([out[-1]], t, k, p, rng.random(), **pen, logprobs=lp))
+            out.append(eng.forward_sample([out[-1]], t, k, p, seed, **pen, logprobs=lp))
             lps += eng.logprobs()
         return out, lps
 
     def spec(ids, t, k, p, pen, lp, ahead, seed=1):
         eng.reset()
         eng.penalty_init([])
-        out = [eng.spec_begin(ids, t, k, p, seed=seed, uniform=0.5, **pen, logprobs=lp)]
+        out = [eng.spec_begin(ids, t, k, p, seed=seed, **pen, logprobs=lp)]
         lps = eng.logprobs()
         steps = 0
         while len(out) < args.gen:
@@ -137,13 +135,16 @@ def main():
                 report(diff is None and d <= args.tol,
                        f"{name} {label}: spec (ahead {ahead}) {steps} steps, tokens "
                        + ("the same" if diff is None else f"differ at {diff}") + f", logprobs max diff {d:.2e}")
-        # sampling: logprobs do not change the tokens
+        # sampling: logprobs do not change the tokens, and plain and speculative steps with one seed give the same
         for label, pen in (("sampled", {}), ("sampled + penalties", dict(presence=args.presence, frequency=args.frequency))):
             p0, _ = plain(ids, 0.7, 20, 0.8, pen, -1, seed=3)
             p1, l1 = plain(ids, 0.7, 20, 0.8, pen, 3, seed=3)
-            s0, _, _ = spec(ids, 0.7, 20, 0.8, pen, -1, True, seed=5)
-            s1, sl1, _ = spec(ids, 0.7, 20, 0.8, pen, 3, True, seed=5)
+            s0, _, _ = spec(ids, 0.7, 20, 0.8, pen, -1, True, seed=3)
+            s1, sl1, _ = spec(ids, 0.7, 20, 0.8, pen, 3, True, seed=3)
             report(p0 == p1 and s0 == s1, f"{name} {label}: the same tokens with logprobs (plain {p0 == p1}, spec {s0 == s1})")
+            diff = next((i for i, (a, b) in enumerate(zip(p0, s0)) if a != b), None)
+            report(diff is None, f"{name} {label}: plain == spec with the seed"
+                   + ("" if diff is None else f" (differ at {diff})"))
             rows = [(x, a, dict(t), t[0][1]) for x, (a, t) in zip(p1 + s1, l1 + sl1)]
             found = sum(x in d for x, _, d, _ in rows)
             report(len(rows) == len(p1) + len(s1) and

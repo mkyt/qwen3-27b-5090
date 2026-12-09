@@ -274,7 +274,8 @@ struct AcceptLanes {
   int n;
   int r0[kMaxLanes], D[kMaxLanes];
   float temp[kMaxLanes], topp[kMaxLanes], minp[kMaxLanes];
-  uint64_t seed[kMaxLanes], step[kMaxLanes];
+  uint64_t seed[kMaxLanes];
+  int64_t pos[kMaxLanes];  // (the sequence index of the lane's first sampled token)
 };
 // Batched spec_chain_accept across n lanes -> out [n][stride] (stride = 1 + kSpecMax).
 void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
@@ -318,12 +319,12 @@ void argmax_rows(const float* logits, int rows, int V, int32_t* out_i, void* ws,
 // ---- speculative sampling
 // Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'), point-mass proposals: row r's
 // target distribution is the sampler's over the first K entries of its sorted top logits tv / ti (rows ld apart, ld >=
-// K; temperature > 0, min_p, top-p); draft r is accepted with probability p_r(draft r), else the token comes from p_r
-// without it and the step ends; after D accepts the bonus token comes from p_D. temperature <= 0: greedy (row r's first
-// entry; draft r is accepted when it is that token). out[0] = tokens n, out[1..n] the tokens. Uniforms: counter-based
-// on (seed, step).
+// K; temperature > 0, min_p, top-p); row r's token is the draw of the token at sequence index pos0 + r keyed by (seed,
+// pos0 + r) (common/spec.h's race_pick: the same token whatever the drafts, the step's depth or batch), and draft r is
+// accepted when it is that token, else the step ends with it. temperature <= 0: greedy (row r's first entry).
+// out[0] = tokens n, out[1..n] the tokens.
 void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
-                       float temperature, float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out,
+                       float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
                        cudaStream_t s);
 // Logit bias (OpenAI logit_bias) of k rows of logits [k][V]: + vals[i] at ids[i] (i < n), and min_tokens: the
 // end-of-sequence ids eos[0..neos) get -inf in row r when its token's position first_pos + r is below eos_before.

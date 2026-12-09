@@ -59,10 +59,10 @@ def main():
         prefill_s = min(times)
         if args.profile:
             eng.profile_dump()  # drop the prefill
-        steps = []
+        steps, seed = [], random.getrandbits(63)
         for _ in range(args.tokens):
             t0 = time.perf_counter()
-            nxt = eng.forward_sample([nxt], args.temperature, args.top_k, args.top_p, random.random())
+            nxt = eng.forward_sample([nxt], args.temperature, args.top_k, args.top_p, seed)
             steps.append(time.perf_counter() - t0)
         if args.profile:
             print(f"--- profile, context {ctx}", file=sys.stderr, flush=True)

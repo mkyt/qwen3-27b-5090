@@ -789,8 +789,8 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
   __threadfence();
   }
   // Draft tree (warp 0): smp.paths walks through the lattice merged into a trie; lane 0 keeps the trie.
-  // Sampling: walk k draws position e from softmax(score / T) with its own uniform, so the draws made
-  // from a node are i.i.d. from that node's q (recursive rejection sampling stays lossless). Greedy:
+  // Sampling: walk k draws position e from softmax(score / T) by the position-keyed race (walk 0 with the
+  // target's key: spec.h); the accept step follows the target's own draws, so any proposal is lossless. Greedy:
   // the paths are the smp.paths best of a beam search (one path: the argmax walk).
   SpecTree* tr = choice.tree;
   const int K = max(1, min(smp.paths, kTreePaths));
@@ -876,14 +876,15 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
           float sum = ex;
           for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
           prob = ex / sum;
-          float cum = prob;  // inclusive scan over the lanes
-          for (int o = 1; o < 32; o <<= 1) {
-            const float y = __shfl_up_sync(0xffffffffu, cum, o);
-            if (lane >= o) cum += y;
-          }
-          const float u = rng_uniform(rng, kRngWalk + 8 * k + e);
-          const unsigned below = __ballot_sync(0xffffffffu, lane < kSelK && u >= cum);
-          idx = min(__popc(below), kSelK - 1);
+          // The position-keyed race (spec.h) over the candidates: walk 0 with the target's own key, so its token is
+          // the target's draw whenever the target would draw a candidate the drafter weighs alike; the other walks
+          // with keys of their own.
+          const uint64_t key = sample_key(rng[0], int64_t(rng[1]) + e + 1, uint32_t(k));
+          float v = lane < kSelK && prob > 0.f ? prob / race_exp(key, cand_i[e * kSelK + lane]) : -1.f;
+          float best = v;
+          for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+          const unsigned hit = __ballot_sync(0xffffffffu, lane < kSelK && v == best);
+          idx = __ffs(hit) - 1;
         }
         // Every walk through the node draws from the same q (same position, same predecessor).
         if (tr->ndraws[node] == 0 && lane < kSelK) tr->q[node][lane] = prob;

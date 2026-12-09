@@ -156,7 +156,7 @@ SIGNATURES = {
     "q27_mtp_draft": ([P, I, I, P], I),
     "q27_dflash_draft": ([P, I, P], I),
     "q27_spec_set_drafter": ([P, I, I], I),
-    "q27_forward_sample": ([P, P, I, F, I, F, F, F, F, F, I, P, I, I], I),
+    "q27_forward_sample": ([P, P, I, F, I, F, ctypes.c_uint64, F, F, F, I, P, I, I], I),
     "q27_bias_set": ([P, P, P, I, I], I),
     "q27_logprobs": ([P, I, P, P, P, P], I),
     "q27_penalty_init": ([P, P, I], I),
@@ -379,16 +379,18 @@ class Engine:
         """Prints the per-op GPU time since the last dump to stderr (needs Q27_PROFILE=1)."""
         self._check(lib().q27_profile_dump(self.h), "q27_profile_dump")
 
-    def forward_sample(self, ids, temperature=0.0, top_k=20, top_p=1.0, uniform=0.5, min_p=0.0, presence=0.0,
+    def forward_sample(self, ids, temperature=0.0, top_k=20, top_p=1.0, seed=0, min_p=0.0, presence=0.0,
                        frequency=0.0, logprobs=-1, masked=False, biased=False):
-        """Runs ids and returns the sampled next token (temperature <= 0: greedy). presence / frequency:
+        """Runs ids and returns the sampled next token (temperature <= 0: greedy). seed: the request's; the token at
+        sequence index i is drawn by (seed, i), so the same seed gives the same tokens as spec_begin / spec_step
+        (any drafter, depth or batch) and as earlier calls with it. presence / frequency:
         OpenAI's penalties by the sequence's output counts (penalty_init). logprobs >= 0: the token's logprobs
         with that many top entries are kept for logprobs(). masked: only the tokens row 0 of the grammar masks
         allows (mask_row). biased: the sequence's logit bias (bias_set) is added to the logits first."""
         src = array.array("i", ids)
         out = ctypes.c_int32()
         self._check(lib().q27_forward_sample(self.h, src.buffer_info()[0], len(ids), temperature, top_k, top_p,
-                                             uniform, min_p, presence, frequency, logprobs, ctypes.byref(out),
+                                             seed & (2**64 - 1), min_p, presence, frequency, logprobs, ctypes.byref(out),
                                              int(masked), int(biased)), "q27_forward_sample")
         return out.value
 
@@ -454,7 +456,8 @@ class Engine:
     def spec_begin(self, ids, temperature=0.0, top_k=20, top_p=1.0, seed=0, uniform=0.5, max_new=0, min_p=0.0,
                    presence=0.0, frequency=0.0, logprobs=-1, masked=False, until=None, biased=False,
                    ignore_eos=False):
-        """Speculative decoding: runs the prompt and returns the first token (also fills the draft context).
+        """Speculative decoding: runs the prompt and returns the first token (also fills the draft context). seed:
+        as forward_sample's (the same tokens with the same seed); uniform is unused.
         masked: grammar masks (mask_row; row 0 for the first token); each step is then spec_draft + spec_step.
         until: a token that ends a step as its last one (the end of the reasoning, before a forced output or a
         grammar; spec_set_masked clears it). biased: the sequence's logit bias (bias_set) on every step. ignore_eos:

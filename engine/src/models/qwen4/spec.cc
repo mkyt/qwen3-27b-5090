@@ -58,7 +58,7 @@ void Qwen4Model::smp_set(const Sampling& smp) {
   spec_temp_ = smp.temperature > 0.f ? smp.temperature : 0.f;
   spec_topk_ = smp.top_k <= 0 || smp.top_k > 64 ? 64 : smp.top_k;
   if (spec_topk_ == 1) spec_temp_ = 0.f;  // (top-1: greedy)
-  spec_topp_ = smp.top_p, spec_minp_ = smp.min_p, spec_seed_ = smp.seed, spec_ctr_ = 0;
+  spec_topp_ = smp.top_p, spec_minp_ = smp.min_p, spec_seed_ = smp.seed;
 }
 
 // Launched after k rows of logits (a verify block, or a prompt's last row as row 0). The top-k lists (with penalties:
@@ -88,7 +88,7 @@ void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_po
   float* ll = top_l_ + kSpecMax * 64;
   if (smp_.logprobs >= 0) logsoftmax_topk(logits, k, V, kMaxTopLogprobs, li, ll, s_);
   qw4::spec_chain_accept(top_l_, top_i_, K, ld, drafts, D, spec_temp_, spec_topp_, spec_minp_, spec_seed_,
-                         spec_ctr_++, spec_out_d_, s_);
+                         first_pos, spec_out_d_, s_);
   if (penalized()) qw4::chain_count(counts_d_, spec_out_d_, 1, s_);
   if (smp_.logprobs >= 0) {
     qw4::chain_logprobs(logits, V, li, ll, smp_.logprobs, spec_out_d_, lp_d_, s_);

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kv_quant.cuh"
+#include "spec.h"
 #include "launch.cuh"
 #include "mma.cuh"
 #include "qwen4.h"
@@ -3123,15 +3124,6 @@ void argmax_rows(const float* logits, int rows, int V, int32_t* out_i, void* ws,
 
 namespace {
 
-// Counter-based uniform in [0, 1) (the same mix as common/spec.h's rng_uniform).
-__device__ __forceinline__ float chain_uniform(uint64_t seed, uint64_t step, uint32_t idx) {
-  uint64_t z = seed + (step * 256 + idx + 1) * 0x9E3779B97F4A7C15ull;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-  z ^= z >> 31;
-  return float(z >> 40) * (1.f / 16777216.f);
-}
-
 // The sampler's distribution over a sorted list v [K] (descending): p (unnormalized) after the temperature, min_p and
 // top-p cuts; returns the entries kept, their mass in `mass` (common/sampling.cu's target_dist).
 __device__ int chain_dist(const float* v, int K, float temperature, float top_p, float min_p, float* p, float& mass) {
@@ -3159,43 +3151,21 @@ __device__ int chain_dist(const float* v, int K, float temperature, float top_p,
   return n;
 }
 
+// Row r's token: the greedy one, or the position-keyed draw (common/spec.h's race_pick) of the token at sequence index
+// pos0 + r; draft r is accepted while it is that token. The tokens are the target's own draws whatever was drafted.
 __device__ __forceinline__ void spec_chain_accept_body(const float* tv, const int32_t* ti, int K, int ld,
                                                        const int32_t* drafts, int D, float temperature, float top_p,
-                                                       float min_p, uint64_t seed, uint64_t step, int32_t* out) {
-  if (temperature <= 0.f) {  // greedy: the rows' first entries while they are the drafts
-    int r = 0;
-    while (r < D && ti[r * ld] == drafts[r]) out[1 + r] = drafts[r], r++;
-    out[1 + r] = ti[r * ld];
-    out[0] = r + 1;
-    return;
-  }
+                                                       float min_p, uint64_t seed, int64_t pos0, int32_t* out) {
   float p[64];
   for (int r = 0;; r++) {
-    const float* v = tv + r * ld;
-    const int32_t* id = ti + r * ld;
-    float mass;
-    const int m = chain_dist(v, K, temperature, top_p, min_p, p, mass);
-    if (r < D) {
-      const int x = drafts[r];
-      int xi = -1;
-      for (int i = 0; i < m; i++)
-        if (id[i] == x) xi = i;
-      if (xi >= 0 && chain_uniform(seed, step, 32 + r) * mass < p[xi]) {
-        out[1 + r] = x;
-        continue;
-      }
-      if (xi >= 0) mass -= p[xi], p[xi] = 0.f;  // rejected: the residual p - q = p without x
+    int32_t t = ti[r * ld];
+    if (temperature > 0.f) {
+      float mass;
+      const int m = chain_dist(tv + r * ld, K, temperature, top_p, min_p, p, mass);
+      t = q27::race_pick(p, m, ti + r * ld, q27::sample_key(seed, pos0 + r));
     }
-    float c = 0.f, u = chain_uniform(seed, step, 160 + r) * mass;
-    int tok = -1;
-    for (int i = 0; i < m && tok < 0; i++) {
-      c += p[i];
-      if (u < c && p[i] > 0.f) tok = id[i];
-    }
-    if (tok < 0)  // (rounding at the end of the list: the last kept entry with mass)
-      for (int i = m - 1; i >= 0 && tok < 0; i--)
-        if (p[i] > 0.f) tok = id[i];
-    out[1 + r] = tok;
+    out[1 + r] = t;
+    if (r < D && t == drafts[r]) continue;
     out[0] = r + 1;
     return;
   }
@@ -3203,9 +3173,9 @@ __device__ __forceinline__ void spec_chain_accept_body(const float* tv, const in
 
 __global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
                                          int D, float temperature, float top_p, float min_p, uint64_t seed,
-                                         uint64_t step, int32_t* out) {
+                                         int64_t pos0, int32_t* out) {
   if (threadIdx.x != 0) return;
-  spec_chain_accept_body(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, step, out);
+  spec_chain_accept_body(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
 }
 
 __global__ void spec_chain_accept_lanes_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
@@ -3214,16 +3184,16 @@ __global__ void spec_chain_accept_lanes_kernel(const float* tv, const int32_t* t
   const int z = blockIdx.x;
   const int r0 = L.r0[z];
   spec_chain_accept_body(tv + int64_t(r0) * ld, ti + int64_t(r0) * ld, K, ld, ids + r0 + 1, L.D[z], L.temp[z],
-                         L.topp[z], L.minp[z], L.seed[z], L.step[z], out_all + size_t(z) * out_stride);
+                         L.topp[z], L.minp[z], L.seed[z], L.pos[z], out_all + size_t(z) * out_stride);
 }
 
 }  // namespace
 
 void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
-                       float temperature, float top_p, float min_p, uint64_t seed, uint64_t step, int32_t* out,
+                       float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
                        cudaStream_t s) {
   Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 16, "spec_chain_accept: K 1..64, D 0..15");
-  spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, step, out);
+  spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
   Q27_CUDA(cudaGetLastError());
 }
 

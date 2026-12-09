@@ -286,10 +286,10 @@ int q27t_topk_rows(const float* logits, int T, int V, int k, float* vals, int32_
 int q27t_logsoftmax_topk(const float* logits, int T, int V, int k, int32_t* ids, float* logp) {
   return kernel([&] { logsoftmax_topk(logits, T, V, k, ids, logp, ts()); });
 }
-int q27t_sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const float* uniform,
+int q27t_sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const uint64_t* keys,
                 int32_t* out, float min_p, uint32_t* counts, float presence, float frequency) {
   return kernel([&] {
-    sample(logits, T, V, temperature, top_k, top_p, uniform, out, ts(), min_p, Penalty{counts, presence, frequency});
+    sample(logits, T, V, temperature, top_k, top_p, keys, out, ts(), min_p, Penalty{counts, presence, frequency});
   });
 }
 

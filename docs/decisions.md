@@ -181,7 +181,8 @@ gate without an explicit decision, recorded below with its numbers.
   more tokens. The vocabulary is counted from the model's own outputs in Japanese, English and code: a
   vocabulary built from English, Danish and code covered 6% of Chinese output in another project and collapsed
   acceptance.
-- **Tree verification: not the default.** Two or four paths (merged into a trie, recursive rejection sampling)
+- **Tree verification: not the default.** Two or four paths (merged into a trie, each node accepting the child that
+  drafted the target's own draw)
   accept 4 to 23% more tokens per step but the step grows from 14.1 to 15.7 (2 paths) and about 20 ms (4 paths):
   with sampling, 2 paths were +4% on code, +6% on prose and -4% on JSON, about break-even. Kept as
   `Q27_SPEC_PATHS`.
@@ -198,6 +199,27 @@ gate without an explicit decision, recorded below with its numbers.
 - **Acceptance is measured with the default sampling.** Greedy acceptance is higher than what users get, and
   random-token benchmarks say nothing about speculative decoding. Sampled acceptance varies by +-5% between runs,
   so configurations are compared by step time and greedy acceptance on the same outputs.
+
+## Sampling
+
+- **Sampled tokens are keyed by the seed and the position** (2026-12). Until then a speculative step drew its random
+  numbers from a step counter and accepted drafts by rejection sampling: exact in distribution, but which tokens a
+  seed gave depended on how many drafts each step verified, so plain and speculative decoding, two drafters, or a
+  request alone and in a batch (whose draft depth adapts to the batch) gave different texts for one seed. Now the token
+  at position i is argmax over the row's candidates of p / E, with E ~ Exp(1) from a hash of (seed, i, token id) (the
+  exponential race, equivalent to the Gumbel-max trick), and a draft token is accepted when it equals that draw. The
+  draws no longer depend on the drafts, so a seed gives the same tokens with any drafter, depth, batch and
+  preemption, and still exactly the target's distribution. The server derives the 63-bit key from the request's
+  `seed` (a random one without).
+- **Cost: a little acceptance where the drafts are sampled.** Rejection sampling accepts a sampled draft token x
+  with probability min(1, p(x) / q(x)); a fixed target draw accepts it with probability p(x) only when the draft was
+  drawn independently. The 27B's DSpine and DFlash2 walks draw their first path with the target's key over the
+  drafter's own candidates, so the two draws agree whenever the distributions do, and the loss stays small: DSpine
+  sampled acceptance 5.34 -> 5.10 (code), 10.24 -> 9.89 (JSON), 3.28 -> 3.19 (prose), 3 to 5% fewer tokens per
+  second at the same step time (DFlash2 1 to 4%). Qwen4's drafts are greedy, where both rules accept with
+  probability p(x): its speed did not change. Kept for the reproducibility.
+- **Trees need `QJET_ATTN_TC=0` for identical tokens.** Tree verification runs its attention on CUDA cores, decode on
+  tensor cores; the logits differ in the last bits and now and then a draw too (the same as greedy).
 
 ## Prefix cache and KV pages
 

@@ -535,7 +535,7 @@ class Qwen4Model {
   int spec_left_ = 0;            // tokens the steps may still output (max_new; INT32_MAX: no limit)
   float spec_temp_ = 0.f, spec_topp_ = 1.f, spec_minp_ = 0.f;  // the sampling of the spec steps
   int spec_topk_ = 64;
-  uint64_t spec_seed_ = 0, spec_ctr_ = 0;  // the uniforms: (seed, step counter)
+  uint64_t spec_seed_ = 0;  // the draws: keyed by (seed, the token's sequence index)
   Sampling smp_;                    // the rest of the settings (penalties, logprobs, bias, until, ignore_eos)
   int last_block_ = 0;
   int32_t* spec_out_d_ = nullptr;  // [1 + kSpecMax]: the sampled step's count and tokens
@@ -686,7 +686,7 @@ class Qwen4Model {
     int32_t spec_last = -1;
     int spec_left = 0, spec_topk = 64, bias_n = 0, bias_eos_before = 0, last_block = 0;
     float spec_temp = 0.f, spec_topp = 1.f, spec_minp = 0.f;
-    uint64_t spec_seed = 0, spec_ctr = 0;
+    uint64_t spec_seed = 0;
     Logprobs lp_last{};
   };
   enum AreaKind { kFree, kParked };

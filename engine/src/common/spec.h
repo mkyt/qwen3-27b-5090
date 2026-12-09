@@ -114,17 +114,41 @@ struct SpecOut {
   int32_t src;  // DraftChoice::src of the step
 };
 
-// Counter-based uniform numbers in [0, 1): rng[0] = seed, rng[1] = step counter (advanced on the device).
-// Index ranges per step: walk k, position e: 8 k + e; accept test of draw j at node n: 32 + 4 n + j;
-// residual / bonus draw at node n: 160 + n.
-constexpr uint32_t kRngWalk = 0, kRngAccept = 32, kRngResidual = 160;
-__device__ __forceinline__ float rng_uniform(const uint64_t* rng, uint32_t idx) {
-  uint64_t z = rng[0] + (rng[1] * 256 + idx + 1) * 0x9E3779B97F4A7C15ull;
+// Position-keyed sampling (docs/decisions.md "Sampling"): the token at sequence index pos of a request with seed s is
+// argmax_i p_i / E_i over the sampler's kept entries, E_i ~ Exp(1) drawn from (s, pos, token id) alone: an exponential
+// race (Gumbel-max), a draw from p that depends on the seed and the position only. The same seed then gives the same
+// tokens whatever produces them: a plain step, a speculative verify of any depth or draft tree, alone or batched.
+// A speculative step accepts a drafted token when it is the target's own draw at its position (lossless for any
+// proposal); the drafts are drawn with the same E over the drafter's candidates, so they agree with the target's draw
+// as often as the two distributions allow.
+// rng[0] = seed, rng[1] = the sequence index of the step's anchor (advanced by the tokens committed).
+__host__ __device__ __forceinline__ uint64_t mix64(uint64_t z) {
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-  z ^= z >> 31;
-  return float(z >> 40) * (1.f / 16777216.f);
+  return z ^ (z >> 31);
 }
+// The key of the draw at sequence index pos (salt: an independent stream, e.g. a draft tree's extra walks).
+__host__ __device__ __forceinline__ uint64_t sample_key(uint64_t seed, int64_t pos, uint32_t salt = 0) {
+  return mix64(seed + (uint64_t(pos) * 8 + salt + 1) * 0x9E3779B97F4A7C15ull);
+}
+#ifdef __CUDACC__
+// E ~ Exp(1) of token tok under key (24 random bits, never 0 or infinite).
+__device__ __forceinline__ float race_exp(uint64_t key, int32_t tok) {
+  const uint64_t z = mix64(key ^ ((uint64_t(uint32_t(tok)) + 1) * 0xD1B54A32D192ED03ull));
+  return -logf((float(z >> 40) + 0.5f) * (1.f / 16777216.f));
+}
+// The draw from p [n] (unnormalized, entries <= 0 never drawn) over the tokens id [n]; -1 when p has no mass.
+__device__ __forceinline__ int32_t race_pick(const float* p, int n, const int32_t* id, uint64_t key) {
+  int32_t best = -1;
+  float bv = 0.f;
+  for (int i = 0; i < n; i++) {
+    if (!(p[i] > 0.f)) continue;
+    const float v = p[i] / race_exp(key, id[i]);
+    if (best < 0 || v > bv) bv = v, best = id[i];
+  }
+  return best;
+}
+#endif
 
 // Sorted top-k (k <= 64) of each row (T <= 8): values / ids [T][k], descending, ties by lower index.
 // idmap (optional): the ids written are idmap[column] (a restricted vocabulary).
@@ -195,7 +219,7 @@ void lane_blocks(const LaneRows& lr, const int32_t* anchor, int mask_id, int32_t
 void lane_cut(const LaneRows& dlr, const LaneRows& vlr, int32_t* ids, SpecTree* trees, cudaStream_t s);
 // The lookup match for the next draft block (see Lookup); `anchor` is the uncommitted last token.
 void spec_lookup(const Lookup& lk, const int32_t* anchor, cudaStream_t s);
-// End of a step: *pos += *ncommit, *par ^= 1, *sbuf ^= 1 (the GDN state buffer), rng[1] += 1, and
+// End of a step: *pos += *ncommit, *par ^= 1, *sbuf ^= 1 (the GDN state buffer), rng[1] += *ncommit, and
 // *budget -= *ncommit (if given).
 void spec_advance(int32_t* pos, const int32_t* ncommit, int32_t* par, int32_t* sbuf, uint64_t* rng, cudaStream_t s,
                   int32_t* budget = nullptr);

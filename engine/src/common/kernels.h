@@ -603,7 +603,8 @@ struct Penalty {
 };
 // Samples one token per row from softmax(logits / temperature) restricted to top_k (1..64), min_p (the
 // tokens at least min_p times as likely as the top one) and top_p. temperature <= 0 means greedy.
-// `uniform` holds one U(0,1) number per row. pen (optional): penalties first, and the token is counted.
+// `keys` holds one draw key per row (spec.h's sample_key: the request's seed and the token's sequence index; the same
+// key draws the same token from the same distribution). pen (optional): penalties first, and the token is counted.
 // Log-probabilities of output tokens (OpenAI logprobs): the raw distribution of the row a token came from
 // (log-softmax of the logits, before the temperature, the penalties and the cuts), the token's own value and the
 // row's n most likely entries (n = the request's top_logprobs). One per step (up to 16 tokens: a speculative step).
@@ -624,7 +625,7 @@ struct LogprobSink {
   int32_t* ti = nullptr;
   Logprobs* out = nullptr;
 };
-void sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const float* uniform,
+void sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const uint64_t* keys,
             int32_t* out, cudaStream_t s, float min_p = 0.f, Penalty pen = {}, LogprobSink lp = {});
 // Grammar masks (structured output): row r of logits [rows][V] (lr.total() rows) gets -inf at the tokens whose bit is
 // 0 in row r of mask ([rows][words] bitmasks, bit t % 32 of word t / 32: token t allowed), when the bit of its lane

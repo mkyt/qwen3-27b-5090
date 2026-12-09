@@ -2398,10 +2398,8 @@ void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, c
 void Qwen4Model::drop_pending() {
   lanes_drafted_ = false;  // (any other call drops the lanes spec_draft_lanes drafted)
   if (!pending_) return;
-  if (spec_k_ && smp_dev()) {  // (its counted tokens, its uniforms: the step runs again as it would have)
-    if (penalized()) qw4::chain_count(counts_d_, spec_out_d_, -1, s_);
-    spec_ctr_--;
-  }
+  if (spec_k_ && smp_dev() && penalized())  // (its counted tokens: the step runs again as it would have)
+    qw4::chain_count(counts_d_, spec_out_d_, -1, s_);
   // (an MTP-drafted step: its kept rows back, so the step drafts again as it would have; the draft rewrites the same
   // MTP cells. Without them the next step would run undrafted: the same tokens greedy, other ones sampled.)
   if (spec_k_ && spec_src_ == kMtp) mtp_rows_ = mtp_draft_rows_;

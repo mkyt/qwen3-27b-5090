@@ -103,7 +103,6 @@ def main():
 
     def plain(ids, spec, smp=(0.0, 1, 1.0), seed=0, after=None, pen=None):
         """Plain decoding; the grammar from the start, or after token `after`."""
-        rng = random.Random(seed)
         eng.reset()
         eng.penalty_init([])
         m = matcher(spec, lead_ws=after is not None)
@@ -112,7 +111,7 @@ def main():
         while len(out) < args.gen:
             if live is not None:
                 write_mask(eng, live, 0)
-            t = eng.forward_sample(feed, *smp, rng.random(), masked=live is not None, **(pen or {}))
+            t = eng.forward_sample(feed, *smp, seed, masked=live is not None, **(pen or {}))
             if take(live, out, [t]):
                 return out, True
             if live is None and t == after:
@@ -121,7 +120,6 @@ def main():
         return out, False
 
     def spec(ids, spec_, smp=(0.0, 1, 1.0), seed=1, after=None, ahead=False, pen=None, lp=-1):
-        rng = random.Random(seed)
         eng.reset()
         eng.penalty_init([])
         m = matcher(spec_, lead_ws=after is not None)
@@ -129,7 +127,7 @@ def main():
         if live is not None:
             write_mask(eng, live, 0)
         out, steps = [], 0
-        t = eng.spec_begin(ids, *smp, seed=seed, uniform=rng.random(), masked=live is not None, logprobs=lp,
+        t = eng.spec_begin(ids, *smp, seed=seed, masked=live is not None, logprobs=lp,
                            until=after, **(pen or {}))
         toks = [t]
         while True:

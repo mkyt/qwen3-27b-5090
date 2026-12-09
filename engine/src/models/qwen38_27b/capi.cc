@@ -113,14 +113,14 @@ int q27_forward_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids
   });
 }
 
-// Runs n tokens and samples the next one (temperature <= 0: greedy; presence / frequency: Model::forward_sample;
-// logprobs >= 0: q27_logprobs answers with that many top entries; masked: by row 0 of q27_mask_rows; biased: the
-// running sequence's q27_bias_set list).
-int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, float uniform,
+// Runs n tokens and samples the next one (temperature <= 0: greedy; seed: the request's, the draw keyed by it and the
+// token's position; presence / frequency: Model::forward_sample; logprobs >= 0: q27_logprobs answers with that many
+// top entries; masked: by row 0 of q27_mask_rows; biased: the running sequence's q27_bias_set list).
+int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
                        float min_p, float presence, float frequency, int logprobs, int32_t* out, int masked,
                        int biased) {
   return guard([&] {
-    *out = static_cast<Model*>(m)->forward_sample(ids, n, temperature, top_k, top_p, uniform, min_p, presence,
+    *out = static_cast<Model*>(m)->forward_sample(ids, n, temperature, top_k, top_p, seed, min_p, presence,
                                                   frequency, logprobs, masked != 0, biased != 0);
   });
 }
@@ -156,6 +156,8 @@ int q27_penalty_init(void* m, const int32_t* ids, int n) {
 // Speculative decoding: prompt + first token, then steps of 1..16 new tokens (out[16]; returns the count). masked: grammar
 // masks (q27_mask_rows, q27_spec_draft); until >= 0: a step ends at that token (SpecSampling::stop[2]); biased: the
 // running sequence's q27_bias_set list; ignore_eos: an end-of-sequence id does not end a step (SpecSampling).
+// uniform is unused (every token, the first too, is drawn by the seed and its position: the same tokens as
+// q27_forward_sample with the seed).
 int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
                    float uniform, int max_new, float min_p, float presence, float frequency, int logprobs,
                    int32_t* out, int masked, int until, int biased, int ignore_eos) {
@@ -168,7 +170,8 @@ int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int to
     smp.stop[2] = until;
     smp.biased = biased != 0;
     smp.ignore_eos = ignore_eos != 0;
-    *out = static_cast<Model*>(m)->spec_begin(ids, n, smp, seed, uniform, max_new);
+    (void)uniform;
+    *out = static_cast<Model*>(m)->spec_begin(ids, n, smp, seed, max_new);
   });
 }
 

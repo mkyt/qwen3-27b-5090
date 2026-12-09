@@ -79,7 +79,9 @@ class Seq:
         # out) and ignore_eos (they are ordinary tokens): the engine's logit bias (Engine.bias_set) and its steps.
         self.bias = {int(k): float(v) for k, v in (req.get("logit_bias") or {}).items()}
         self.min_tokens, self.ignore_eos = req.get("min_tokens", 0), bool(req.get("ignore_eos"))
-        self.rng = random.Random(req.get("seed"))
+        # The engine draws the token at sequence index i by (seed, i): one seed for the whole request, so its tokens do
+        # not depend on preemptions, forced outputs, speculative steps or the other requests running with it.
+        self.seed = random.Random(req.get("seed")).getrandbits(63)
         # (spans [(start, gh, gw)], [source per span], [(encoded video, plan)]) or None: server.py Images.prepare
         self.images = req.get("images")
         self.decoding = {}       # image index -> Future of its pixels (imageproc.rgb), ("video", k) -> of the
@@ -735,7 +737,6 @@ class Scheduler:
             s.fed += self.engine.prefill(rest, self.chunk, spec=self.spec)
         else:
             left = s.max_new - len(s.out)
-            seed = s.rng.getrandbits(63)
             if s.presence or s.frequency:
                 self.engine.penalty_init(s.out)  # (after a preemption the earlier output counts too)
             if s.biased:  # (min_tokens: output token j is at position len(prompt) + j)
@@ -749,11 +750,10 @@ class Scheduler:
             if s.gm is not None:
                 write_mask(self.engine, s.gm, 0)
             if self.spec:
-                tok = self.engine.spec_begin(rest, s.temperature, s.top_k, s.top_p, seed=seed,
-                                             uniform=s.rng.random(), max_new=left, until=until,
-                                             ignore_eos=s.ignore_eos, **extra)
+                tok = self.engine.spec_begin(rest, s.temperature, s.top_k, s.top_p, seed=s.seed, max_new=left,
+                                             until=until, ignore_eos=s.ignore_eos, **extra)
             else:
-                tok = self.engine.forward_sample(rest, s.temperature, s.top_k, s.top_p, s.rng.random(), **extra)
+                tok = self.engine.forward_sample(rest, s.temperature, s.top_k, s.top_p, s.seed, **extra)
             s.fed = len(s.eng_ids)
             s.phase = DECODE
             if s.images:  # (the pixels are not kept: a suspended request that needs them decodes again)
@@ -798,7 +798,7 @@ class Scheduler:
             else:
                 if s.gm is not None:
                     write_mask(self.engine, s.gm, 0)
-                toks = [self.engine.forward_sample([s.out[-1]], s.temperature, s.top_k, s.top_p, s.rng.random(),
+                toks = [self.engine.forward_sample([s.out[-1]], s.temperature, s.top_k, s.top_p, s.seed,
                                                    min_p=s.min_p, presence=s.presence, frequency=s.frequency,
                                                    logprobs=s.logprobs, masked=s.gm is not None,
                                                    biased=s.biased)]

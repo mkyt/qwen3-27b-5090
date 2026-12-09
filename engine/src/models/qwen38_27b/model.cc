@@ -179,7 +179,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   size_t o_mpos = act_.add("mrope positions", Tc * 3 * 4);
   size_t o_logits = f32("logits", L * kVocab);
   size_t o_tki = act_.add("topk ids", L * 64 * 4), o_tkl = f32("topk logp", L * 64);
-  size_t o_u = f32("uniform", 1), o_sm = act_.add("sampled", 4);
+  size_t o_u = act_.add("sample key", 8), o_sm = act_.add("sampled", 4);
   const int lp_rows = spec ? std::max(kTreeMax, batch_row_budget(lanes)) : 1;  // (the verify rows, see o_tv)
   size_t o_lpv = f32("logprobs top values", lp_rows * kMaxTopLogprobs);
   size_t o_lpi = act_.add("logprobs top ids", size_t(lp_rows) * kMaxTopLogprobs * 4);
@@ -344,7 +344,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   }
   logits_ = act_.at<float>(o_logits);
   topk_ids_ = act_.at<int32_t>(o_tki), topk_logp_ = act_.at<float>(o_tkl);
-  uniform_ = act_.at<float>(o_u), sampled_ = act_.at<int32_t>(o_sm);
+  skey_ = act_.at<uint64_t>(o_u), sampled_ = act_.at<int32_t>(o_sm);
   lpv_ = act_.at<float>(o_lpv), lpi_ = act_.at<int32_t>(o_lpi);
   skinny_ws_ = act_.at<void>(o_sws);
   attn_ws_ = act_.at<void>(o_aws);
@@ -1445,7 +1445,7 @@ void Model::forward_topk(const int32_t* ids, int n, int k,
   mpos_on_ = false;
 }
 
-int32_t Model::forward_sample(const int32_t* ids, int n, float temperature, int top_k, float top_p, float uniform,
+int32_t Model::forward_sample(const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
                               float min_p, float presence, float frequency, int logprobs, bool masked, bool biased) {
   Q27_CHECK(n > 0, "forward_sample: no tokens");
   Q27_CHECK(logprobs <= kMaxTopLogprobs, "forward_sample: at most 20 top logprobs");
@@ -1458,7 +1458,7 @@ int32_t Model::forward_sample(const int32_t* ids, int n, float temperature, int 
     return tok;
   };
   if (n == 1 && graphs_ && !cap_)
-    return done(decode_step(ids[0], temperature, top_k, top_p, uniform, min_p, pen, lp, masked, biased));
+    return done(decode_step(ids[0], temperature, top_k, top_p, seed, min_p, pen, lp, masked, biased));
   int last = 0;
   prompt_chunks(ids, n, n, false, &last);
   logits(x_ + size_t(last) * kHidden, 1);
@@ -1467,9 +1467,10 @@ int32_t Model::forward_sample(const int32_t* ids, int n, float temperature, int 
     Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(kMaskWords) * 4, cudaMemcpyHostToDevice, s_));
     mask_logits(logits_, kVocab, mask_dev_, kMaskWords, LaneRows::one(1), 1u, s_);
   }
-  Q27_CUDA(cudaMemcpyAsync(uniform_, &uniform, 4, cudaMemcpyHostToDevice, s_));
+  host_io_->key = sample_key(seed, pos_);  // (the new token's index: the tokens so far)
+  Q27_CUDA(cudaMemcpyAsync(skey_, &host_io_->key, 8, cudaMemcpyHostToDevice, s_));
   mark("sample");
-  sample(logits_, 1, kVocab, temperature, top_k, top_p, uniform_, sampled_, s_, min_p, pen, lp);
+  sample(logits_, 1, kVocab, temperature, top_k, top_p, skey_, sampled_, s_, min_p, pen, lp);
   int32_t out = 0;
   Q27_CUDA(cudaMemcpyAsync(&out, sampled_, 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));
@@ -1563,21 +1564,21 @@ int Model::prompt_chunks(const int32_t* ids, int n, int budget, bool keep_tail, 
 // One decode token through a CUDA graph of the whole step (embedding .. sampling). The first call
 // runs eagerly (one-time initialization of the kernels); the second captures the graph, which is
 // reused while the sampling parameters stay the same.
-int32_t Model::decode_step(int32_t id, float temperature, int top_k, float top_p, float uniform, float min_p,
+int32_t Model::decode_step(int32_t id, float temperature, int top_k, float top_p, uint64_t seed, float min_p,
                            Penalty pen, LogprobSink lp, bool masked, bool biased) {
   Q27_CHECK(pos_ + 1 <= max_pages_ * kPageTokens, "sequence longer than max_tokens");
   ensure_pages(pos_ + 1);
   seq_ids_.push_back(id);
   ring_valid_ = false;
   host_io_->id = id;
-  host_io_->uniform = uniform;
+  host_io_->key = sample_key(seed, pos_ + 1);  // (the new token's index: after id's)
   // The step's inputs and output live in pinned host memory that the kernels read / write directly
-  // (UVA: embed reads the id, the sampler the uniform and writes the token): no copy commands, which
+  // (UVA: embed reads the id, the sampler the draw key and writes the token): no copy commands, which
   // left the GPU idle between steps (Q27_DECODE_MEMCPY=1: the copies).
   HostIo* io = host_io_dev_;
   if (decode_memcpy_) {
     Q27_CUDA(cudaMemcpyAsync(ids_, &host_io_->id, 4, cudaMemcpyHostToDevice, s_));
-    Q27_CUDA(cudaMemcpyAsync(uniform_, &host_io_->uniform, 4, cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(skey_, &host_io_->key, 8, cudaMemcpyHostToDevice, s_));
   }
   auto body = [&] {
     chunk(decode_memcpy_ ? ids_ : &io->id, 1);
@@ -1587,7 +1588,7 @@ int32_t Model::decode_step(int32_t id, float temperature, int top_k, float top_p
       Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(kMaskWords) * 4, cudaMemcpyHostToDevice, s_));
       mask_logits(logits_, kVocab, mask_dev_, kMaskWords, LaneRows::one(1), 1u, s_);
     }
-    sample(logits_, 1, kVocab, temperature, top_k, top_p, decode_memcpy_ ? uniform_ : &io->uniform,
+    sample(logits_, 1, kVocab, temperature, top_k, top_p, decode_memcpy_ ? skey_ : &io->key,
            decode_memcpy_ ? sampled_ : &io->out, s_, min_p, pen, lp);
   };
   static const char* trace = getenv("Q27_TRACE");  // debug timeline (build with -DQ27_TRACE)
@@ -1653,7 +1654,7 @@ void Model::spec_flush() {
     spec_inflight_ = false;
     set_sbuf(sbuf_host_ ^ 1);
     if (spec_smp_.penalized()) count_out(pen_, spec_out_dev_ + inflight_slot_, -1, s_);  // (its tokens were counted)
-    // Its accept step also made its bonus token the next anchor and took a step of the RNG and its
+    // Its accept step also made its bonus token the next anchor and advanced the RNG's position and took its
     // tokens from the budget: undo those, so that spec_step can continue the sequence later (Phase 6:
     // another sequence ran in between).
     int32_t nc = 0, budget = 0;
@@ -1663,7 +1664,7 @@ void Model::spec_flush() {
     Q27_CUDA(cudaMemcpyAsync(rng, rng_, sizeof rng, cudaMemcpyDeviceToHost, s_));
     Q27_CUDA(cudaStreamSynchronize(s_));
     budget += nc;
-    rng[1] -= 1;
+    rng[1] -= uint64_t(nc);
     Q27_CUDA(cudaMemcpyAsync(budget_, &budget, 4, cudaMemcpyHostToDevice, s_));
     Q27_CUDA(cudaMemcpyAsync(rng_, rng, sizeof rng, cudaMemcpyHostToDevice, s_));
     Q27_CUDA(cudaMemcpyAsync(block_ids_, &spec_last_, 4, cudaMemcpyHostToDevice, s_));
@@ -1694,14 +1695,13 @@ void Model::spec_flush() {
   spec_pending_ = false;
 }
 
-int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, float uniform,
-                          int max_new) {
+int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, int max_new) {
   Q27_CHECK(draft_, "spec_begin: no draft model loaded");
   spec_flush();
   cap_ = cap_buf_;
   int32_t first = 0;
   try {
-    first = forward_sample(ids, n, smp.temperature, smp.top_k, smp.top_p, uniform, smp.min_p, smp.pen.presence,
+    first = forward_sample(ids, n, smp.temperature, smp.top_k, smp.top_p, seed, smp.min_p, smp.pen.presence,
                            smp.pen.frequency, smp.logprobs, smp.masked, smp.biased);
   } catch (...) {
     cap_ = nullptr;
@@ -1709,7 +1709,7 @@ int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, ui
   }
   cap_ = nullptr;
   spec_last_ = first;
-  const uint64_t rng[2] = {seed, 0};
+  const uint64_t rng[2] = {seed, uint64_t(pos_)};  // (the first token, the anchor, is at index pos_)
   Q27_CUDA(cudaMemcpyAsync(rng_, rng, sizeof rng, cudaMemcpyHostToDevice, s_));
   const int32_t budget = max_new > 0 ? max_new - 1 : (1 << 30);  // (the first token is out already)
   Q27_CUDA(cudaMemcpyAsync(budget_, &budget, 4, cudaMemcpyHostToDevice, s_));

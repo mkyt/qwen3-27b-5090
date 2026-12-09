@@ -443,7 +443,7 @@ effort, and each reply's speed. Conversations stay in the browser. For more, use
   turn markers. `/v1/completions` takes them as tokens.
 
 Sampling: `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty` and `frequency_penalty` (OpenAI's, -2 to 2;
-the model card suggests `presence_penalty` 1.5 for non-thinking use), and `seed`. The penalties apply to the 64 most
+the model card suggests `presence_penalty` 1.5 for non-thinking use), and `seed` (the same seed gives the same tokens with or without speculative decoding and in any batch). The penalties apply to the 64 most
 likely tokens of each step. Chat completions and completions also take OpenAI's `logit_bias` (token id to -100..100, up
 to 300 entries; added to the logits before everything else) and vLLM's `min_tokens` (no end of sequence before that
 many tokens) and `ignore_eos` (generate to `max_tokens`; the end-of-sequence tokens count but their text is left out).

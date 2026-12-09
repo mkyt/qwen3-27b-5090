@@ -280,11 +280,14 @@ from an anchor and verifies all 8 rows in one forward of the target.
   state and writes nothing. It saves the small per-token inputs of the recurrence (k, v, beta, g; a few KB per
   token and layer), and the next step's GDN kernel first replays the accepted tokens onto the state, in the same
   kernel and before its PDL wait. One state slot per request is enough.
-- **Lossless sampling.** Acceptance is rejection sampling against the target's distribution with the request's
-  own temperature, top-k, min-p and top-p, so the output has the target's distribution exactly (checked with
-  chi-square tests in `scripts/spec_sampling_test.py`). With greedy decoding, speculative and plain decoding give
-  identical tokens (`scripts/bench_spec.py --check-greedy`), with the default settings since v0.6.2 (the skinny
-  GEMMs' split above).
+- **Position-keyed sampling.** A sampled token is a race keyed by the request's seed and the token's position in the
+  sequence: each candidate of the row (after temperature, penalties, top-k, min-p and top-p) gets an exponential
+  variate from a hash of (seed, position, token id), and the largest probability / variate wins, which is an exact
+  draw from the row's distribution. A draft token is accepted when it equals the target's own draw at its position,
+  so the output has the target's distribution exactly (chi-square tests in `scripts/spec_sampling_test.py`) and, for
+  a seed, is the same tokens as plain decoding, whatever the drafter, the draft depth, the batch or a preemption
+  ([decisions.md](decisions.md#sampling)). With greedy decoding, speculative and plain decoding give identical tokens
+  (`scripts/bench_spec.py --check-greedy`), with the default settings since v0.6.2 (the skinny GEMMs' split above).
 - **Penalties on the device.** Presence and frequency penalties count each sequence's output tokens in a
   vocabulary-sized array on the device (1 MiB per sequence), updated by the accept step itself, so pipelined
   steps need no host round trip. A verify row also counts the draft tokens on its own path, so every row sees the
@@ -569,8 +572,9 @@ and computes plainly.
   `QJET_SKINNY_EXACT=1`; the verify rows of a step and the rows of a batch always use the same split. Likewise tree
   verification (`Q27_SPEC_PATHS` > 1) runs its attention on CUDA cores while decode and chains use tensor cores, so
   the tests set `QJET_ATTN_TC=0` for trees; with it, greedy trees match plain decoding and the chi-square tests pass.
-- **Speculative sampling** is tested statistically (`scripts/spec_sampling_test.py`): the token frequencies with
-  and without speculation agree (chi-square tests over 2,000 samples each).
+- **Speculative sampling** (`scripts/spec_sampling_test.py`): for each of many seeds, speculative and plain decoding
+  must give the same tokens, and the first token's frequencies over the seeds must match draws from the row's own
+  probabilities (chi-square test).
 - **Quality options** (weights, KV cache type, attention numerics) are judged on the BF16 original's distributions
   (golden), GSM8K, BFCL, needle retrieval, a Japanese set and images ([benchmarks.md](benchmarks.md#quality)).
 
