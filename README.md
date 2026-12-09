@@ -170,11 +170,14 @@ scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
 ### A 1M-token context (Qwen4-35B-A3B)
 
 Qwen4-35B-A3B's native context is 1,048,576 tokens. Its sparse attention reads only 2,048 cells of the context per
-token and layer, so the KV cache does not have to be on the card: with
+token and layer, so the KV cache does not have to be on the card: with the shipped profile `qwen4-35b-1m`
+(`scripts/serve.sh up --profile qwen4-35b-1m`, or `profile = "qwen4-35b-1m"` in `config/qjet.toml`), which sets
 
-```
-MAX_TOKENS=1048576
-QWEN4_KV_RAM_GIB=12
+```toml
+[engine]
+max_tokens = 1048576
+kv_ram_gib = 12        # QWEN4_KV_RAM_GIB
+experts_ram_gib = 3    # QWEN4_EXPERTS_RAM_GIB
 ```
 
 the KV pool fills the free VRAM first (about 110K tokens next to all the weights) and then goes on into 12 GB of pinned
@@ -392,7 +395,7 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 ([docs/configuration.md](docs/configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
-qjet-v0.10.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
+qjet-v0.11.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 `app\engine\build\q27.dll` and `qwen4.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
