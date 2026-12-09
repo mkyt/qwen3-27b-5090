@@ -592,10 +592,12 @@ def set_value(path, key, value, profile=None):
     result; returns the file's new text."""
     path = pathlib.Path(path)
     s = BY_KEY.get(key)
-    if s is None and not key.startswith("env."):
-        raise ConfigError(f"unknown setting {key!r}{suggest(key, BY_KEY)}")
+    if s is None and key not in PROFILE_META:
+        raise ConfigError(f"unknown setting {key!r}{suggest(key, list(BY_KEY) + list(PROFILE_META))}")
     if s is not None:
         value = s.check(value, key)
+    elif value is not None and not isinstance(value, str):
+        raise ConfigError(f"{key}: a string")
     try:
         text = path.read_bytes().decode("utf-8-sig")
     except FileNotFoundError:
@@ -618,8 +620,11 @@ def set_value(path, key, value, profile=None):
             base = Config(environ={}, path=path).shipped
             if profile in base:
                 text = edit_text(text, f"profiles.{profile}", "extends", profile)
-        section, name = key.split(".", 1)
-        text = edit_text(text, f"profiles.{profile}.{section}", name, value)
+        if key in PROFILE_META:
+            text = edit_text(text, f"profiles.{profile}", key, value)
+        else:
+            section, name = key.split(".", 1)
+            text = edit_text(text, f"profiles.{profile}.{section}", name, value)
     try:
         tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:

@@ -471,8 +471,9 @@ work, unload the engine (the stats page, `POST /admin/engine`, or `ENGINE_IDLE_U
 ### Start settings
 
 The page's header shows the running engine's start settings (with the engine stopped, the next start's); clicking
-them opens "Start settings", which choose what the next start or restart of the engine uses, in place of these
-variables:
+them opens "Start settings". Its first row is the **profile** ([Settings files and profiles](#settings-files-and-profiles)):
+choosing another one restarts the engine on it, also on another model (with the engine stopped, it becomes the next
+load's). The other rows choose what the next start or restart of the engine uses, in place of these variables:
 
 | Setting | Variable | Values |
 | --- | --- | --- |
@@ -493,11 +494,16 @@ its pools; a restart sees the same), or with the engine stopped the free memory 
 CUDA context (about 1.2 GiB on WSL2, measured at each start).
 
 The settings stay for later starts and restarts (also after a crash) until the service restarts, which starts from
-the variables again: to keep them, set the variables, which `GET /admin/engine` lists in `keep_env` and the page shows
-(in `settings.ini` for the Windows package). Changes of `/admin/concurrency` stay too (`target_seqs` only while `max_seqs` is the same).
+the settings file and the variables again. To keep them, **Keep in the settings file** writes the changes into the
+profile in the file (`[profiles.NAME]`, extending the shipped profile of that name; without a profile, a new profile
+`custom` of the model's shipped one), chooses that profile in the file, and keeps a changed unload when idle
+(`idle_unload_s`); the page lists the lines first, and says when a variable of the environment would win over one.
+The same from a script: `GET /admin/engine` has `profile`, `profiles`, `file` and `keep` (what keeping would write),
+and `POST /admin/config` with `{"action": "keep"}` writes it. The variables that would keep the changes instead are
+still in `keep_env`. Changes of `/admin/concurrency` stay too (`target_seqs` only while `max_seqs` is the same).
 The same from a script:
 
-- `GET /admin/engine`: the state, `running` (the running engine's settings), `settings` (the next start's),
+- `GET /admin/engine`: the state, `profile`, `running` (the running engine's settings), `settings` (the next start's),
   `at_start` (those the service started with), `keep_env`,
   `weights` (null for each weight variant that can be loaded, else why not) and `device` (the free and total memory the
   plans assume).

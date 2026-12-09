@@ -44,7 +44,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 import config  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
-from launch import (ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
+from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
                     env_settings, gguf_check, is_qwen4, model_dir, model_type, set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
@@ -1258,7 +1258,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/v1/messages": self.messages, "/v1/messages/count_tokens": self.count_tokens,
                   "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/admin/concurrency": self.concurrency,
                   "/admin/engine": self.engine_control, "/admin/engine/plan": self.engine_plan,
-                  "/admin/engine/idle": self.engine_idle}
+                  "/admin/engine/idle": self.engine_idle, "/admin/config": self.config_keep}
         fn = routes.get(path)
         if fn is None:
             return self._error(404, "not found", "not_found")
@@ -1643,11 +1643,77 @@ class Handler(BaseHTTPRequestHandler):
             keep["ENGINE_IDLE_UNLOAD_S"] = f"{eng.idle_unload:g}"
         return {"state": eng.state(), "unloaded": eng.on_demand == "unloaded", "idle_unload_s": eng.idle_unload, "keep_env": keep,
                 "profile": self.srv.resolved.profile if self.srv.resolved else None,
+                **self.profile_info(),
                 "at_start": launch.at_start,
                 "refused": eng.refused[1] if eng.refused else None,
                 "running": running, "settings": launch.settings,
                 "weights": launch.weights_choices(), "device": {"free": device[0], "total": device[1], "source": source}
                 if device else None}
+
+    def keep_plan(self):
+        """What keeping the stats page's changes writes into the settings file: (profile, [(key, value)], notes). The
+        start settings changed since the engine's profile was loaded go into that profile ([profiles.NAME], extending
+        the shipped one of that name), the profile is chosen in the file, and a changed idle unload is a global
+        setting. Without a profile the changes go into a new profile `custom` of the model's shipped one."""
+        srv, eng = self.srv, self.srv.engine
+        launch, resolved = srv.launch, srv.resolved
+        try:
+            cfg = config.Config(environ=srv.environ.own)
+        except config.ConfigError as e:
+            raise ApiError(400, f"the settings file: {e}") from None
+        profile, writes, notes = resolved.profile, [], []
+        changes = {CONFIG_KEYS[k]: launch.settings[k] for k in launch.KEYS if launch.settings[k] != launch.at_start[k]}
+        if changes and not profile:
+            profile = "custom"
+            if "custom" not in cfg.users:
+                writes.append(("extends", "qwen4-35b" if resolved.family == config.QWEN4 else "qwen3.8-27b"))
+        writes += sorted(changes.items())
+        if profile and profile != cfg.user.get("profile"):
+            writes.append(("profile", profile))
+        if eng.idle_unload != eng.idle_unload_at_start:
+            writes.append(("server.idle_unload_s", eng.idle_unload))
+        own = srv.environ.own
+        for key, _ in writes:
+            s = config.BY_KEY.get(key)
+            if s and s.env and own.get(s.env):
+                notes.append(f"{s.env}={own[s.env]} in the environment wins over {key} of the file")
+        return profile, writes, notes
+
+    def config_keep(self, body):
+        """POST /admin/config {"action": "keep"}: writes keep_plan() into the settings file (its comments stay)."""
+        if self.headers.get_content_type() != "application/json":
+            raise ApiError(415, "send the action as JSON (Content-Type: application/json)")
+        if body.get("action") != "keep":
+            raise ApiError(400, "action: keep")
+        srv = self.srv
+        with srv.switch_lock:
+            profile, writes, notes = self.keep_plan()
+            if not writes:
+                return self._json(200, {"file": str(config.user_path()), "written": [], "notes": notes})
+            path = config.user_path()
+            try:
+                for key, value in writes:
+                    config.set_value(path, key, value, profile)
+                srv.resolved = config.Config(environ=srv.environ.own).resolve(profile)
+            except (config.ConfigError, OSError) as e:
+                raise ApiError(400, f"{path}: {e}") from None
+            srv.launch.at_start = dict(srv.launch.settings)
+            srv.engine.idle_unload_at_start = srv.engine.idle_unload
+        HUB.add_log("admin", None, f"kept in {path}: " + ", ".join(f"{k}={v}" for k, v in writes))
+        self._json(200, {"file": str(path), "profile": profile, "written": [[k, v] for k, v in writes], "notes": notes})
+
+    def profile_info(self):
+        """For the stats page: the profiles, the settings file, and what keeping the changes would write."""
+        if self.srv.resolved is None:
+            return {}
+        try:
+            listed = [{k: e.get(k) for k in ("name", "description", "source", "family", "error")}
+                      for e in config.Config(environ=self.srv.environ.own).profiles()]
+            profile, writes, notes = self.keep_plan()
+            keep = {"profile": profile, "writes": [[k, v] for k, v in writes], "notes": notes}
+        except (config.ConfigError, ApiError) as e:
+            listed, keep = [], {"error": str(e)}
+        return {"profiles": listed, "file": str(config.user_path()), "keep": keep}
 
     def config_settings(self):
         """GET /admin/config: the profiles, and the settings the server started with and where each came from."""
@@ -1715,7 +1781,9 @@ class Handler(BaseHTTPRequestHandler):
             s = launch.validate(settings, device=device, check_budget=action != "save")
             if device is not None and action != "save":
                 plan = launch.plan_many([s], device)[0]
-                if "error" in plan or not plan["fits"]:
+                if plan.get("unplanned"):
+                    pass  # (sized when it loads: MAX_TOKENS_FIT lowers the context, or the load is refused)
+                elif "error" in plan or not plan["fits"]:
                     raise ApiError(400, f"these settings do not fit: {plan.get('error') or 'the device pools exceed the budget'}")
             try:
                 cfg = launch.config(s)

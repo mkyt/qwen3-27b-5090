@@ -155,7 +155,7 @@ label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--in
     <div class="row" style="justify-content:space-between;margin-bottom:10px">
       <div><h2 style="margin:0">Start settings</h2>
         <div class="muted" style="font-size:12px">Under each choice: the longest context of one request · the KV pool all requests share, if only that setting changes. <span style="display:inline-flex;align-items:center;gap:4px"><i class="dot" style="background:var(--good);width:6px;height:6px"></i>running engine</span></div></div>
-      <div class="row"><button class="plain" id="l-reset">Reset</button><button class="plain" id="l-save" type="button" title="Uses these settings for the next load, without loading the engine. They last until the server restarts">Save for the next load</button><button class="primary" id="l-go">Start</button><button class="plain" id="l-close" aria-label="Close the start settings">Close</button></div>
+      <div class="row"><button class="plain" id="l-reset">Reset</button><button class="plain" id="l-save" type="button" title="Uses these settings for the next load, without loading the engine. They last until the server restarts (or keep them in the settings file, below)">Save for the next load</button><button class="primary" id="l-go">Start</button><button class="plain" id="l-close" aria-label="Close the start settings">Close</button></div>
     </div>
     <div class="opts" id="opts"></div>
     <div class="plan-sum" id="plan-sum"></div>
@@ -642,7 +642,7 @@ const OPTS = [
 ];
 const fmtVal = (k, v) => k === "vram_budget_gib" ? (v == null ? "auto" : `${v} GiB`) :
   k === "max_tokens" ? (v % 1024 ? v.toLocaleString() : `${v / 1024}K`) + (v === 262144 ? " (262,144)" : "") : String(v);
-const planNote = (p) => !p ? "…" : p.error ? "does not fit" : `${fmtTok(p.max_tokens)} · pool ${fmtTok(p.kv_tokens)}`;
+const planNote = (p) => !p ? "…" : p.unplanned ? "sized at load" : p.error ? "does not fit" : `${fmtTok(p.max_tokens)} · pool ${fmtTok(p.kv_tokens)}`;
 function launchChanges() {  // (from the running engine, or the settings the next load uses)
   const from = L.running || L.saved;
   if (!L.form || !from) return [];
@@ -654,6 +654,7 @@ async function loadLaunch(resetForm) {
     const r = await fetch("/admin/engine");
     const d = await r.json();
     L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s; L.keep = d.keep_env || {};
+    L.profile = d.profile; L.profiles = d.profiles || []; L.file = d.file; L.keepPlan = d.keep || null;
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }
   replan();
@@ -674,6 +675,46 @@ function replan() {
 }
 function setForm(k, v) { L.form = { ...L.form, [k]: v }; replan(); }
 
+// Profiles (config.py): a switch restarts the engine on the profile's settings, also of another model; with the engine
+// stopped it only becomes the next load's.
+async function switchProfile(name) {
+  if (name === L.profile) return;
+  const eng = state.tick?.engine || L.eng, running = !!eng && eng !== "stopped", n = state.tick?.seqs?.length || 0;
+  if (running && !confirm(`Restart the engine on the profile ${name}?` + (n ? ` ${n} request${n > 1 ? "s" : ""} in flight will fail.` : "") +
+      " The prefix cache is dropped.")) return;
+  state.busy = true; drawHeader(); drawLaunch();
+  try {
+    const r = await fetch("/admin/engine", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: running ? "restart" : "save", profile: name }) });
+    if (!r.ok) alert(`profile ${name}: ${(await r.json()).error?.message || r.status}`);
+  } catch (e) { alert(`profile ${name}: ${e}`); }
+  state.busy = false; drawHeader();
+  await loadLaunch(true);
+}
+function profileRow() {
+  const row = el("div", { class: "choices" });
+  const kind = (p) => p.source === "user" ? "yours" : p.family === "qwen4_moe" ? "Qwen4-35B-A3B" : "Qwen3.8-27B";
+  for (const p of L.profiles) {
+    const b = el("button", { class: "opt", "aria-pressed": String(L.profile === p.name), type: "button", title: p.error || p.description || "" },
+      el("b", {}, p.name), el("span", { class: "n" + (p.error ? " bad" : "") }, p.error ? "cannot be read" : kind(p)));
+    if (p.error || state.busy) b.disabled = true;
+    b.addEventListener("click", () => switchProfile(p.name));
+    row.append(b);
+  }
+  if (!L.profile) row.append(el("span", { class: "muted", style: "font-size:12px;align-self:center" }, "none chosen: the built-in defaults and the variables"));
+  return row;
+}
+async function keepSettings() {
+  state.busy = true; drawGo();
+  try {
+    const r = await fetch("/admin/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "keep" }) });
+    const d = await r.json();
+    if (!r.ok) alert(`keep: ${d.error?.message || r.status}`);
+  } catch (e) { alert(`keep: ${e}`); }
+  state.busy = false;
+  await loadLaunch(false);
+}
+
 // A Hugging Face repository's weights ("org/name" or "org/name@commit"): the name, then the org and the commit.
 function repoName(v) {
   // ORG/NAME[@REVISION] of a checkpoint, ORG/NAME[@REVISION]:QUANT of a GGUF (the quantization first), a .gguf file
@@ -688,7 +729,7 @@ function optButton(o, v, p) {
   const unavailable = o.key === "weights" && L.weights[v];
   const b = el("button", { class: "opt", "aria-pressed": String(L.form[o.key] === v), type: "button" },
     el("b", {}, name), sub ? el("span", { class: "muted", style: "font-size:11px" }, " " + sub) : null,
-    el("span", { class: "n" + (p?.error || unavailable ? " bad" : "") },
+    el("span", { class: "n" + ((p?.error && !p.unplanned) || unavailable ? " bad" : "") },
       unavailable ? (unavailable.includes("tokenizer") ? "other tokenizer" : "not downloaded") : planNote(p)));
   if (L.running && L.running[o.key] === v) b.append(el("i", { class: "run", title: "the running engine" }));
   if (unavailable) { b.disabled = true; b.title = L.weights[v]; }
@@ -728,6 +769,7 @@ function drawLaunch() {
   if (!L.form) { box.replaceChildren(el("div", { class: "empty" }, L.err || "Loading the settings…")); sum.replaceChildren(); return; }
   const variants = L.plan?.variants || {};
   box.replaceChildren();
+  if (L.profiles?.length) box.append(el("div", { class: "k" }, "Profile", el("small", {}, "the model and its settings")), profileRow());
   for (const o of OPTS) {
     const row = el("div", { class: "choices" });
     const vs = (variants[o.key] || []).slice();
@@ -750,6 +792,7 @@ function drawLaunch() {
   else if (!p) sum.append(el("div", { class: "muted" }, "Planning…"));
   else if (vramTaken()) sum.append(el("div", { class: "bad" }, `Only ${fmtGiB(dev.free)} of ${fmtGiB(dev.total)} of VRAM is free now: other programs are using it. ` +
     "The choices are planned for what is free now and update when it is released; settings can still be saved for the next load."));
+  else if (p.unplanned) sum.append(el("div", { class: "muted" }, `${p.error}: the context is lowered to what fits when it loads (MAX_TOKENS_FIT), or the load is refused.`));
   else if (p.error) sum.append(el("div", { class: "bad" }, `These settings do not fit: ${p.error}`));
   else {
     sum.append(el("div", { class: "big" }, "Context per request ", el("b", {}, p.max_tokens.toLocaleString()), " tokens",
@@ -767,9 +810,17 @@ function drawLaunch() {
   }
   const changes = launchChanges();
   if (changes.length) sum.append(el("div", {}, el("span", { class: "muted" }, L.running ? "Changes from the running engine: " : "Changes from the saved settings: "), changes.join(" · ")));
-  const keep = Object.entries(L.keep || {});
-  if (keep.length) sum.append(el("div", {}, el("div", { class: "muted" }, "Changes here last until the server restarts. To keep them, set these variables (.env with Docker, settings.ini in the Windows package):"),
-    el("div", { style: "font-family:monospace;white-space:pre-wrap;user-select:all" }, keep.map(([k, v]) => `${k}=${v}`).join("\n"))));
+  const kp = L.keepPlan;
+  if (kp?.error) sum.append(el("div", { class: "bad" }, `The settings file: ${kp.error}`));
+  else if (kp?.writes?.length) {
+    const line = ([k, v]) => (k === "profile" || k.startsWith("server.") ? k : `[profiles.${kp.profile}] ${k}`) + " = " + (v == null ? "(removed)" : JSON.stringify(v));
+    const btn = el("button", { class: "plain", type: "button" }, "Keep in the settings file");
+    btn.disabled = state.busy;
+    btn.addEventListener("click", keepSettings);
+    sum.append(el("div", {}, el("div", { class: "muted" }, `Changes here last until the server restarts. Keep them in ${L.file}:`),
+      el("div", { style: "font-family:monospace;white-space:pre-wrap" }, kp.writes.map(line).join("\n")),
+      ...(kp.notes || []).map((n) => el("div", { class: "bad" }, n)), btn));
+  }
   drawGo();
 }
 function drawGo() {
@@ -777,7 +828,7 @@ function drawGo() {
   const p = L.plan?.plan, eng = state.tick?.engine || L.eng, changes = launchChanges(), running = !!eng && eng !== "stopped";
   const go = $("l-go");
   go.textContent = running ? (changes.length ? "Restart with these settings" : "Restart") : "Start with these settings";
-  go.disabled = state.busy || !p || !!p.error || !p.fits || ["stopping", "loading"].includes(eng);
+  go.disabled = state.busy || !p || (!p.unplanned && (!!p.error || !p.fits)) || ["stopping", "loading"].includes(eng);
   go.onclick = () => engineAction(running ? "restart" : "start");
   const save = $("l-save");
   save.hidden = running;

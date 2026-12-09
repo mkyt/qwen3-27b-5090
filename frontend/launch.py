@@ -38,6 +38,10 @@ GiB = 1 << 30
 # cache keeps 4 GiB of pinned state checkpoints. Qwen4-35B-A3B keeps its indexer's keys as FP8 (raw) / BF16
 # (pooled): its quality gate as with FP32 keys (KL 0.053 / 0.034 against 0.053 / 0.033), 27% less KV per token.
 ENGINE_ENV_DEFAULTS = {"MAX_TOKENS_FIT": "1", "STATE_HOST_CACHE": "4", "QWEN4_IDX_DTYPE": "fp8"}
+# The settings files' keys of the start settings (config.py; the stats page keeps changes in the profile).
+CONFIG_KEYS = {"weights": "model.weights", "kv_dtype": "engine.kv_dtype", "spec": "model.spec", "vision": "model.vision",
+               "max_seqs": "engine.max_seqs", "max_tokens": "engine.max_tokens", "vram_budget_gib": "engine.vram_budget_gib",
+               "act_a4x2": "engine.act_a4x2"}
 # The variables the settings start from (server.py).
 ENV_NAMES = {"weights": "WEIGHTS", "kv_dtype": "KV_DTYPE", "spec": "SPEC", "vision": "VISION", "max_seqs": "MAX_SEQS",
              "max_tokens": "MAX_TOKENS", "vram_budget_gib": "VRAM_BUDGET_GIB", "act_a4x2": "Q27_ACT_A4X2"}
@@ -296,7 +300,7 @@ class Launch:
         with self.lock:
             for i, s in enumerate(settings_list):
                 if is_qwen4(s["weights"]):  # (libqwen4 has no memory planner; the planner process keeps libq27)
-                    out[i] = {"error": "Qwen4-35B-A3B is sized when the engine loads (no planner)"}
+                    out[i] = {"error": "Qwen4-35B-A3B is sized when the engine loads (no planner)", "unplanned": True}
                     continue
                 try:
                     cfg = self.config(s)
