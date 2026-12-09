@@ -216,7 +216,7 @@ options that were tried and dropped. Task IDs in code comments (such as `P7-8`) 
 - Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 280 MB
   for the serving image (an 80 MB download) or 60 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).
-- To download the weights on Linux: Python 3.10+ (standard library only) or [uv](https://docs.astral.sh/uv/) for
+- To download the weights on Linux: Python 3.11+ (standard library only) or [uv](https://docs.astral.sh/uv/) for
   `scripts/download-weights.sh`.
 
 ## Quick start
