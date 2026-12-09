@@ -288,3 +288,16 @@ def test_a_profile_name_with_a_dot_is_quoted(tmp_path):
     config.set_value(path, "engine.max_seqs", 3, "qwen3.8-27b")  # (finds the quoted header again)
     assert path.read_text().count("max_seqs") == 1
     assert config.Config(environ={}, path=path).resolve("qwen3.8-27b")["engine.max_seqs"] == 3
+
+
+def test_a_variable_over_the_file_is_noted(tmp_path):
+    path = tmp_path / "qjet.toml"
+    path.write_text("[server]\nport = 9000\nhost = \"127.0.0.1\"\n")
+    r = config.Config(environ={"PORT": "8000", "HOST": "127.0.0.1"}, path=path, package=False).resolve()
+    assert r["server.port"] == 8000 and r.sources["server.port"] == "environment"
+    assert [n for n in r.notes if "PORT=8000" in n] and not [n for n in r.notes if "HOST" in n]  # (the same value: no note)
+
+
+def test_the_image_pins_the_address_inside_the_container():
+    text = (ROOT / "Dockerfile").read_text()
+    assert "HOST=0.0.0.0" in text and "PORT=8000" in text and "HF_HOME=/hf" in text

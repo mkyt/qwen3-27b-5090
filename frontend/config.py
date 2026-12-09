@@ -460,17 +460,20 @@ class Config:
                     v = dict(values[k], **v)  # (key by key, as a request's own over the profile's)
                 values[k], sources[k] = v, source
             raw.update(env)
-        envset = {}
+        envset, shadowed = {}, []
         for s in SCHEMA:
             if s.env and s.key != "profile" and (text := self.env_value(s.env)) is not None:
                 envset[s.key] = text
+                if sources.get(s.key, "default") not in ("default", "package") and s.from_env(text) != values[s.key]:
+                    shadowed.append(f"{s.key}: {s.env}={text} of the environment over {toml_value(values[s.key])} of "
+                                    f"the {sources[s.key]}")
                 values[s.key], sources[s.key] = s.from_env(text), "environment"
         home = values.get("server.hf_home")
         if home and sources["server.hf_home"] != "environment" and not os.path.isabs(os.path.expanduser(home)):
             values["server.hf_home"] = home = os.path.normpath(os.path.join(self.path.parent, home))  # (the file's folder)
         weights = values.get("model.weights", BY_KEY["model.weights"].default)
         fam = family_of(weights, home)
-        notes = []
+        notes = shadowed
         for s in SCHEMA:
             if s.key not in values:
                 values[s.key], sources[s.key] = s.default_for(fam), "default"

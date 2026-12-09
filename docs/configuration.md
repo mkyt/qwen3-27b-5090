@@ -39,7 +39,9 @@ QJet ships a profile for each model it serves; yours can extend one and change w
   (such as the [development switches](#development-switches)) to the server and the engine; variables of the
   environment win over it, including those `compose.yaml` sets with a value.
 - With Docker, `HOST`, `PORT` and the weights folder stay in `.env` and `./hf`: compose publishes the port and mounts
-  the folder before the server reads the file.
+  the folder before the server reads the file. The image sets `HOST=0.0.0.0`, `PORT=8000` and `HF_HOME=/hf` inside
+  the container, so `host`, `port` and `hf_home` of the file do not apply there. The server's log names every setting
+  of the file that a variable of the environment overrides.
 
 ```toml
 profile = "agents"
