@@ -13,6 +13,7 @@ Suites (--suites, comma-separated; default all):
             prompt resumes from a checkpoint inside an earlier prompt (prefix_begin's `at`), the output equals a run
             without checkpoints; checkpoints are evicted when needed and their pages come back
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
+            (the sampled one with DFlash 2 only with QWEN4_ADAPTIVE_D=0: batched lanes draft fewer tokens)
 
     docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80] [--kv-dtype nvfp4]
 
@@ -494,10 +495,18 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
                     eng.seq_swap(a)
                     where[running] = a
                     running = nxt
+        # Batched DFlash 2 steps draft fewer tokens per lane than one sequence alone (QWEN4_ADAPTIVE_D), so a sampled
+        # sequence draws other random numbers: it can only equal its run alone with QWEN4_ADAPTIVE_D=0.
+        same_draws = kind != "dflash" or os.environ.get("QWEN4_ADAPTIVE_D") == "0"
         for k in seqs:
+            if not same_draws and seqs[k][1].get("temperature"):
+                print(f"  skip {k} batched == alone: sampled, the lanes draft fewer tokens (QWEN4_ADAPTIVE_D=0 checks it)")
+                continue
             a, b = runs[k].out[:n], ref[k].out[:n]
             check(a == b, f"{k} batched == alone ({n} tokens)" + ("" if a == b else f" (differs at {first_diff(a, b)})"))
         for k in "BC":
+            if not same_draws and seqs[k][1].get("temperature"):
+                continue
             check(runs[k].lp[:n] == ref[k].lp[:n] and len(runs[k].lp) >= n, f"{k} logprobs == alone")
         release(eng, where, pool)
 

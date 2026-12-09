@@ -130,14 +130,16 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   // drafter on its own.
   bool batch = dflash_ && spec_kind_ == kDFlash && dcap >= 1;
   each_lane([&](int, int, int) { batch = batch && pos_ + DF::kBlock <= max_tokens_ && max_tokens_ - pos_ - 1 >= 1; });
-  // Batch-aware draft cap: at high concurrency, verifying 7 drafts per lane wastes MoE/LM-head work on rarely
-  // accepted tail positions. Keep full spec_dmax_ at n=1, scale down for n>=2 (QWEN4_ADAPTIVE_D=0 disables).
+  // Batch-aware draft cap: from four lanes on, verifying 7 drafts per lane spends the MoE and the lm_head on rarely
+  // accepted tail positions. Up to 3 lanes the drafter's depth (spec_dmax_), 4 lanes 4, 5 or more 3: the fastest
+  // depths of a sweep (RTX 5090, 2..8 lanes of chat, code, prose and structured output, greedy and sampled; 2 lanes
+  // at depth 4 were 11% slower than at 7, 8 lanes at 7 18% slower than at 3). QWEN4_ADAPTIVE_D=0: no cap.
   static const bool adaptive_d = [] {
     const char* e = getenv("QWEN4_ADAPTIVE_D");
     return !(e && atoi(e) == 0);
   }();
   const int lane_dmax = (adaptive_d && batch && n > 1)
-                            ? std::min(spec_dmax_, n == 2 ? 4 : n == 3 ? 3 : 2)
+                            ? std::min(spec_dmax_, n <= 3 ? spec_dmax_ : n == 4 ? 4 : 3)
                             : spec_dmax_;
   int r0 = 0, max_d = 0;
   for (int z = 0; z < n; z++) {
