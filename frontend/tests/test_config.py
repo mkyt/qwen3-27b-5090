@@ -134,6 +134,12 @@ def test_environ_switch():
     e.apply(c.resolve("qwen3.8-27b"))
     assert "QWEN4_KV_RAM_GIB" not in env and env["KV_DTYPE"] == "nvfp4" and env["WEIGHTS"] == "gdnfp4"
     assert env["MAX_TOKENS"] == "65536" and env["PATH"] == "/bin"
+    # (a switch resolves against the environment the server started with: the variables the previous profile set
+    # are not the environment's own, and would otherwise win)
+    assert config.Config(environ=dict(env), path="/nonexistent").resolve("qwen4-35b")["model.weights"] == "gdnfp4"
+    r = config.Config(environ=e.own, path="/nonexistent").resolve("qwen4-35b")
+    e.apply(r)
+    assert env["WEIGHTS"].startswith("unsloth/Qwen4") and env["KV_DTYPE"] == "fp8"
 
 
 def test_set_value_keeps_comments(tmp_path):

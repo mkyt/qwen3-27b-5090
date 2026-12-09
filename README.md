@@ -506,8 +506,8 @@ refused with the tensor at fault rather than after 20 GB. The checks need the en
 Windows package and in the `dev` container (`docker compose --profile dev run --rm dev-cpu python
 scripts/download_weights.py ...`, which writes to `./hf`), and are skipped with a note from a plain host Python. A
 BF16 `lm_head` is quantized to NVFP4 at load. Downloaded checkpoints also appear among the start settings of the
-stats page and `POST /admin/engine`, if their tokenizer has the server's vocabulary; prompts are then rendered with
-their own chat template.
+stats page and `POST /admin/engine`, if their tokenizer has the vocabulary of the profile's model; prompts are then
+rendered with their own chat template.
 
 Swift-1.5 passes the API and image tests. The DFlash2 draft, trained on the original model, keeps its acceptance on
 it (4.13 tokens per verify step against 4.10 with gdnfp4); it decodes 298 / 1,300–1,324 tok/s (one / eight requests)

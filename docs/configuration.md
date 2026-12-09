@@ -165,11 +165,14 @@ What it takes for a setting to change depends on who reads it, and when:
 | At once | `MIN_SEQ_TPS`, `ADMIT_KV`, `KV_RESERVE_TOKENS` | `POST /admin/concurrency` | The file |
 | At once | `target_seqs` | `POST /admin/concurrency` | Cannot be kept: there is no variable (`MAX_SEQS` is the upper limit that can) |
 | When the engine restarts | `WEIGHTS`, `KV_DTYPE`, `SPEC`, `VISION`, `MAX_SEQS`, `MAX_TOKENS`, `VRAM_BUDGET_GIB`, `Q27_ACT_A4X2` | Stats page ([Start settings](#start-settings)), `POST /admin/engine` | The file. The page lists the lines to add, for these and for `ENGINE_IDLE_UNLOAD_S` |
-| When the server restarts | Everything else, such as `HOST`, `PORT`, `HF_HOME`, `ENGINE_AUTOSTART`, `MIN_KV_TOKENS`, `MAX_TOKENS_FIT`, `STATE_HOST_CACHE`, `PREFILL_CHUNK` | Not possible | The file |
+| When the engine restarts | The profile, and with it every setting of a profile (also another model) | `POST /admin/engine` with `profile` | The file (`profile = "NAME"`) |
+| When the server restarts | The global settings, such as `HOST`, `PORT`, `HF_HOME`, `ENGINE_AUTOSTART`, and a variable's change | Not possible | The file |
 
 - Restarting the engine reloads the weights, fails the requests in flight and empties the prefix cache. Restarting the
   server does the same if the engine is loaded, and also closes the stats page's connection for a moment.
-- `WEIGHTS` with another tokenizer takes a restart of the server ([Other checkpoints](#other-checkpoints)).
+- A profile switch restarts the engine on the profile's settings, also of another model or tokenizer: the server
+  takes the new model's tokenizer, chat template and request defaults at the same time. The start settings of the
+  stats page change the weights only to those of the same model and tokenizer; for others, switch the profile.
 - With Docker, restart the server with `docker compose up -d serve` (or `scripts/serve.sh up`): it recreates the
   container when a value changed. `docker compose restart` keeps the old values. With `start.cmd`, close it and run it
   again. The tray app's settings window does what its changes need when you apply them.
@@ -501,6 +504,11 @@ The same from a script:
 - `POST /admin/engine/plan` with `{"settings": {...}}` (changes to the next start's settings): `plan` (`max_tokens`,
   `kv_tokens`, `budget`, `device` and `pools` in bytes, `fits`, or `error`), `variants` (the plans with each
   setting's other values), `weights` and `at_start`. `frontend/plan.py` answers the same without a server.
+- `POST /admin/engine` with `{"action": "start" | "restart", "profile": "NAME"}`: switches to the profile (shipped, or
+  of the settings file, read again) and starts the engine on it; requests in flight fail with 503, and so does a
+  request prepared for the previous model. HTTP 400 when the profile cannot be served (unknown, its weights not
+  downloaded), and the running engine stays. `"action": "save"` with a profile only makes it the next load's, while
+  the engine is stopped. The switch lasts until the server restarts; `profile` in the file keeps it.
 - `POST /admin/engine` with `{"action": "start" | "restart", "settings": {...}}`: starts with those changes, if they
   fit (HTTP 400 otherwise; 409 for `start` while the engine runs). With `"action": "save"` (the page's **Save for the
   next load**) they only stay for the next load, while the engine is stopped or unloaded (409 otherwise): it does not
@@ -637,7 +645,8 @@ that it checks the headers: the engine reads unsloth's `UD-IQ1_S` to `UD-Q4_K_XL
 n-gram table in IQ4_NL), not `UD-Q5_*` and above, and nothing else is needed. The tokenizer is made from the GGUF's
 vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the compatible Jinja template of Qwen4's
 chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
-The server serves one model: the stats page switches among the weights of the model it started with. Compared with
+The server serves one model at a time: a profile switch (`POST /admin/engine` with `profile`) changes it with an
+engine restart. Compared with
 Qwen3.8-27B:
 
 | | Qwen4-35B-A3B |
@@ -718,7 +727,7 @@ path if the folder moved.
 | Group | Settings | Apply |
 | --- | --- | --- |
 | Server | `HOST`, `PORT`, `HF_HOME` | Restarts the server, which downloads the weights if the new `HF_HOME` does not have them |
-| Engine | `WEIGHTS`, `KV_DTYPE`, `SPEC`, `VISION`, `MAX_SEQS`, `MAX_TOKENS`, `VRAM_BUDGET_GIB`, `Q27_ACT_A4X2` (Quality mode) | Reloads the engine if it is loaded (weights with another tokenizer: restarts the server); otherwise the next load uses them |
+| Engine | `WEIGHTS`, `KV_DTYPE`, `SPEC`, `VISION`, `MAX_SEQS`, `MAX_TOKENS`, `VRAM_BUDGET_GIB`, `Q27_ACT_A4X2` (Quality mode) | Reloads the engine if it is loaded (weights of another model or tokenizer: restarts the server); otherwise the next load uses them |
 | When it holds the VRAM | `ENGINE_IDLE_UNLOAD_S` | Applies at once |
 | When it holds the VRAM | `ENGINE_AUTOSTART`, `MIN_KV_TOKENS` | Restarts the server |
 

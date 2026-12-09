@@ -262,6 +262,7 @@ class EngineClient:
         self.wanted = autostart            # the engine should run (stopped from the admin API: False)
         self.life = threading.Lock()       # start / stop / restart, one at a time
         self.gen = 0                       # engine generation (a stop or start makes a pending auto-restart stale)
+        self.model_gen = 0                 # the server's model (Server.model_gen) the running engine serves
         self.proc = None
         if autostart:
             self.start()
@@ -273,6 +274,7 @@ class EngineClient:
         threading.Thread(target=self.idle_watch, daemon=True, name="engine-idle").start()
 
     def start(self):
+        self.metrics = {}  # (a new process counts from zero: the old one's counters would hide its first updates)
         free = HUB.device_free_now()
         HUB.engine_starting()
         cfg = dict(self.cfg, env=dict(self.cfg.get("env", {}), QJET_DEVICE_FREE_BYTES=None if free is None else str(free)))
@@ -439,7 +441,8 @@ class EngineClient:
             return ApiError(503, "the engine is stopped (start it at /ui or with POST /admin/engine)", "overloaded_error")
         return ApiError(503, "the engine is loading", "overloaded_error")
 
-    def submit(self, req):
+    def submit(self, req, model_gen=None):
+        """Queues a request; model_gen: the server's model its prompt was made for (a profile switch since then: 503)."""
         rid = new_id("req-", 16)
         q = queue.Queue()
         arrival = time.monotonic()
@@ -448,6 +451,9 @@ class EngineClient:
             with self.lock:
                 self.last_active = time.monotonic()
                 on_demand = self.on_demand
+                if model_gen is not None and model_gen != self.model_gen:
+                    raise ApiError(503, "the server switched to another profile while the request was prepared",
+                                   "overloaded_error")
                 if self.ready.is_set() and on_demand != "unloaded":
                     self.handles[rid] = q
                     break
@@ -600,7 +606,8 @@ class Generation:
         # (ignore_eos: the end-of-sequence tokens count and have logprobs, but their text is left out, as vLLM's
         # skip_special_tokens does)
         self.hide = set(getattr(server.engine, "cfg", {}).get("eos", ())) if sampling.get("ignore_eos") else set()
-        self.rid, self.q = server.engine.submit(req)
+        gen = getattr(getattr(server, "local", None), "model_gen", None)  # (the model the prompt was made for)
+        self.rid, self.q = server.engine.submit(req) if gen is None else server.engine.submit(req, model_gen=gen)
         self.detok = Detokenizer(server.tok, server.tok_lock, MARKS if marked else None)
         self.text, self.sent = "", 0
         self.lps, self.lp_taken, self.lp_all = [], 0, False
@@ -755,7 +762,56 @@ class Server:
         self.thinking_default = thinking_default
         self.defaults = dict(DEFAULTS)  # the profile's [request_defaults] (config.Resolved.request_defaults)
         self.environ = self.resolved = None  # (main: config.Environ, config.Resolved)
+        self.derived = []                    # variables set_engine_env added for the current settings
+        self.model_gen = 0                   # +1 at each profile switch (EngineClient.submit)
+        self.local = threading.local()       # the HTTP thread's request: model_gen when it started
+        self.switch_lock = threading.Lock()
         self.pads = tuple(tok.token_id(t) for t in ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"))
+
+    def set_model(self, m, resolved):
+        """Serves the model of a model_setup() and its resolved settings from here on (a profile switch, with the
+        engine stopped)."""
+        global MODEL_NAME
+        with self.tok_lock:
+            self.tok = m.tok
+        with self.images_lock:
+            self._images = None
+        self.pads = tuple(m.tok.token_id(t) for t in ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"))
+        self.launch, self.max_tokens_conf, self.resolved, self.derived = m.launch, m.max_tokens, resolved, m.derived
+        self.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
+        MODEL_NAME = m.model_name
+        self.model_gen += 1
+
+    def switch_profile(self, name, action):
+        """Restarts the engine on another profile (also of another model or tokenizer), or with action "save" only
+        makes it the next load's while the engine is stopped. Requests in flight fail; the file is read again.
+        Returns the engine state; ApiError when the profile cannot be served (nothing changes then)."""
+        with self.switch_lock:
+            try:
+                resolved = config.Config(environ=self.environ.own).resolve(name)  # (not the previous profile's)
+            except config.ConfigError as e:
+                raise ApiError(400, f"profile: {e}") from None
+            old = self.resolved
+            for k in self.derived:
+                os.environ.pop(k, None)
+            self.environ.apply(resolved)
+            try:
+                m = model_setup()
+            except SetupError as e:
+                self.environ.apply(old)
+                set_engine_env(ROOT)
+                raise ApiError(400, f"profile {name}: {e}") from None
+            eng = self.engine
+            if action != "save":
+                eng.control("stop")
+            self.launch.close()
+            self.set_model(m, resolved)
+            eng.cfg, eng.model_gen = m.cfg, self.model_gen
+            HUB.add_log("admin", None, f"profile {name}: {m.weights} ({m.model_name})", level="warn")
+            if m.note:
+                HUB.add_log("admin", None, m.note, level="warn")
+            log(f"settings: profile {name}" + "".join(f"; {n}" for n in resolved.notes))
+            return eng.state() if action == "save" else eng.control("start")
 
     @property
     def vocab(self):
@@ -1207,6 +1263,7 @@ class Handler(BaseHTTPRequestHandler):
         if fn is None:
             return self._error(404, "not found", "not_found")
         HUB.local.meta = request_meta(path, self.headers, body) if path in GENERATE else None
+        self.srv.local.model_gen = self.srv.model_gen
         try:
             fn(body)
         except ApiError as e:
@@ -1585,6 +1642,7 @@ class Handler(BaseHTTPRequestHandler):
         if eng.idle_unload != eng.idle_unload_at_start:
             keep["ENGINE_IDLE_UNLOAD_S"] = f"{eng.idle_unload:g}"
         return {"state": eng.state(), "unloaded": eng.on_demand == "unloaded", "idle_unload_s": eng.idle_unload, "keep_env": keep,
+                "profile": self.srv.resolved.profile if self.srv.resolved else None,
                 "at_start": launch.at_start,
                 "refused": eng.refused[1] if eng.refused else None,
                 "running": running, "settings": launch.settings,
@@ -1594,7 +1652,7 @@ class Handler(BaseHTTPRequestHandler):
     def config_settings(self):
         """GET /admin/config: the profiles, and the settings the server started with and where each came from."""
         try:
-            listed = config.Config().profiles()
+            listed = config.Config(environ=self.srv.environ.own if self.srv.environ else None).profiles()
         except config.ConfigError as e:
             listed = {"error": str(e)}
         return {"file": str(config.user_path()), "profiles": listed,
@@ -1631,12 +1689,22 @@ class Handler(BaseHTTPRequestHandler):
         cannot send it with a plain form."""
         if self.headers.get_content_type() != "application/json":
             raise ApiError(415, "send the action as JSON (Content-Type: application/json)")
-        action, settings = body.get("action"), body.get("settings")
+        action, settings, profile = body.get("action"), body.get("settings"), body.get("profile")
         if action not in ("start", "stop", "restart", "save"):
             raise ApiError(400, "action: start, stop, restart or save")
-        if action == "save" and settings is None:
-            raise ApiError(400, "settings: what to save")
-        eng, launch = self.srv.engine, self.srv.launch
+        if action == "save" and settings is None and profile is None:
+            raise ApiError(400, "settings or profile: what to save")
+        eng = self.srv.engine
+        if profile is not None:
+            if action == "stop" or not isinstance(profile, str) or not profile:
+                raise ApiError(400, "profile: the name of a profile, with start, restart or save")
+            if action in ("start", "save") and eng.state() != "stopped":
+                raise ApiError(409, "the engine is running: restart it to change its profile")
+            if settings is not None:  # (checked against the new profile's model before anything changes)
+                raise ApiError(400, "profile and settings: one at a time (switch the profile, then change its settings)")
+            state = self.srv.switch_profile(profile, action)
+            return self._json(200, {"state": state, "profile": profile, "settings": self.srv.launch.settings})
+        launch = self.srv.launch
         note = ""
         if settings is not None:
             if action == "stop" or not isinstance(settings, dict):
@@ -1802,83 +1870,122 @@ def load_config():
     return environ, resolved
 
 
+class SetupError(Exception):
+    pass
+
+
+def model_setup(cli=None):
+    """The server's state for the model of the settings in the environment (load_config, a profile switch): the
+    tokenizer, the start settings (launch.Launch) and the engine's configuration, as a namespace. cli: the command
+    line (the first start; its options win over the variables). Sets the engine's derived variables
+    (set_engine_env). Raises SetupError when the weights cannot be served."""
+    import types
+
+    from tokenizer import Tokenizer, fingerprint
+
+    env = os.environ.get
+
+    def opt(name, var, conv, default):
+        v = getattr(cli, name, None)
+        if v is not None:
+            return v
+        text = env(var)
+        return conv(text) if text else default
+
+    weights = opt("weights", "WEIGHTS", str, "gdnfp4")
+    try:
+        qwen4 = is_qwen4(weights)
+        path = model_dir(weights)  # (the tokenizer: other weights of the start settings must have the same)
+    except (FileNotFoundError, ValueError) as e:
+        raise SetupError(f"WEIGHTS={weights}: {e}") from None
+    if why := gguf_check(weights):
+        raise SetupError(f"WEIGHTS={weights}: {why}")
+    tok = Tokenizer(path, template=template_of(weights))
+    if tok.template_note:
+        log(tok.template_note)
+    derived = []
+    try:
+        derived = set_engine_env(ROOT)
+        base = {"prefill_chunk": opt("prefill_chunk", "PREFILL_CHUNK", int, 2048),
+                "min_seq_tps": opt("min_seq_tps", "MIN_SEQ_TPS", float, 0.0),
+                "admit_kv": bool(opt("admit_kv", "ADMIT_KV", int, 1)), "kv_reserve": opt("kv_reserve", "KV_RESERVE_TOKENS", int, 4096),
+                "decode_share": opt("decode_share", "DECODE_SHARE", float, 0.5),
+                "quantum_ms": opt("quantum_ms", "SCHED_QUANTUM_MS", float, 50.0),
+                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), "im_start": tok.token_id("<|im_start|>"),
+                "user": tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
+                "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
+        # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
+        spec_set = opt("spec", "SPEC", str, None)
+        spec = spec_set or ("dflash2" if qwen4 else default_spec())  # (Qwen4: on or none, DFlash 2 by default)
+        max_tokens = opt("max_tokens", "MAX_TOKENS", int, 262144)
+        max_seqs = opt("max_seqs", "MAX_SEQS", int, 0)
+        launch = Launch(base, dict(env_settings(), weights=weights,
+                                   kv_dtype=opt("kv_dtype", "KV_DTYPE", str, None) or default_kv_dtype(weights), spec=spec,
+                                   max_seqs=max(1, min(max_seqs or default_max_seqs(weights), 8)), max_tokens=max_tokens),
+                        tokenizer=fingerprint(path))
+        cfg = launch.config(launch.settings)
+    except (ValueError, FileNotFoundError) as e:
+        for k in derived:
+            os.environ.pop(k, None)
+        raise SetupError(str(e)) from None
+    note = None
+    if not spec_set and spec == "dflash2" and not qwen4:  # (default_spec: DSpine is not downloaded)
+        note = ("the DSpine draft (the default) is not downloaded, so the DFlash2 draft is used: "
+                "scripts/download-weights.sh gets DSpine (4.1 GB), or set SPEC=dflash2 to keep DFlash2")
+    name = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "qwen3.8-27b")
+    return types.SimpleNamespace(weights=weights, qwen4=qwen4, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
+                                 model_name=name, note=note, derived=derived)
+
+
 def main():
-    global DUMP_DIR
+    global DUMP_DIR, MODEL_NAME
     environ, resolved = load_config()
     DUMP_DIR = os.environ.get("API_DUMP_DIR")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     env = os.environ.get
     ap.add_argument("--host", default=env("HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(env("PORT", 8000)))
-    ap.add_argument("--max-tokens", type=int, default=int(env("MAX_TOKENS", 262144)))
-    ap.add_argument("--prefill-chunk", type=int, default=int(env("PREFILL_CHUNK", 2048)))
-    ap.add_argument("--kv-dtype", default=env("KV_DTYPE") or None, choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
+    # (these default to the settings: the files and the variables, config.py; a profile switch drops them)
+    ap.add_argument("--max-tokens", type=int, help="context limit of one request (MAX_TOKENS)")
+    ap.add_argument("--prefill-chunk", type=int, help="PREFILL_CHUNK")
+    ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
                     help="default: nvfp4, fp8 for Qwen4-35B-A3B (bf16: f16 there)")
-    ap.add_argument("--spec", default=env("SPEC") or None, choices=["dspine", "dflash2", "none"],
+    ap.add_argument("--spec", choices=["dspine", "dflash2", "none"],
                     help="the draft model (default: DSpine; Qwen4-35B-A3B: on, its drafter is QWEN4_SPEC's)")
-    ap.add_argument("--weights", default=env("WEIGHTS", "gdnfp4"),
-                    help="gdnfp4: GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "
+    ap.add_argument("--weights",
+                    help="gdnfp4 (default): GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "
                          "FP8 GDN / attention projections; quasar: every linear in NVFP4; ORG/NAME[@REVISION] of a checkpoint; "
                          "a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT or a .gguf file); or a model directory")
-    ap.add_argument("--max-seqs", type=int, default=int(env("MAX_SEQS") or 0),
+    ap.add_argument("--max-seqs", type=int,
                     help="requests the engine can run at once (1..8; default 8, with Qwen4-35B-A3B 4); fewer run "
                          "while the KV pool is short")
-    ap.add_argument("--min-seq-tps", type=float, default=float(env("MIN_SEQ_TPS", 0)),
-                    help="start another request only if each one keeps this many tok/s (0: off)")
-    ap.add_argument("--admit-kv", type=int, default=int(env("ADMIT_KV", 1)),
+    ap.add_argument("--min-seq-tps", type=float, help="start another request only if each one keeps this many tok/s (0: off)")
+    ap.add_argument("--admit-kv", type=int,
                     help="1: a request waits until the KV pool has room for it (instead of suspending one later)")
-    ap.add_argument("--kv-reserve", type=int, default=int(env("KV_RESERVE_TOKENS", 4096)),
-                    help="tokens of output per request the KV admission keeps room for")
-    ap.add_argument("--decode-share", type=float, default=float(env("DECODE_SHARE", 0.5)),
-                    help="decode time given to running requests per second of prefill")
-    ap.add_argument("--quantum-ms", type=float, default=float(env("SCHED_QUANTUM_MS", 50)),
-                    help="decode turn of a request when several decode")
-    ap.add_argument("--batch-decode", type=int, default=int(env("BATCH_DECODE", 1)),
+    ap.add_argument("--kv-reserve", type=int, help="tokens of output per request the KV admission keeps room for")
+    ap.add_argument("--decode-share", type=float, help="decode time given to running requests per second of prefill")
+    ap.add_argument("--quantum-ms", type=float, help="decode turn of a request when several decode")
+    ap.add_argument("--batch-decode", type=int,
                     help="1: requests in decode step together (batched speculative steps); 0: they take turns")
-    ap.add_argument("--idle-unload", type=float, default=float(env("ENGINE_IDLE_UNLOAD_S", 0)),
+    ap.add_argument("--idle-unload", type=float, default=float(env("ENGINE_IDLE_UNLOAD_S") or 0),
                     help="stop the engine after this many seconds without a request, freeing its VRAM; the next "
                          "request loads it again (0: off, the engine stays ready)")
     args = ap.parse_args()
-    global MODEL_NAME
     try:
-        qwen4 = is_qwen4(args.weights)
-    except (FileNotFoundError, ValueError) as e:
-        sys.exit(f"WEIGHTS={args.weights}: {e}")
-    MODEL_NAME = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "qwen3.8-27b")
-
-    from tokenizer import Tokenizer, fingerprint
-
-    path = model_dir(args.weights)  # (the tokenizer: other weights must have the same, Launch.weights_choices)
-    if why := gguf_check(args.weights):
-        sys.exit(f"WEIGHTS={args.weights}: {why}")
-    tok = Tokenizer(path, template=template_of(args.weights))
-    if tok.template_note:
-        log(tok.template_note)
-    set_engine_env(ROOT)
-    base = {"prefill_chunk": args.prefill_chunk, "min_seq_tps": args.min_seq_tps, "admit_kv": bool(args.admit_kv),
-            "kv_reserve": args.kv_reserve, "decode_share": args.decode_share, "quantum_ms": args.quantum_ms,
-            "batch_decode": bool(args.batch_decode), "im_start": tok.token_id("<|im_start|>"),
-            "user": tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
-            "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
-    # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
-    qwen4 = is_qwen4(args.weights)
-    spec = args.spec or ("dflash2" if qwen4 else default_spec())  # (Qwen4: on or none, DFlash 2 by default)
-    launch = Launch(base, dict(env_settings(), weights=args.weights,
-                               kv_dtype=args.kv_dtype or default_kv_dtype(args.weights), spec=spec,
-                               max_seqs=max(1, min(args.max_seqs or default_max_seqs(args.weights), 8)),
-                               max_tokens=args.max_tokens),
-                    tokenizer=fingerprint(path))
+        m = model_setup(args)
+    except SetupError as e:
+        sys.exit(str(e))
+    MODEL_NAME = m.model_name
+    launch = m.launch
     HUB.start()
-    if not args.spec and spec == "dflash2" and not qwen4:  # (default_spec: DSpine is not downloaded)
-        note = ("the DSpine draft (the default) is not downloaded, so the DFlash2 draft is used: "
-                "scripts/download-weights.sh gets DSpine (4.1 GB), or set SPEC=dflash2 to keep DFlash2")
-        log(note)
-        HUB.add_log("admin", None, note, level="warn")
-    engine = EngineClient(launch.config(launch.settings), autostart=env("ENGINE_AUTOSTART", "1") != "0",
+    if m.note:
+        log(m.note)
+        HUB.add_log("admin", None, m.note, level="warn")
+    engine = EngineClient(m.cfg, autostart=env("ENGINE_AUTOSTART", "1") != "0",
                           idle_unload=max(0.0, args.idle_unload))
     HUB.engine_idle = engine.idle_state
-    Handler.srv = Server(engine, tok, args.max_tokens, launch)
-    Handler.srv.environ, Handler.srv.resolved = environ, resolved
+    Handler.srv = Server(engine, m.tok, m.max_tokens, launch)
+    Handler.srv.environ, Handler.srv.resolved, Handler.srv.derived = environ, resolved, m.derived
     Handler.srv.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
     log(f"settings: {f'profile {resolved.profile}' if resolved.profile else 'no profile (the built-in defaults)'}, "
         f"file {config.user_path()}" + "".join(f"; {n}" for n in resolved.notes))

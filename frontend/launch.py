@@ -61,7 +61,9 @@ def set_engine_env(root):
     """The environment an engine of the server starts with, besides the settings (`root`: the checkout or package).
     IMAGE_TOKENS unset or empty: 16,384, or more when the prefill chunk and IMAGE_MAX_PIXELS need it (image_rows; a
     request may hold any number of images and videos: the table holds those near one prefill call). Raises
-    ValueError for a VIDEO_MAX_TOKENS / VIDEO_MAX_FRAMES that is not a positive integer."""
+    ValueError for a VIDEO_MAX_TOKENS / VIDEO_MAX_FRAMES that is not a positive integer. Returns the variables it
+    set (a profile switch unsets them before it sets them again for the new settings)."""
+    added = [k for k in ENGINE_ENV_DEFAULTS if k not in os.environ]
     for k, v in ENGINE_ENV_DEFAULTS.items():
         os.environ.setdefault(k, v)
     for k in ("VIDEO_MAX_TOKENS", "VIDEO_MAX_FRAMES"):
@@ -69,9 +71,12 @@ def set_engine_env(root):
             raise ValueError(f"{k} must be a positive integer, got {v!r}")
     if not os.environ.get("IMAGE_TOKENS"):
         os.environ["IMAGE_TOKENS"] = str(max(IMAGE_TOKENS, image_rows(os.environ)))
+        added.append("IMAGE_TOKENS")
     vocab = root / "bench/draft-vocab/vocab-128k.txt"
     if "Q27_DRAFT_VOCAB" not in os.environ and vocab.exists():
         os.environ["Q27_DRAFT_VOCAB"] = str(vocab)
+        added.append("Q27_DRAFT_VOCAB")
+    return added
 
 
 def downloaded(pin):
@@ -205,10 +210,10 @@ class Launch:
                 if out[w]:
                     continue
                 if ("qwen4_moe" if is_qwen4(w) else "qwen3_5") != self.model:
-                    out[w] = f"{w}: another model than the server's (start the server with WEIGHTS={w})"
+                    out[w] = f"{w}: another model than the profile's (choose a profile of that model)"
                     continue
                 if self.tokenizer and fingerprint(path) != self.tokenizer:
-                    out[w] = f"{w}: another tokenizer (vocabulary) than the server's (start the server with WEIGHTS={w})"
+                    out[w] = f"{w}: another tokenizer (vocabulary) than the profile's (choose a profile with these weights)"
             except (FileNotFoundError, KeyError, ValueError) as e:
                 out[w] = str(e)
         return out
@@ -337,6 +342,15 @@ class Launch:
         s = self.validate(changes, device=device, check_budget=False)
         return dict(self.plans(s, device), device={"free": device[0], "total": device[1], "source": source},
                     weights=self.weights_choices(), at_start=self.at_start)
+
+    def close(self):
+        """Stops the planner process (a profile switch makes a new Launch: the planner copied the old environment)."""
+        if self.planner is not None:
+            proc, conn = self.planner
+            self.planner = None
+            conn.close()
+            proc.terminate()
+            proc.join(timeout=5)
 
     def _run(self, jobs):
         if self.planner is None or not self.planner[0].is_alive():
