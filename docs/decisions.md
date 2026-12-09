@@ -211,13 +211,18 @@ gate without an explicit decision, recorded below with its numbers.
   draws no longer depend on the drafts, so a seed gives the same tokens with any drafter, depth, batch and
   preemption, and still exactly the target's distribution. The server derives the 63-bit key from the request's
   `seed` (a random one without).
-- **Cost: a little acceptance where the drafts are sampled.** Rejection sampling accepts a sampled draft token x
-  with probability min(1, p(x) / q(x)); a fixed target draw accepts it with probability p(x) only when the draft was
-  drawn independently. The 27B's DSpine and DFlash2 walks draw their first path with the target's key over the
-  drafter's own candidates, so the two draws agree whenever the distributions do, and the loss stays small: DSpine
-  sampled acceptance 5.34 -> 5.10 (code), 10.24 -> 9.89 (JSON), 3.28 -> 3.19 (prose), 3 to 5% fewer tokens per
-  second at the same step time (DFlash2 1 to 4%). Qwen4's drafts are greedy, where both rules accept with
-  probability p(x): its speed did not change. Kept for the reproducibility.
+- **Cost: within the noise.** Rejection sampling accepts a sampled draft token x with probability
+  min(1, p(x) / q(x)), the most any rule can; a fixed target draw accepts an independently drawn draft only with
+  probability p(x). The 27B's DSpine and DFlash2 walks draw their first path with the target's key over the
+  drafter's own candidates, so the two draws agree whenever the distributions do. DSpine, sampled, 30 runs of 512
+  tokens per prompt: 4.85 tokens per step against 4.93 with rejection sampling (code 5.14 / 5.19, JSON 10.04 / 9.85,
+  prose 3.13 / 3.21; standard errors 0.03 to 0.14), the same step time; two rejection-sampling builds differed by
+  as much (4.87 / 4.93). Qwen4's drafts are greedy, where both rules accept with probability p(x): its speed did
+  not change.
+- **No rejection sampling for requests without a seed.** Keeping it for them (a seed bit switching the 27B accept
+  step) was built and tested, and gained nothing measurable: one accept rule, every request reproducible from its
+  key. Nor are Qwen4's DFlash 2 drafts sampled with the target's key: acceptance moved by 0 to +1.2%, since even
+  greedy requests accept only 2.35 tokens per step there.
 - **Trees need `QJET_ATTN_TC=0` for identical tokens.** Tree verification runs its attention on CUDA cores, decode on
   tensor cores; the logits differ in the last bits and now and then a draw too (the same as greedy).
 
