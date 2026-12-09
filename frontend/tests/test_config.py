@@ -248,3 +248,43 @@ def test_docs_have_the_schema():
     """docs/configuration.md has the tables `config.py schema` prints (run it and paste them after a change)."""
     docs = (ROOT / "docs/configuration.md").read_text(encoding="utf-8")
     assert config.schema_markdown().replace("#### ", "##### ") in docs
+
+
+def test_vars_and_set_vars_as_the_tray_app_uses_them(tmp_path):
+    path = tmp_path / "qjet.toml"
+    package = tmp_path / "package.toml"
+    package.write_text('profile = "qwen3.8-27b"\n[server]\nhost = "127.0.0.1"\n')
+    cfg = lambda: config.Config(environ={}, path=path, package=package)  # noqa: E731
+    v = config.vars_answer(cfg())
+    assert v["profile"] == "qwen3.8-27b" and v["vars"]["QJET_PROFILE"]["value"] == "qwen3.8-27b"
+    assert v["vars"]["MAX_SEQS"] == {"value": "8", "source": "profile qwen3.8-27b", "global": False, "in_file": True}
+    assert v["vars"]["HOST"]["source"] == "package" and not v["vars"]["HOST"]["in_file"]
+    assert any(p["name"] == "qwen4-35b" for p in v["profiles"])
+    # (the profile of the package is not in the file: the change goes into a user profile that extends it)
+    config.PACKAGE_FILE, saved = package, config.PACKAGE_FILE
+    try:
+        assert config.set_vars(path, {"vars": {"MAX_SEQS": "2", "PORT": "8005", "HOST": None}}) == [
+            "engine.max_seqs", "server.port", "server.host"]
+        r = cfg().resolve()
+        assert r["engine.max_seqs"] == 2 and r["server.port"] == 8005 and r.sources["server.host"] == "package"
+        assert "[profiles.qwen3.8-27b]" in path.read_text() or '[profiles."qwen3.8-27b"]' in path.read_text()
+        assert config.set_vars(path, {"profile": "qwen4-35b", "vars": {"MAX_SEQS": "1"}}) == ["profile", "engine.max_seqs"]
+        r = cfg().resolve()
+        assert r.profile == "qwen4-35b" and r["engine.max_seqs"] == 1
+        with pytest.raises(config.ConfigError):
+            config.set_vars(path, {"vars": {"NOT_A_SETTING": "1"}})
+    finally:
+        config.PACKAGE_FILE = saved
+
+
+def test_a_profile_name_with_a_dot_is_quoted(tmp_path):
+    path = tmp_path / "qjet.toml"
+    path.write_text("[profiles.qwen3.8-27b.engine]\nmax_seqs = 2\n")
+    with pytest.raises(config.ConfigError, match='quoted'):
+        config.Config(environ={}, path=path)
+    path.write_text("")
+    config.set_value(path, "engine.max_seqs", 2, "qwen3.8-27b")
+    assert '[profiles."qwen3.8-27b".engine]' in path.read_text()
+    config.set_value(path, "engine.max_seqs", 3, "qwen3.8-27b")  # (finds the quoted header again)
+    assert path.read_text().count("max_seqs") == 1
+    assert config.Config(environ={}, path=path).resolve("qwen3.8-27b")["engine.max_seqs"] == 3

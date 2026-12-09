@@ -14,6 +14,15 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "reference"), str(ROOT / "engine/python"), str(ROOT / "frontend")]
 
+import config  # noqa: E402
+
+if __name__ == "__main__":  # (the chosen profile's settings under the window's: HF_HOME and the variables win)
+    try:
+        config.apply_environ()
+    except config.ConfigError as e:
+        print(json.dumps({"error": f"settings: {e}"}))
+        sys.exit(0)
+
 from launch import Launch, env_settings, is_qwen4, set_engine_env  # noqa: E402
 from q27lib import env  # noqa: E402
 from qwen27b import paths  # noqa: E402

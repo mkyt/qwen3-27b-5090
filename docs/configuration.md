@@ -19,12 +19,15 @@ QJet ships a profile for each model it serves; yours can extend one and change w
 | `qwen4-35b-1m` | `qwen4-35b` with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
-  package: `qjet.toml` next to the program). Start from `config/qjet.example.toml`. An update does not touch it.
+  package: `qjet.toml` next to the program). Start from `config/qjet.example.toml`. An update does not touch it. A
+  relative `hf_home` is from the folder of the file.
 - **The profile** the engine starts with: `profile = "NAME"` at the top of the file, or `QJET_PROFILE`. Without one,
-  the server runs on the built-in defaults and the variables, as before profiles existed.
-- **Order**, the later winning: the built-in default (some depend on the model: the next tables) → the global settings
-  → the profile and the ones it `extends` → a variable of the environment that is set and not empty (`.env` with
-  Docker, `settings.ini` with the Windows package) → the stats page and the admin API, until a restart → for
+  the server runs on the built-in defaults and the variables, as before profiles existed (the Windows package chooses
+  `qwen3.8-27b`, the same settings). A profile's name with a dot is quoted in a table's name:
+  `[profiles."qwen3.8-27b".engine]`.
+- **Order**, the later winning: the built-in default (some depend on the model: the next tables; the Windows package
+  adds its own, [below](#windows-package)) → the global settings → the profile and the ones it `extends` → a variable
+  of the environment that is set and not empty (`.env` with Docker) → the stats page and the admin API, until a restart → for
   `[request_defaults]`, the request's own value. A table such as `chat_template_kwargs` merges key by key; when a
   request sets its reasoning (`reasoning_effort`, Anthropic `thinking`, `chat_template_kwargs.enable_thinking`),
   the profile's reasoning settings do not apply to it.
@@ -148,14 +151,14 @@ server. A change on the stats page or through the admin API applies to the runni
 
 | | Docker (`serve`, `serve.sh`, `serve.cmd`) | Windows package: `start.cmd` | Windows package: tray app |
 | --- | --- | --- | --- |
-| The file | `.env` next to `compose.yaml` | `settings.ini` next to the program | the same `settings.ini` |
-| Changing the file | An editor | An editor | **Settings** in the tray menu ([below](#settings-window)), or an editor |
-| Order | The shell's variables, then `.env`, then the default | `settings.ini`, then the environment, then the default | the same as `start.cmd` |
-| Address and port | `HOST`, `PORT`: the address published on the host | `HOST`, `PORT` | `HOST`, `PORT` |
-| Where the weights are | `./hf` (a symlink moves them; `HF_HOME` is `/hf` in the container) | `HF_HOME`, by default `huggingface\` in the folder | the same as `start.cmd` |
-| Getting the weights | Before the start: `scripts/download-weights.sh` | Downloaded at each start if missing | the same as `start.cmd`, with the progress in the tray |
-| `ENGINE_AUTOSTART` default | 1: loads at the start | 1: loads at the start | **0: loads at the first request** |
-| `ENGINE_IDLE_UNLOAD_S` default | 0: stays loaded | 0: stays loaded | **1800: unloads after 30 minutes** |
+| The file | `config/qjet.toml`, and `.env` next to `compose.yaml` (its variables win) | `qjet.toml` next to the program | the same `qjet.toml` |
+| Changing the file | An editor, `frontend/config.py set` | An editor | **Settings** in the tray menu ([below](#settings-window)), or an editor |
+| Order | The defaults, `qjet.toml`, then the shell's variables and `.env` | The defaults, the package's (`app\package.toml`), `qjet.toml`, then the environment | the same as `start.cmd` |
+| Address and port | `HOST`, `PORT` in `.env`: the address published on the host | `server.host`, `server.port` | the same as `start.cmd` |
+| Where the weights are | `./hf` (a symlink moves them; `HF_HOME` is `/hf` in the container) | `server.hf_home`, by default `huggingface\` in the folder | the same as `start.cmd` |
+| Getting the weights | Before the start: `scripts/download-weights.sh` | The profile's, downloaded at each start if missing | the same as `start.cmd`, with the progress in the tray |
+| `engine_autostart` default | true: loads at the start | true: loads at the start | **false: loads at the first request** |
+| `idle_unload_s` default | 0: stays loaded | 0: stays loaded | **1800: unloads after 30 minutes** |
 
 What it takes for a setting to change depends on who reads it, and when:
 
@@ -191,8 +194,8 @@ your network, set `HOST` to `0.0.0.0`:
 
 | | What to do |
 | --- | --- |
-| Windows package, tray app | **Settings**, then **Address** `0.0.0.0` and **Apply**, or `HOST=0.0.0.0` in `settings.ini` |
-| Windows package, `start.cmd` | `HOST=0.0.0.0` in `settings.ini`, then run it again |
+| Windows package, tray app | **Settings**, then **Address** `0.0.0.0` and **Apply**, or `host = "0.0.0.0"` under `[server]` in `qjet.toml` |
+| Windows package, `start.cmd` | `host = "0.0.0.0"` under `[server]` in `qjet.toml`, then run it again |
 | Docker on native Linux | `HOST=0.0.0.0` in `.env` next to `compose.yaml`, then `docker compose up -d serve`. Nothing else is needed |
 | Docker under WSL2 | The same, and also one of the two settings below: WSL2 does not take connections from the network by default |
 
@@ -291,7 +294,7 @@ clients: `http://<address>:8000`), the stats page at `http://<address>:8000/ui` 
 | `ENGINE_AUTOSTART` | 1 | 0: the server starts with the engine stopped (no VRAM in use). Requests get 503 until it is started at `/ui` or with `POST /admin/engine`; with `ENGINE_IDLE_UNLOAD_S` above 0, the first generation request loads it instead |
 | `ENGINE_IDLE_UNLOAD_S` | 0 | Seconds without a request after which the engine stops and frees its VRAM; the next generation request loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays ready |
 | `STATS_SAMPLE_S` | 1 | Seconds between the GPU samples (NVML: utilization, power, clocks, temperature, memory) of the stats page `/ui`; the last 10 minutes are kept. 0: no sampling (the page still shows requests, VRAM and the log) |
-| `API_DUMP_DIR` | unset | Debugging: write the body of every POST to this directory, created if missing (to see what a client sends; may contain personal data). In the Windows package, a full path in `settings.ini` |
+| `API_DUMP_DIR` | unset | Debugging: write the body of every POST to this directory, created if missing (to see what a client sends; may contain personal data). In the Windows package, a full path in `qjet.toml` (`server.api_dump_dir`) |
 
 ### Attention numerics
 
@@ -678,40 +681,50 @@ you can write to, not Program Files. The exception is the start at logon, a valu
 
 | Path in the folder | What |
 | --- | --- |
-| `settings.ini` | Your settings (below); the package does not ship one, so an update does not touch it |
-| `huggingface\` | The weights, 23 GB (`HF_HOME`; Qwen4-35B-A3B 37.9 GB) |
+| `qjet.toml` | Your settings (below); the package does not ship one, so an update does not touch it |
+| `huggingface\` | The weights, 23 GB (`server.hf_home`; Qwen4-35B-A3B 37.9 GB) |
 | `logs\` | The tray app's `server.log`, and one older file, `server.1.log`: a new one at each start of the server and beyond 16 MiB |
-| `python\`, `app\` (with `q27.dll` and `qwen4.dll`), `qjet-tray.exe`, `start.cmd`, `settings.example.ini`, `LICENSE` | The package; an update replaces them |
+| `python\`, `app\` (with `q27.dll`, `qwen4.dll` and `package.toml`), `qjet-tray.exe`, `start.cmd`, `qjet.example.toml`, `LICENSE` | The package; an update replaces them |
 
 ### Settings
 
-Copy `settings.example.ini` to `settings.ini` and set any variable of this page in its `[env]` section ([How settings
-work](#how-settings-work)). Both the tray app and `start.cmd` read it, when the server starts; the log says when
-`settings.ini` overrides the environment. Relative paths are from the folder. The stats page does not write the file:
-what you change there lasts until the server restarts, and the page shows the lines to add here to keep it. Only the
-tray app's settings window writes it, when you click **Apply**, and only the lines of what you chose or typed there, also
-a value equal to the default, which then stays when a later version changes the default (comments and other lines stay,
-and it is saved as UTF-8).
+The settings are those of [Settings files and profiles](#settings-files-and-profiles), in `qjet.toml` next to the
+program: copy `qjet.example.toml` to `qjet.toml`, or use the tray app's settings window. Both the tray app and
+`start.cmd` read it when the server starts; the log says which settings the environment overrides. The stats page does
+not write the file: what you change there lasts until the server restarts, and the page writes it into the file with
+**Keep in the settings file**. The tray app's settings window writes it when you click **Apply**, only what you chose
+or typed there (also a value equal to the default, which then stays when a later version changes the default): the
+server's settings under `[server]`, the others into the chosen profile (a shipped one gets a table of yours that
+`extends` it). Comments and other lines stay.
 
-`HF_HOME` is the exception: without it in `settings.ini` the weights are in the folder, whatever the environment says, so
-that a variable of the whole PC does not move them out. To share an existing cache, write it there in full, for
+Under `qjet.toml` are the package's defaults, `app\package.toml`: the profile `qwen3.8-27b`, `server.host`
+`127.0.0.1`, `server.hf_home` `huggingface`, and for the tray app (`QJET_LAUNCHER=tray`, which it sets)
+`engine_autostart = false` and `idle_unload_s = 1800`.
+
+A `settings.ini` of an older package becomes `qjet.toml` at the first start of this one (`frontend/config.py migrate`):
+its variables go to `[server]` and to a profile `custom` that extends the shipped profile of its model. `settings.ini`
+is then no longer read.
+
+`server.hf_home` is the exception to the order: a `HF_HOME` of the environment is not used, so that a variable of the
+whole PC does not move the weights out of the folder. To share an existing cache, write it in `qjet.toml` in full, for
 example the one earlier versions downloaded to:
 
-```ini
-[env]
-HF_HOME=C:\Users\me\.cache\huggingface
-PORT=8001
+```toml
+profile = "qwen4-35b"
+
+[server]
+hf_home = 'C:\Users\me\.cache\huggingface'
+port = 8001
 ```
 
 Windows limits most paths to 260 characters and the weights' are about 140 below the folder: keep the folder's path under
-about 110, or `HF_HOME` elsewhere.
+about 110, or `server.hf_home` elsewhere.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `OPEN_UI` | 1 | `start.cmd`: 1 opens the web UI in the browser at the start, 0 does not |
-| `WEIGHTS` | gdnfp4 | Weights downloaded before the start and served: a weight variant or `ORG/NAME[@REVISION]` ([Other checkpoints](#other-checkpoints)) |
-| `HF_HOME` | `huggingface` in the folder | Hugging Face cache the weights are downloaded to and loaded from (23 GB) |
+| `OPEN_UI` | 1 | `start.cmd`: 1 opens the web UI in the browser at the start, 0 does not (`server.open_ui`) |
 | `HF_TOKEN` | (none) | Sent with the downloads if set (needed for gated repositories; otherwise it only raises the rate limit) |
+| `QJET_LAUNCHER` | `start` (`start.cmd`), `tray` (the tray app) | Which table `[launcher.NAME]` of `app\package.toml` adds its defaults |
 
 ### Tray app
 
@@ -719,7 +732,7 @@ about 110, or `HF_HOME` elsewhere.
 server, in a job object, so that the server and the engine end with the app, even if the app is killed. A second start
 of the app does nothing. If another server answers on the port, the app reports it and does not start one.
 
-Its defaults differ from `start.cmd`: `ENGINE_AUTOSTART=0` and `ENGINE_IDLE_UNLOAD_S=1800`, so the service is up from the
+Its defaults differ from `start.cmd`: `engine_autostart = false` and `idle_unload_s = 1800`, so the service is up from the
 start but holds VRAM only between the first request and 30 minutes after the last one ([Unloading when idle](#unloading-when-idle)).
 
 The output goes to the log (the menu's **Show log**, which also works when the server did not start). **Start at
@@ -728,11 +741,12 @@ path if the folder moved.
 
 ### Settings window
 
-**Settings** in the tray menu edits `settings.ini`, without a browser:
+**Settings** in the tray menu edits `qjet.toml`, without a browser (through `app\frontend\config.py`):
 
 | Group | Settings | Apply |
 | --- | --- | --- |
 | Server | `HOST`, `PORT`, `HF_HOME` | Restarts the server, which downloads the weights if the new `HF_HOME` does not have them |
+| Engine | **Profile** | Switches the engine to it if it is loaded (also to another model), else the next load uses it; restarts the server if its weights are not downloaded. Choosing one shows its settings, which the rows below then change |
 | Engine | `WEIGHTS`, `KV_DTYPE`, `SPEC`, `VISION`, `MAX_SEQS`, `MAX_TOKENS`, `VRAM_BUDGET_GIB`, `Q27_ACT_A4X2` (Quality mode) | Reloads the engine if it is loaded (weights of another model or tokenizer: restarts the server); otherwise the next load uses them |
 | When it holds the VRAM | `ENGINE_IDLE_UNLOAD_S` | Applies at once |
 | When it holds the VRAM | `ENGINE_AUTOSTART`, `MIN_KV_TOKENS` | Restarts the server |
@@ -754,16 +768,17 @@ path if the folder moved.
   plain files, and nothing is copied or downloaded. It needs the links' files on an NTFS volume. A virtiofs mount
   (`virtiofs=true` in `.wslconfig`) and `scripts/download_weights.py` leave nothing to fix.
 - All of them can be changed with the server stopped or failed, to repair a wrong port or folder.
-- If the stats page changed something that `settings.ini` does not have, the window lists it, and **Use these** copies it
+- If the stats page changed something that `qjet.toml` does not have, the window lists it, and **Use these** copies it
   into the window.
-- Any other variable: **Open settings.ini**. The window reads the file when it opens.
+- Any other setting: **Open qjet.toml** (made from `qjet.example.toml` if there is none). The window reads the file
+  when it opens.
 
 ### Updating
 
 From v0.3.1, run `update.cmd` in the package's folder. It downloads the latest release's zip (an interrupted download
 resumes when run again), checks its SHA-256 (the `update.cmd` of v0.6.2 and later stops when it cannot get the
 SHA-256, instead of installing an unchecked zip), quits the tray app of this folder, replaces `python\`, `app\` and the
-files next to them, and starts the tray app again if it was running. `settings.ini`, the weights and the log stay. If a
+files next to them, and starts the tray app again if it was running. `qjet.toml`, the weights and the log stay. If a
 step fails, the old version is put back. A server started with `start.cmd` has to be closed by hand.
 
 | Command | |
@@ -782,7 +797,7 @@ From v0.10.0 the package is named QJet: the zip is `qjet-<version>-windows-x64.z
 and the tray app `qjet-tray.exe` (before, `qwen3-27b-5090-...` and `qwen3-27b-tray.exe`). `update.cmd` of v0.3.1 and
 later updates to it like to any release; the folder keeps its name, the old `qwen3-27b-tray.exe` is moved away with the
 replaced files, and the tray app moves a ticked **Start at logon** to its new name at its first start. By hand, unzip
-the new folder over the old one's contents (the folder in the zip has the new name), or move `settings.ini`,
+the new folder over the old one's contents (the folder in the zip has the new name), or move `settings.ini` (or `qjet.toml`),
 `huggingface\` and `logs\` into the new folder, so the weights are not downloaded again; then delete `qwen3-27b-tray.exe`
 and start `qjet-tray.exe`.
 

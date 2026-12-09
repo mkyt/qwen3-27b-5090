@@ -67,6 +67,7 @@ New-Item -ItemType Directory -Force "$app\reference\qwen27b", "$app\scripts", "$
 foreach ($f in "__init__.py", "paths.py", "ggufmeta.py", "image_tokens.py") { Copy-Item "reference\qwen27b\$f" "$app\reference\qwen27b\" }
 Copy-Item scripts\download_weights.py, scripts\windows\start_package.py, scripts\windows\update.ps1 "$app\scripts\"
 Copy-Item engine\build\q27.dll, engine\build\qwen4.dll "$app\engine\build\"
+Copy-Item scripts\windows\package.toml $app  # (the package's defaults, under qjet.toml: frontend/config.py)
 Set-Content -Encoding ascii -NoNewline -Path (Join-Path $app "VERSION") -Value $Version  # (update.ps1 compares it with the release)
 Get-ChildItem -Recurse -Directory -Filter __pycache__ $app | Remove-Item -Recurse -Force
 Copy-Item LICENSE $dst
@@ -75,7 +76,7 @@ New-Item -ItemType Directory -Force "$dst\licenses" | Out-Null
 Copy-Item engine\src\third_party\libwebm\LICENSE.TXT "$dst\licenses\libwebm-LICENSE.txt"
 Copy-Item engine\src\third_party\libwebm\PATENTS.TXT "$dst\licenses\libwebm-PATENTS.txt"
 Copy-Item engine\src\third_party\nvcodec\LICENSE.txt "$dst\licenses\nv-codec-headers-LICENSE.txt"
-Copy-Item scripts\windows\start.cmd, scripts\windows\update.cmd, scripts\windows\settings.example.ini $dst
+Copy-Item scripts\windows\start.cmd, scripts\windows\update.cmd, config\qjet.example.toml $dst
 Copy-Item windows\tray\build\qjet-tray.exe $dst
 
 $zip = Join-Path $Out "qjet-$Version-windows-x64.zip"

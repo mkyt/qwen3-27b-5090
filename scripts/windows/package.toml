@@ -1,0 +1,14 @@
+# Defaults of the Windows package; an update replaces this file. qjet.toml next to qjet-tray.exe and start.cmd wins
+# over them (qjet.example.toml there; docs/configuration.md, "Windows package").
+
+# The built-in defaults as a profile, so that the tray app's settings have one to change.
+profile = "qwen3.8-27b"
+
+[server]
+host = "127.0.0.1"
+hf_home = "huggingface"    # (relative: from the folder of qjet.toml)
+
+# The tray app (QJET_LAUNCHER=tray): no VRAM in use until the first request, and again after half an hour without one.
+[launcher.tray]
+engine_autostart = false
+idle_unload_s = 1800

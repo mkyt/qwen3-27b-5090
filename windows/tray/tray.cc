@@ -1,7 +1,8 @@
 // Tray app of the Windows package: starts the server (scripts/download_weights.py, then frontend/server.py, as
 // start.cmd does) in a job object, so that it never outlives the app, shows its state from /health and its output in a
-// log window, and edits settings.ini in a settings window. Decisions stay with the server: this app starts it, stops it,
-// reports and keeps the file. docs/configuration.md.
+// log window, and edits qjet.toml in a settings window (through frontend/config.py, which also makes it from the
+// settings.ini of an older package). Decisions stay with the server: this app starts it, stops it, reports and keeps
+// the file. docs/configuration.md.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -62,8 +63,8 @@ struct Shared {  // written by the worker threads, read by the window's thread (
 };
 
 struct App {
-    std::wstring root, python, server, download, plan;  // the package's files
-    std::wstring log_dir, log_path, old_log, ini;    // the package keeps what it writes in its own folder
+    std::wstring root, python, server, download, plan, config;  // the package's files
+    std::wstring log_dir, log_path, old_log, toml, legacy;  // the package keeps what it writes in its own folder
     std::wstring host = L"127.0.0.1";
     int port = 8000;
 
@@ -195,33 +196,9 @@ std::vector<std::wstring> lines_of(const std::wstring& text) {
     return lines;
 }
 
-bool is_env_section(const std::wstring& line) { return _wcsicmp(trimmed(line).c_str(), L"[env]") == 0; }
-
-// The name of a "name=value" line ("": a comment, a section or anything else).
-std::wstring name_of(const std::wstring& raw) {
-    std::wstring line = trimmed(raw);
-    size_t eq = line.find(L'=');
-    if (line.empty() || line[0] == L';' || line[0] == L'#' || line[0] == L'[' || eq == std::wstring::npos || eq == 0) return {};
-    return upper(trimmed(line.substr(0, eq)));
-}
-
-// The [env] section of settings.ini by upper-case name.
-std::map<std::wstring, std::wstring> read_settings() {
-    std::map<std::wstring, std::wstring> settings;
-    bool in_env = false;
-    for (const auto& line : lines_of(read_text(app.ini))) {
-        if (trimmed(line).rfind(L'[', 0) == 0) in_env = is_env_section(line);
-        std::wstring name = name_of(line);
-        if (!in_env || name.empty()) continue;
-        std::wstring value = trimmed(line.substr(line.find(L'=') + 1));
-        if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') value = value.substr(1, value.size() - 2);
-        settings[name] = value;
-    }
-    return settings;
-}
-
-// The server's environment: settings.ini, then this process's, then the defaults (and notes for the log). HF_HOME is
-// the exception: only settings.ini moves the weights out of this folder, not a variable of the whole PC.
+// The server's environment: this process's, with qjet.toml next to the program (QJET_CONFIG) and the tray app's defaults
+// (QJET_LAUNCHER, app\package.toml). HF_HOME is left out: only qjet.toml moves the weights out of this folder, not a
+// variable of the whole PC.
 std::map<std::wstring, std::wstring> server_env(std::vector<std::string>* notes) {
     std::map<std::wstring, std::wstring> env;  // by upper-case name (names ignore case; Python's os.environ does the same)
     wchar_t* block = GetEnvironmentStringsW();
@@ -231,24 +208,12 @@ std::map<std::wstring, std::wstring> server_env(std::vector<std::string>* notes)
         if (eq != std::wstring::npos) env[upper(e.substr(0, eq))] = e.substr(eq + 1);
     }
     FreeEnvironmentStringsW(block);
-    auto settings = read_settings();
     if (auto outside = env.find(L"HF_HOME"); outside != env.end()) {
-        if (!settings.count(L"HF_HOME"))
-            notes->push_back("HF_HOME=" + narrow(outside->second) + " in the environment is not used: set it in settings.ini to use that cache");
+        notes->push_back("HF_HOME=" + narrow(outside->second) + " in the environment is not used: set server.hf_home in qjet.toml to use that cache");
         env.erase(outside);
     }
-    for (const auto& [k, v] : settings) {
-        if (auto it = env.find(k); it != env.end() && it->second != v)
-            notes->push_back(narrow(k + L"=" + v) + " from settings.ini (the environment has " + narrow(it->second) + ")");
-        env[k] = v;
-    }
-    env.try_emplace(L"HOST", L"127.0.0.1");
-    env.try_emplace(L"PORT", L"8000");
-    env.try_emplace(L"ENGINE_AUTOSTART", L"0");         // no VRAM in use until the first request ...
-    env.try_emplace(L"ENGINE_IDLE_UNLOAD_S", L"1800");  // ... and again after half an hour without one
-    env.try_emplace(L"HF_HOME", L"huggingface");
-    wchar_t full[MAX_PATH * 4];                         // (the working directory is the package's folder)
-    if (GetFullPathNameW(env[L"HF_HOME"].c_str(), ARRAYSIZE(full), full, nullptr)) env[L"HF_HOME"] = full;
+    env[L"QJET_CONFIG"] = app.toml;
+    env[L"QJET_LAUNCHER"] = L"tray";
     env[L"PYTHONUNBUFFERED"] = L"1";  // the log follows the output
     env[L"PYTHONUTF8"] = L"1";        // the log is UTF-8 whatever the locale
     return env;
@@ -443,15 +408,23 @@ bool stop_is_wanted() {
     return app.stop_wanted;
 }
 
+bool server_settings(std::wstring* host, int* port, std::vector<std::string>* notes, std::wstring* error);
+
 void run_server() {
     std::vector<std::string> notes;
     auto env = server_env(&notes);
-    app.host = env[L"HOST"];
-    app.port = _wtoi(env[L"PORT"].c_str());
+    std::wstring error;
+    bool read = server_settings(&app.host, &app.port, &notes, &error);
     std::wstring block = env_block(env);
     logfile.open_new();
-    tray_log("starting: HOST=" + narrow(app.host) + " PORT=" + std::to_string(app.port) + " HF_HOME=" + narrow(env[L"HF_HOME"]));
     for (const auto& note : notes) tray_log(note);
+    if (!read) {
+        tray_log("settings: " + narrow(error));
+        set_phase(Phase::failed, L"The settings cannot be read: " + error);
+        PostMessageW(app.window, WM_APP_EXITED, 0, 0);
+        return;
+    }
+    tray_log("starting: HOST=" + narrow(app.host) + " PORT=" + std::to_string(app.port));
 
     // Windows lets two servers listen on one port (Python sets SO_REUSEADDR), so it has to be checked first.
     std::string body;
@@ -473,7 +446,7 @@ void run_server() {
         set_phase(Phase::failed, L"The weights could not be downloaded. The log has the reason.");
     } else if (!stop_is_wanted()) {
         set_phase(Phase::running);
-        code = run_python(app.server, L" --host " + app.host, block, [](const std::string&) {});
+        code = run_python(app.server, L"", block, [](const std::string&) {});
         if (!stop_is_wanted()) {
             tray_log("the server exited with code " + std::to_string(code));
             set_phase(Phase::failed, L"The server exited with code " + std::to_wstring(code) + L". The log has the reason.");
@@ -929,7 +902,7 @@ std::wstring env_text(const Json& v) {
     wchar_t number[32];
     switch (v.type) {
         case Json::string: return widen(v.text);
-        case Json::number: swprintf(number, 32, L"%g", v.value); return number;
+        case Json::number: swprintf(number, 32, L"%.15g", v.value); return number;
         default: return {};
     }
 }
@@ -981,8 +954,10 @@ std::wstring api_error(const HttpAnswer& answer) {
 
 // ------------------------------------------------------------ the settings window
 
-// An editor of settings.ini: the file is what stays, so Apply writes it and then does what the changed settings need
-// (docs/configuration.md, "How settings work"). The choices and what each leaves for the context come from the server.
+// An editor of qjet.toml: the file is what stays, so Apply writes it (frontend/config.py set-vars: the server's settings
+// in [server], the others in the profile) and then does what the changed settings need (docs/configuration.md, "How
+// settings work"). Another profile shows its settings; Apply chooses it and switches the engine to it. The choices
+// and what each leaves for the context come from the server.
 
 enum class Tier { engine, live, server };
 enum class Kind { choice, edit, combo_edit };
@@ -996,16 +971,17 @@ struct Row {
     const wchar_t* hint;
     HWND label_window = nullptr, control = nullptr, hint_window = nullptr;
     std::vector<std::wstring> values;  // of a choice
-    std::wstring initial;              // what settings.ini gives
-    bool known = true;                 // false: neither the file nor the environment has it; the server's default, once it answers
-    bool in_file = false;              // settings.ini has it
+    std::wstring initial;              // what the settings give (qjet.toml, the profile, the defaults)
+    bool known = true;                 // false: the settings did not say; the server's default, once it answers
+    bool in_file = false;              // qjet.toml or the profile has it
     bool chosen = false;               // the user chose or typed a value: it goes in the file, even if it equals the default
+    bool global = false;               // a setting of the server, not of a profile
 };
 
 enum SettingControl { IDC_ROW = 100, IDC_APPLY = 200, IDC_CLOSE, IDC_OPEN_INI, IDC_USE_KEEP, IDC_FIX_LINKS, IDC_BROWSE };
 enum { TIMER_TICK = 1, TIMER_PLAN = 2, TIMER_SCAN = 3 };
 
-constexpr int ROW_SERVER_LAST = 2, ROW_ENGINE_LAST = 10, ROW_LOAD_LAST = 13;
+constexpr int ROW_SERVER_LAST = 2, ROW_ENGINE_LAST = 11, ROW_LOAD_LAST = 14;
 
 struct SettingsWindow {
     HWND window = nullptr, state = nullptr, summary = nullptr, load_warning = nullptr, host_warning = nullptr, folder_note = nullptr;
@@ -1019,6 +995,8 @@ struct SettingsWindow {
     bool plan_wanted = false;
     bool message_is_error = false, message_is_result = false, filling = false;
     bool restarting = false;    // Apply restarted the server: say so when it answers
+    bool reloading = false;     // the settings of another profile are being read
+    std::vector<std::pair<std::wstring, std::wstring>> profiles;  // (name, label)
     // What the weights folder in the window has (frontend/plan.py).
     bool scanning = false, scanned = false, scan_draft = true, download_needed = false, folder_warning = false;
     std::wstring scan_folder;
@@ -1028,7 +1006,7 @@ struct SettingsWindow {
 } settings;
 
 struct SettingsResult {
-    enum What { engine, plan, applied, scan, fixed } what;
+    enum What { engine, plan, applied, scan, fixed, profile } what;
     HttpAnswer answer;
     std::wstring text;  // applied: what to tell; scan: the folder
     bool failed = false;
@@ -1041,6 +1019,7 @@ std::vector<Row> make_rows() {
         {L"Address", L"HOST", nullptr, K::combo_edit, T::server, nullptr},
         {L"Port", L"PORT", nullptr, K::edit, T::server, nullptr},
         {L"Weights folder (HF_HOME)", L"HF_HOME", nullptr, K::edit, T::server, nullptr},
+        {L"Profile", L"QJET_PROFILE", nullptr, K::choice, T::engine, nullptr},
         {L"Weights", L"WEIGHTS", "weights", K::choice, T::engine, nullptr},
         {L"KV cache type", L"KV_DTYPE", "kv_dtype", K::choice, T::engine, nullptr},
         {L"Speculative decoding", L"SPEC", "spec", K::choice, T::engine, nullptr},
@@ -1171,6 +1150,13 @@ ApplyPlan apply_plan() {
         if (!row_changed(row)) continue;
         plan.any = true;
         if (row_unchanged(row)) continue;  // (only written down: nothing to do)
+        if (!wcscmp(row.var, L"QJET_PROFILE")) {  // (a switch of the engine; weights not downloaded come with a new server)
+            const auto& listed = settings.engine["weights"].fields;
+            std::string weights = narrow(value_of(*row_of(L"WEIGHTS")));
+            bool missing = settings.has_engine && std::none_of(listed.begin(), listed.end(), [&](const auto& f) { return f.first == weights; });
+            (settings.download_needed || missing ? plan.server : plan.engine) = true;
+            continue;
+        }
         if (row.tier == Tier::server || (row.key && !strcmp(row.key, "weights") && weights_need_server(value_of(row))))
             plan.server = true;
         else if (row.tier == Tier::live)
@@ -1183,7 +1169,7 @@ ApplyPlan apply_plan() {
 
 std::wstring effect_text(const ApplyPlan& plan) {
     if (!plan.any) return L"";
-    std::wstring text = L"Apply saves to settings.ini";
+    std::wstring text = L"Apply saves to qjet.toml";
     bool running = server_is_running(), loaded = engine_holds_vram();
     const wchar_t* lost = L": requests in flight fail and the prefix cache is lost";
     if (!running) {
@@ -1294,11 +1280,11 @@ void update_controls() {
             keep += (keep.empty() ? L"" : L", ") + var + L"=" + value_name(*row, value);
         }
     }
-    SetWindowTextW(settings.keep_text, keep.empty() ? L"" : (L"Changed on the stats page, not in settings.ini: " + keep).c_str());
+    SetWindowTextW(settings.keep_text, keep.empty() ? L"" : (L"Changed on the stats page, not in qjet.toml: " + keep).c_str());
     ShowWindow(settings.keep_button, keep.empty() ? SW_HIDE : SW_SHOW);
 
     ApplyPlan plan = apply_plan();
-    EnableWindow(settings.apply, plan.any);
+    EnableWindow(settings.apply, plan.any && !settings.reloading);
     if (plan.any && !settings.message_is_result) {  // (a result stays until the next edit)
         std::wstring wrong = check_values();
         set_message(wrong.empty() ? effect_text(plan) : wrong, !wrong.empty(), false);
@@ -1308,39 +1294,58 @@ void update_controls() {
     InvalidateRect(settings.window, nullptr, FALSE);
 }
 
-void load_rows() {
-    std::vector<std::string> notes;
-    auto env = server_env(&notes);
-    auto file = read_settings();
+std::wstring config_error(const Json& answer);
+
+// The rows from the settings (config.py vars): all, or only a profile's (another profile chosen in the window).
+bool load_rows(const Json& answer, bool profile_only) {
+    std::wstring error = config_error(answer);
+    if (!error.empty()) {
+        set_message(L"The settings cannot be read: " + error, true, true);
+        return false;
+    }
+    settings.profiles.clear();
+    for (const auto& p : answer["profiles"].items) {
+        std::wstring label = widen(p["name"].text);
+        if (p["error"].type == Json::string) label += L"  (" + widen(p["error"].text) + L")";
+        else if (!p["description"].text.empty()) label += L"  -  " + widen(p["description"].text);
+        settings.profiles.push_back({widen(p["name"].text), label});
+    }
     for (auto& row : settings.rows) {
-        auto found = env.find(row.var);
-        row.known = found != env.end();
-        row.initial = row.known ? found->second : std::wstring();
         std::wstring var = row.var;
-        row.in_file = file.count(var) != 0;
+        const Json& v = answer["vars"][narrow(var)];
+        if (profile_only && v["global"].flag) continue;
+        row.global = v["global"].flag;
+        row.known = true;
+        row.initial = env_text(v["value"]);
+        row.in_file = v["in_file"].flag;
         row.chosen = false;
-        if (var == L"HF_HOME") row.initial = file.count(var) ? file[var] : L"huggingface";
         if (var == L"ENGINE_AUTOSTART") row.initial = row.initial == L"0" ? L"0" : L"1";
-        if (var == L"MIN_KV_TOKENS" && !row.known) row.known = true, row.initial = L"0";
-        if (row.known && row.key && row.tier == Tier::engine && (var == L"MAX_SEQS" || var == L"MAX_TOKENS" || var == L"VRAM_BUDGET_GIB") && !row.initial.empty()) {
+        if (var == L"MIN_KV_TOKENS" && row.initial.empty()) row.initial = L"0";
+        if (row.key && (var == L"MAX_SEQS" || var == L"MAX_TOKENS" || var == L"VRAM_BUDGET_GIB") && !row.initial.empty()) {
             wchar_t number[32];
-            swprintf(number, 32, L"%g", wcstod(row.initial.c_str(), nullptr));  // (24.0 and 24 are the same choice)
+            swprintf(number, 32, L"%.15g", wcstod(row.initial.c_str(), nullptr));  // (24.0 and 24 are the same choice)
             row.initial = number;
         }
-        if (var == L"Q27_ACT_A4X2" && row.known) {  // (a number, as the engine reads it: the setting's name)
-            const std::wstring& v = row.initial;
-            if (v.empty() || v == L"0") row.initial = L"off";
-            else if (v == L"2") row.initial = L"decode";
-            else if (v != L"off" && v != L"decode" && v != L"all" && wcstol(v.c_str(), nullptr, 10) != 0) row.initial = L"all";
+        if (var == L"Q27_ACT_A4X2") {  // (a number, as the engine reads it: the setting's name)
+            const std::wstring& a = row.initial;
+            if (a.empty() || a == L"0") row.initial = L"off";
+            else if (a == L"2") row.initial = L"decode";
+            else if (a != L"off" && a != L"decode" && a != L"all" && wcstol(a.c_str(), nullptr, 10) != 0) row.initial = L"all";
         }
     }
+    return true;
 }
 
-void show_rows() {
+void show_rows(bool profile_only) {
     settings.filling = true;
     for (auto& row : settings.rows) {
         std::wstring var = row.var;
-        if (var == L"ENGINE_AUTOSTART") {
+        if (profile_only && row.global) continue;
+        if (var == L"QJET_PROFILE") {
+            auto items = settings.profiles;
+            if (row.initial.empty()) items.insert(items.begin(), {L"", L"(the built-in defaults)"});
+            fill_choice(row, items, row.initial, true);
+        } else if (var == L"ENGINE_AUTOSTART") {
             fill_choice(row, {{L"0", L"At the first request"}, {L"1", L"When the server starts"}}, row.initial, true);
         } else if (row.kind == Kind::choice) {
             fill_choice(row, {{row.initial, row.known ? value_name(row, row.initial) : L"(the default)"}}, row.initial, false);
@@ -1351,12 +1356,14 @@ void show_rows() {
     settings.filling = false;
 }
 
-// The output of a script of the package, with HF_HOME set to `folder` ("" if it did not run).
-std::string python_output(const std::wstring& script, const std::wstring& args, const std::wstring& folder, const std::string& request = {}) {
+// The output of a script of the package ("" if it did not run), with HF_HOME set to `folder` unless it is "", and the
+// request in the variable `request_var`.
+std::string python_output(const std::wstring& script, const std::wstring& args, const std::wstring& folder, const std::string& request = {},
+                          const wchar_t* request_var = L"QJET_PLAN_REQUEST") {
     std::vector<std::string> notes;
     auto env = server_env(&notes);
-    env[L"HF_HOME"] = folder;
-    if (!request.empty()) env[L"QJET_PLAN_REQUEST"] = widen(request);
+    if (!folder.empty()) env[L"HF_HOME"] = folder;
+    if (!request.empty()) env[request_var] = widen(request);
     std::wstring block = env_block(env);
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     HANDLE read_end, write_end;
@@ -1386,6 +1393,46 @@ std::string python_output(const std::wstring& script, const std::wstring& args, 
     }
     CloseHandle(read_end);
     return out;
+}
+
+// ------------------------------------------------------------ qjet.toml (frontend/config.py)
+
+// The settings by variable, of a profile ("": the chosen one), as `config.py vars` answers them; it first makes
+// qjet.toml from the settings.ini of an older package when there is none.
+std::string config_vars(const std::wstring& profile, bool chosen) {
+    std::wstring args = L" --json vars --legacy \"" + app.legacy + L"\"";
+    if (!chosen) args += L" --profile \"" + profile + L"\"";
+    return python_output(app.config, args, L"");
+}
+
+Json read_config() {
+    Json parsed;
+    JsonReader(config_vars(L"", true)).read(&parsed);
+    return parsed;
+}
+
+// What is wrong with an answer of config.py ("": nothing).
+std::wstring config_error(const Json& answer) {
+    if (answer.type != Json::object) return L"app\\frontend\\config.py did not run";
+    return answer["error"].type == Json::string ? widen(answer["error"].text) : L"";
+}
+
+// The address and port the server takes, and notes for the log.
+bool server_settings(std::wstring* host, int* port, std::vector<std::string>* notes, std::wstring* error) {
+    Json answer = read_config();
+    *error = config_error(answer);
+    if (!error->empty()) return false;
+    const Json& vars = answer["vars"];
+    std::wstring h = env_text(vars["HOST"]["value"]);
+    *host = h.empty() ? L"0.0.0.0" : h;
+    *port = _wtoi(env_text(vars["PORT"]["value"]).c_str());
+    if (answer["adopted"].flag) notes->push_back(narrow(app.toml) + " made from settings.ini (which is no longer read)");
+    for (const auto& [name, v] : vars.fields)
+        if (v["source"].text == "environment") notes->push_back(name + "=" + v["value"].text + " from the environment (over qjet.toml)");
+    for (const auto& note : answer["notes"].items) notes->push_back(note.text);
+    notes->push_back("profile " + (answer["profile"].type == Json::string ? answer["profile"].text : std::string("(none: the built-in defaults)")) +
+                     ", HF_HOME=" + vars["HF_HOME"]["value"].text);
+    return true;
 }
 
 void post_result(SettingsResult* result) {
@@ -1640,37 +1687,6 @@ void on_plan_http_answer(const HttpAnswer& answer) {
     on_plan_answer(parsed);
 }
 
-// Writes the changed settings in the [env] section; the other lines stay as they are.
-bool write_settings(const std::vector<std::pair<std::wstring, std::wstring>>& changes) {
-    std::vector<std::wstring> lines = lines_of(read_text(app.ini));
-    size_t section = std::find_if(lines.begin(), lines.end(), is_env_section) - lines.begin();
-    if (section == lines.size()) lines.push_back(L"[env]");
-    for (const auto& [name, value] : changes) {
-        bool done = false;
-        for (size_t at = section + 1; at < lines.size() && trimmed(lines[at]).rfind(L'[', 0) != 0;) {
-            if (name_of(lines[at]) != upper(name)) {
-                at++;
-            } else if (done) {
-                lines.erase(lines.begin() + at);  // (the last of several wins when reading)
-            } else {
-                lines[at++] = name + L"=" + value;
-                done = true;
-            }
-        }
-        if (!done) lines.insert(lines.begin() + section + 1, name + L"=" + value);
-    }
-    std::wstring text;
-    for (const auto& line : lines) text += line + L"\r\n";
-    std::string utf8 = narrow(text);
-    std::wstring temporary = app.ini + L".tmp";
-    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) && written == utf8.size();
-    CloseHandle(file);
-    return ok && MoveFileExW(temporary.c_str(), app.ini.c_str(), MOVEFILE_REPLACE_EXISTING);
-}
-
 void apply_settings() {
     std::wstring wrong = check_values();
     if (!wrong.empty()) {
@@ -1678,22 +1694,29 @@ void apply_settings() {
         return;
     }
     ApplyPlan plan = apply_plan();
-    if (!plan.any) return;
+    if (!plan.any || settings.reloading) return;
     bool loaded = engine_holds_vram();
     if ((loaded && (plan.server || plan.engine)) || (settings.download_needed && (plan.server || !server_is_running()))) {
         std::wstring question = effect_text(plan) + L"\n\nContinue?";
         if (MessageBoxW(settings.window, question.c_str(), APP_TITLE, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
     }
-    std::vector<std::pair<std::wstring, std::wstring>> changes;
+    const Row& profile = *row_of(L"QJET_PROFILE");
+    bool switching = !row_unchanged(profile);
+    std::string vars;
     for (const auto& row : settings.rows)
-        if (row_changed(row)) changes.push_back({row.var, value_of(row)});
-    if (!write_settings(changes)) {
-        set_message(L"Cannot write " + app.ini + L". Nothing changed.", true, true);
+        if (row_changed(row) && &row != &profile) vars += (vars.empty() ? "" : ",") + json_quote(row.var) + ":" + json_quote(value_of(row));
+    std::string request = "{\"profile\":" + (switching ? json_quote(value_of(profile)) : std::string("null")) + ",\"vars\":{" + vars + "}}";
+    Json written;
+    JsonReader(python_output(app.config, L" --json set-vars", L"", request, L"QJET_SET_REQUEST")).read(&written);
+    if (!written["ok"].flag) {
+        std::wstring error = config_error(written);
+        set_message(L"Not saved: " + (error.empty() ? L"config.py did not answer" : error) + L".", true, true);
         return;
     }
-    for (const auto& [name, value] : changes) tray_log("settings.ini: " + narrow(name + L"=" + value));
+    tray_log("qjet.toml: " + request);
 
-    std::string engine_body = "{\"action\":\"restart\",\"settings\":" + settings_json() + "}";
+    std::string engine_body = switching ? "{\"action\":\"restart\",\"profile\":" + json_quote(value_of(profile)) + "}"
+                                        : "{\"action\":\"restart\",\"settings\":" + settings_json() + "}";
     std::string idle = narrow(value_of(*row_of(L"ENGINE_IDLE_UNLOAD_S")));
     for (auto& row : settings.rows) {
         if (row_changed(row)) row.in_file = true;
@@ -1730,7 +1753,7 @@ void apply_settings() {
                 HttpAnswer a = http_call(port, L"POST", L"/admin/engine/idle", "{\"idle_unload_s\":" + idle + "}");
                 if (a.status != 200) {
                     result->failed = true;
-                    result->text = L"Saved in settings.ini. Not applied: " + api_error(a);
+                    result->text = L"Saved in qjet.toml. Not applied: " + api_error(a);
                 }
             }
             if (engine && !result->failed) {
@@ -1743,7 +1766,7 @@ void apply_settings() {
                 HttpAnswer a = http_call(port, L"POST", L"/admin/engine", body);
                 if (a.status != 200) {
                     result->failed = true;
-                    result->text = L"Saved in settings.ini. Not applied: " + api_error(a);
+                    result->text = L"Saved in qjet.toml. Not applied: " + api_error(a);
                 } else {
                     result->text = stopped ? L"Saved. The engine uses it when it loads." : L"Saved. The engine is reloading.";
                 }
@@ -1756,9 +1779,39 @@ void apply_settings() {
     update_controls();
 }
 
-void open_ini() {
-    if (!exists(app.ini)) write_settings({});
-    ShellExecuteW(settings.window, L"open", L"notepad.exe", (L"\"" + app.ini + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+// qjet.toml in Notepad (made from qjet.example.toml, all commented out, when there is none).
+void open_toml() {
+    if (!exists(app.toml) && !CopyFileW((app.root + L"\\qjet.example.toml").c_str(), app.toml.c_str(), TRUE)) {
+        HANDLE file = CreateFileW(app.toml.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+    ShellExecuteW(settings.window, L"open", L"notepad.exe", (L"\"" + app.toml + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+// The settings of the profile chosen in the window (config.py vars --profile), read in the background.
+void reload_profile() {
+    std::wstring name = value_of(*row_of(L"QJET_PROFILE"));
+    settings.reloading = true;
+    std::thread([name] {
+        auto* result = new SettingsResult{SettingsResult::profile};
+        result->text = name;
+        result->answer.answered = true;
+        result->answer.body = config_vars(name, false);
+        post_result(result);
+    }).detach();
+}
+
+void on_profile_answer(const SettingsResult& result) {
+    settings.reloading = false;
+    if (result.text != value_of(*row_of(L"QJET_PROFILE"))) {  // (chosen again meanwhile)
+        reload_profile();
+        return;
+    }
+    Json parsed;
+    JsonReader(result.answer.body).read(&parsed);
+    if (!load_rows(parsed, true)) return;
+    show_rows(true);
+    settings.plan_wanted = true;
 }
 
 void set_settings_font() {
@@ -1848,7 +1901,7 @@ void create_settings_controls(HWND window) {
     };
     settings.state = child(L"STATIC", L"", SS_NOPREFIX);
     settings.groups[2] = child(L"BUTTON", L"Server: changing these restarts it", BS_GROUPBOX);
-    settings.groups[0] = child(L"BUTTON", L"Engine: what it loads", BS_GROUPBOX);
+    settings.groups[0] = child(L"BUTTON", L"Engine: the profile and what it loads", BS_GROUPBOX);
     settings.groups[1] = child(L"BUTTON", L"When it holds the VRAM", BS_GROUPBOX);
     settings.rows = make_rows();
     int id = IDC_ROW;
@@ -1876,7 +1929,7 @@ void create_settings_controls(HWND window) {
     settings.keep_button = child(L"BUTTON", L"Use these", WS_TABSTOP, IDC_USE_KEEP);
     ShowWindow(settings.keep_button, SW_HIDE);
     settings.message = child(L"STATIC", L"", SS_NOPREFIX);
-    settings.open_ini = child(L"BUTTON", L"Open settings.ini", WS_TABSTOP, IDC_OPEN_INI);
+    settings.open_ini = child(L"BUTTON", L"Open qjet.toml", WS_TABSTOP, IDC_OPEN_INI);
     settings.apply = child(L"BUTTON", L"&Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, IDC_APPLY);
     settings.close = child(L"BUTTON", L"Close", WS_TABSTOP, IDC_CLOSE);
 }
@@ -1904,8 +1957,8 @@ LRESULT CALLBACK settings_proc(HWND window, UINT message, WPARAM wparam, LPARAM 
             settings.window = window;
             create_settings_controls(window);
             set_settings_font();
-            load_rows();
-            show_rows();
+            load_rows(read_config(), false);
+            show_rows(false);
             layout_settings();
             update_controls();
             settings_tick();
@@ -1933,6 +1986,12 @@ LRESULT CALLBACK settings_proc(HWND window, UINT message, WPARAM wparam, LPARAM 
                 if (settings.plan_wanted) settings_tick();
                 return 0;
             }
+            if (result->what == SettingsResult::profile) {
+                on_profile_answer(*result);
+                update_controls();
+                settings_tick();
+                return 0;
+            }
             if (result->what == SettingsResult::fixed) {
                 on_links_fixed(result->answer.body);
                 update_controls();
@@ -1958,7 +2017,7 @@ LRESULT CALLBACK settings_proc(HWND window, UINT message, WPARAM wparam, LPARAM 
             } else if (id == IDC_CLOSE || id == IDCANCEL) {
                 DestroyWindow(window);
             } else if (id == IDC_OPEN_INI) {
-                open_ini();
+                open_toml();
             } else if (id == IDC_FIX_LINKS) {
                 fix_links();
             } else if (id == IDC_BROWSE) {
@@ -1978,6 +2037,11 @@ LRESULT CALLBACK settings_proc(HWND window, UINT message, WPARAM wparam, LPARAM 
                 settings.message_is_result = false;
                 // (at CBN_SELCHANGE an address's edit box still has the old text, so also a moment later)
                 int row = id - IDC_ROW;
+                if (!wcscmp(settings.rows[row].var, L"QJET_PROFILE")) {
+                    if (code == CBN_SELCHANGE) reload_profile();
+                    update_controls();
+                    return 0;
+                }
                 if ((row > ROW_SERVER_LAST && row <= ROW_ENGINE_LAST) || code == CBN_SELCHANGE || code == CBN_SELENDOK) SetTimer(window, TIMER_PLAN, 100, nullptr);
                 if (row == ROW_SERVER_LAST) SetTimer(window, TIMER_SCAN, 500, nullptr);
                 update_controls();
@@ -2144,7 +2208,9 @@ bool find_package() {
     app.log_dir = app.root + L"\\logs";
     app.log_path = app.log_dir + L"\\server.log";
     app.old_log = app.log_dir + L"\\server.1.log";
-    app.ini = app.root + L"\\settings.ini";
+    app.config = app.root + L"\\app\\frontend\\config.py";
+    app.toml = app.root + L"\\qjet.toml";
+    app.legacy = app.root + L"\\settings.ini";
     return exists(app.python) && exists(app.server) && exists(app.download);
 }
 
@@ -2177,7 +2243,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
         MessageBoxW(nullptr, text.c_str(), APP_TITLE, MB_ICONERROR);
         return 3;
     }
-    SetCurrentDirectoryW(app.root.c_str());  // (a start at logon has another one; relative paths in settings.ini are from here)
+    SetCurrentDirectoryW(app.root.c_str());  // (a start at logon has another one; relative paths in qjet.toml are from its folder, this one)
     HANDLE mutex = CreateMutexW(nullptr, TRUE, MUTEX_NAME);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND other = FindWindowW(WINDOW_CLASS, nullptr)) PostMessageW(other, WM_APP_AGAIN, 0, 0);

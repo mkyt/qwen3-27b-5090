@@ -49,6 +49,15 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT / "frontend"))
+
+import config  # noqa: E402
+
+if __name__ == "__main__":  # (the weights and the draft of the chosen profile, and its HF_HOME)
+    try:
+        config.apply_environ()
+    except config.ConfigError as e:
+        sys.exit(f"settings: {e}")
 
 from qwen27b import ggufmeta, paths  # noqa: E402
 

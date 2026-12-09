@@ -1,7 +1,8 @@
 """Settings of QJet: the global settings and the profiles (TOML), the environment, and the schema of both.
 
 A setting comes from, the later winning:
-  1. the built-in default (by model family: Qwen3.8-27B "qwen3_5", Qwen4-35B-A3B "qwen4_moe"),
+  1. the built-in default (by model family: Qwen3.8-27B "qwen3_5", Qwen4-35B-A3B "qwen4_moe"); in the Windows package,
+     its package.toml (the defaults of the package: `profile`, [server], and [launcher.NAME] for QJET_LAUNCHER=NAME),
   2. the global settings ([server] of the user's file),
   3. the profile (a shipped one in frontend/profiles/, or [profiles.NAME] of the user's file; `extends` another),
   4. the environment (a variable that is set and not empty),
@@ -9,7 +10,7 @@ A setting comes from, the later winning:
   6. for [request_defaults] only: what a request sends (a table such as chat_template_kwargs key by key).
 
 The user's file is QJET_CONFIG, by default config/qjet.toml in the checkout (the Windows package: qjet.toml next to
-the program). Without one, and without a profile chosen (`profile` in it or QJET_PROFILE), the server runs on the
+the program). A relative server.hf_home is from the folder of that file. Without one, and without a profile chosen (`profile` in it or QJET_PROFILE), the server runs on the
 built-in defaults, as before profiles existed.
 
 The server applies the resolved settings to its environment (apply_environ): the code reads the variables, as it
@@ -23,6 +24,10 @@ Command line (the tray app and start.cmd use it too; --json for machines):
   python frontend/config.py env [--profile NAME]    the variables the server would set (NAME=VALUE lines)
   python frontend/config.py set KEY VALUE [--profile NAME]   write a value into the user's file (unset: --unset)
   python frontend/config.py migrate FILE            a qjet.toml from an .env or settings.ini
+  python frontend/config.py vars [--profile NAME] [--legacy FILE]   by variable: value, source, profiles (the tray
+                                                    app; --legacy: first a qjet.toml from that settings.ini if none)
+  python frontend/config.py set-vars                write {"profile": NAME, "vars": {VARIABLE: text or null}} (JSON
+                                                    in QJET_SET_REQUEST): global ones in [server], the rest in the profile
   python frontend/config.py schema                  the settings as Markdown tables (docs/configuration.md)
 """
 
@@ -37,6 +42,7 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROFILE_DIR = ROOT / "frontend/profiles"
+PACKAGE_FILE = ROOT / "package.toml"  # (the Windows package's defaults; none in a checkout)
 FAMILIES = ("qwen3_5", "qwen4_moe")
 QWEN4 = "qwen4_moe"
 
@@ -321,10 +327,12 @@ def check_profile(data, where):
 class Config:
     """The shipped profiles, the user's file and the environment; resolve() gives the settings of a profile."""
 
-    def __init__(self, environ=None, path=None, profile_dir=PROFILE_DIR):
+    def __init__(self, environ=None, path=None, profile_dir=PROFILE_DIR, package=None):
         self.environ = dict(os.environ if environ is None else environ)
         self.path = pathlib.Path(path) if path else user_path(self.environ)
         self.user = read_toml(self.path)
+        package = PACKAGE_FILE if package is None else package  # (False: none)
+        self.package, self.package_profile = self.read_package(pathlib.Path(package) if package else None)
         self.shipped = {}
         for f in sorted(pathlib.Path(profile_dir).glob("*.toml")):
             self.shipped[f.stem] = check_profile(read_toml(f), f.stem)
@@ -351,7 +359,30 @@ class Config:
         for name, data in profiles.items():
             if not isinstance(data, dict):
                 raise ConfigError(f"{self.path}: profiles.{name}: a table")
+            for k in data:
+                if f"{name}.{k}" in self.shipped or (k not in SECTIONS + PROFILE_META + ("env",) and "." in k + name):
+                    raise ConfigError(f'{self.path}: [profiles.{name}.{k}]: a name with a dot is quoted: '
+                                      f'[profiles."{name}.{k}"]')
             self.users[name] = check_profile(data, f"{self.path}: profiles.{name}")
+
+    def read_package(self, path):
+        """The package's defaults: ({server key: value}, profile or None), [launcher.NAME] over [server]."""
+        data = read_toml(path) if path else {}
+        unknown = set(data) - {"profile", "server", "launcher"}
+        if unknown:
+            raise ConfigError(f"{path}: unknown key {sorted(unknown)[0]!r}")
+        tables = [data.get("server") or {}]
+        launcher = self.env_value("QJET_LAUNCHER")
+        if launcher:
+            tables.append(((data.get("launcher") or {}).get(launcher) or {}))
+        out = {}
+        for table in tables:
+            for name, value in table.items():
+                s = BY_KEY.get(f"server.{name}")
+                if s is None:
+                    raise ConfigError(f"{path}: unknown server setting {name!r}")
+                out[name] = s.check(value, f"{path}: server.{name}")
+        return out, data.get("profile")
 
     # ------------------------------------------------------------ profiles
 
@@ -361,8 +392,9 @@ class Config:
         return v if v else None
 
     def profile_name(self):
-        """The profile chosen: QJET_PROFILE, else `profile` of the user's file; None: the built-in defaults."""
-        return self.env_value("QJET_PROFILE") or self.user.get("profile") or None
+        """The profile chosen: QJET_PROFILE, else `profile` of the user's file, else the package's; None: the built-in
+        defaults."""
+        return self.env_value("QJET_PROFILE") or self.user.get("profile") or self.package_profile or None
 
     def table(self, name):
         if name in self.users:
@@ -415,6 +447,7 @@ class Config:
         """The settings of a profile (default: the chosen one) with the global settings and the environment."""
         name = profile if profile is not None else self.profile_name()
         layers = []  # (source, {key: value}, {env name: text})
+        layers.append(("package", {f"server.{k}": v for k, v in self.package.items()}, {}))
         layers.append(("global", {f"server.{k}": v for k, v in self.server.items()}, {}))
         if name:
             for pname, data, source in self.chain(name):
@@ -432,8 +465,11 @@ class Config:
             if s.env and s.key != "profile" and (text := self.env_value(s.env)) is not None:
                 envset[s.key] = text
                 values[s.key], sources[s.key] = s.from_env(text), "environment"
+        home = values.get("server.hf_home")
+        if home and sources["server.hf_home"] != "environment" and not os.path.isabs(os.path.expanduser(home)):
+            values["server.hf_home"] = home = os.path.normpath(os.path.join(self.path.parent, home))  # (the file's folder)
         weights = values.get("model.weights", BY_KEY["model.weights"].default)
-        fam = family_of(weights)
+        fam = family_of(weights, home)
         notes = []
         for s in SCHEMA:
             if s.key not in values:
@@ -442,7 +478,8 @@ class Config:
                 notes.append(f"{s.key}: only for {'Qwen4-35B-A3B' if s.family == QWEN4 else 'Qwen3.8-27B'} (ignored "
                              f"with {weights})")
         values["profile"], sources["profile"] = name, ("environment" if self.env_value("QJET_PROFILE") else
-                                                       "global" if name else "default")
+                                                       "global" if self.user.get("profile") else
+                                                       "package" if name else "default")
         return Resolved(name, fam, values, sources, raw, envset, notes)
 
 
@@ -479,14 +516,20 @@ class Resolved:
                 "env": self.raw_env}
 
 
-def family_of(weights):
-    """qwen4_moe for Qwen4-35B-A3B weights, else qwen3_5: from the model's config when it is downloaded, else the
-    name."""
+def family_of(weights, hf_home=None):
+    """qwen4_moe for Qwen4-35B-A3B weights, else qwen3_5: from the model's config when it is downloaded (in hf_home,
+    default: the one paths.py has), else the name."""
     try:
         sys.path.insert(0, str(ROOT / "reference"))
-        from qwen27b.paths import model_type
+        from qwen27b import paths
 
-        return QWEN4 if model_type(weights) == QWEN4 else "qwen3_5"
+        hub = paths.HF_HUB
+        try:
+            if hf_home:
+                paths.HF_HUB = pathlib.Path(hf_home) / "hub"
+            return QWEN4 if paths.model_type(weights) == QWEN4 else "qwen3_5"
+        finally:
+            paths.HF_HUB = hub
     except (FileNotFoundError, ValueError, ImportError, KeyError, OSError):
         return QWEN4 if re.search(r"qwen4", weights or "", re.I) else "qwen3_5"
 
@@ -518,7 +561,19 @@ class Environ:
             else:
                 self.environ[k] = v
         self.applied = {k: v for k, v in want.items() if v is not None}
+        paths = sys.modules.get("qwen27b.paths")  # (it reads HF_HOME at its import, which resolving may have done)
+        if paths is not None and self.environ is os.environ:
+            paths.HF_HUB = pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache/huggingface")) / "hub"
         return self.applied
+
+
+def apply_environ(environ=None):
+    """For the scripts the server starts or that run beside it (download_weights.py, plan.py): this process's
+    environment under the chosen profile, as the server has it. Returns the resolved settings."""
+    env = Environ(environ)
+    resolved = Config(environ=env.environ).resolve()
+    env.apply(resolved)
+    return resolved
 
 
 # ------------------------------------------------------------ writing the user's file
@@ -545,16 +600,31 @@ def toml_key(k):
 HEADER = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(#.*)?$")
 
 
+def header_keys(header):
+    """The keys of a table header's text (profiles."qwen3.8-27b".engine: profiles, qwen3.8-27b, engine)."""
+    try:
+        d = tomllib.loads(f"[{header}]\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    keys = []
+    while d:
+        k = next(iter(d))
+        keys.append(k)
+        d = d[k]
+    return keys
+
+
 def edit_text(text, table, key, value):
-    """The text with `key` of `table` ("": the top level) set to value (None: removed), keeping the other lines and
-    their comments."""
+    """The text with `key` of `table` (its keys, as a tuple; (): the top level) set to value (None: removed), keeping
+    the other lines and their comments."""
+    table = tuple(table)
     lines = text.splitlines()
     start, end = 0, len(lines)
     if table:
         start = None
         for i, line in enumerate(lines):
             m = HEADER.match(line)
-            if m and [p.strip().strip('"') for p in m.group(1).split(".")] == table.split("."):
+            if m and header_keys(m.group(1)) == list(table):
                 start = i + 1
                 break
     if start is not None:
@@ -577,7 +647,7 @@ def edit_text(text, table, key, value):
     if start is None:
         while lines and not lines[-1].strip():
             lines.pop()
-        lines += ([""] if lines else []) + [f"[{table}]", line]
+        lines += ([""] if lines else []) + [f"[{'.'.join(toml_key(k) for k in table)}]", line]
     else:
         at = end
         while at > start and not lines[at - 1].strip():
@@ -607,11 +677,11 @@ def set_value(path, key, value, profile=None):
             Config(environ={}, path=path).table(value)  # (exists)
         lines = text.splitlines()
         first = next((i for i, l in enumerate(lines) if HEADER.match(l)), len(lines))
-        new = edit_text("\n".join(lines[:first]) + "\n", "", "profile", value).rstrip("\n").splitlines()
+        new = edit_text("\n".join(lines[:first]) + "\n", (), "profile", value).rstrip("\n").splitlines()
         rest = lines[first:]
         text = "\n".join(new + ([""] if rest and new and new[-1].strip() else []) + rest) + "\n"
     elif s is not None and is_global(s):
-        text = edit_text(text, "server", s.name, value)
+        text = edit_text(text, ("server",), s.name, value)
     else:
         if not profile:
             raise ConfigError(f"{key}: a setting of a profile (--profile NAME)")
@@ -619,12 +689,12 @@ def set_value(path, key, value, profile=None):
         if profile not in (current.get("profiles") or {}):
             base = Config(environ={}, path=path).shipped
             if profile in base:
-                text = edit_text(text, f"profiles.{profile}", "extends", profile)
+                text = edit_text(text, ("profiles", profile), "extends", profile)
         if key in PROFILE_META:
-            text = edit_text(text, f"profiles.{profile}", key, value)
+            text = edit_text(text, ("profiles", profile), key, value)
         else:
             section, name = key.split(".", 1)
-            text = edit_text(text, f"profiles.{profile}.{section}", name, value)
+            text = edit_text(text, ("profiles", profile, section), name, value)
     try:
         tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -706,6 +776,65 @@ def migrate(variables):
     return "\n".join(lines)
 
 
+# ------------------------------------------------------------ by variable (the tray app)
+
+
+def adopt_legacy(path, legacy):
+    """Writes the user's file from a settings.ini of an older package when there is no user's file yet; whether it
+    did."""
+    path, legacy = pathlib.Path(path), pathlib.Path(legacy)
+    if path.exists() or not legacy.is_file():
+        return False
+    text = migrate(read_env_file(legacy))
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    Config(environ={}, path=tmp)  # (it reads)
+    os.replace(tmp, path)
+    return True
+
+
+def vars_answer(cfg, profile=None):
+    """The settings of a profile by variable, as the tray app shows them: {variable: {value (text, null: unset),
+    source, in_file}}, with the chosen profile and the profiles."""
+    r = cfg.resolve(profile)
+    out = {}
+    for s in SCHEMA:
+        if s.env:
+            src = r.sources[s.key]
+            value = r.values[s.key] if s.key != "profile" else r.profile
+            out[s.env] = {"value": s.to_env(value), "source": src, "global": is_global(s),
+                          "in_file": src == "global" or src.startswith("profile ")}
+    return {"file": str(cfg.path), "profile": r.profile, "chosen": cfg.profile_name(), "family": r.family,
+            "notes": r.notes, "profiles": cfg.profiles(), "vars": out}
+
+
+def set_vars(path, request):
+    """Writes {"profile": NAME, "vars": {VARIABLE: text or null}}: `profile` chosen in the file, the global settings in
+    [server], the others in that profile (default: the chosen one). Returns the keys written."""
+    path = pathlib.Path(path)
+    variables = dict(request.get("vars") or {})
+    name = request.get("profile") or variables.pop("QJET_PROFILE", None)
+    variables.pop("QJET_PROFILE", None)
+    values = {}
+    for var, text in variables.items():  # (all checked before anything is written)
+        s = BY_ENV.get(var)
+        if s is None:
+            raise ConfigError(f"unknown variable {var!r}")
+        values[s.key] = None if text is None or text == "" else s.check(s.from_env(str(text)), var)
+    written = []
+    if name and name != Config(path=path).user.get("profile"):
+        set_value(path, "profile", name)
+        written.append("profile")
+    target = name or Config(path=path).profile_name()
+    for key, value in values.items():
+        s = BY_KEY[key]
+        if not is_global(s) and not target:
+            raise ConfigError(f"{s.key}: a setting of a profile, and none is chosen")
+        set_value(path, s.key, value, None if is_global(s) else target)
+        written.append(s.key)
+    return written
+
+
 # ------------------------------------------------------------ documentation
 
 
@@ -756,6 +885,10 @@ def main(argv=None):
     p.add_argument("--unset", action="store_true")
     p = sub.add_parser("migrate")
     p.add_argument("file")
+    p = sub.add_parser("vars")
+    p.add_argument("--profile")
+    p.add_argument("--legacy", help="a settings.ini to make the user's file from when it does not exist")
+    sub.add_parser("set-vars")
     sub.add_parser("schema")
     a = ap.parse_args(argv)
     try:
@@ -764,6 +897,16 @@ def main(argv=None):
             return 0
         if a.cmd == "migrate":
             print(migrate(read_env_file(a.file)), end="")
+            return 0
+        if a.cmd == "set-vars":
+            path = pathlib.Path(a.config) if a.config else user_path()
+            written = set_vars(path, json.loads(os.environ.get("QJET_SET_REQUEST") or sys.stdin.read() or "{}"))
+            print(json.dumps({"ok": True, "file": str(path), "written": written}))
+            return 0
+        if a.cmd == "vars":
+            path = pathlib.Path(a.config) if a.config else user_path()
+            adopted = bool(a.legacy) and adopt_legacy(path, a.legacy)
+            print(json.dumps({**vars_answer(Config(path=path), a.profile), "adopted": adopted}))
             return 0
         if a.cmd == "set":
             path = pathlib.Path(a.config) if a.config else user_path()

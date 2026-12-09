@@ -248,8 +248,9 @@ container runs (WSL shuts an idle distro down, and Docker with it).
 
 ## Models and downloads
 
-`WEIGHTS` names the weights for both the download and the server. Put it in `.env` next to `compose.yaml` (in
-`settings.ini` for the Windows package) so that every later command uses it:
+`WEIGHTS` names the weights for both the download and the server. Put it in `.env` next to `compose.yaml` so that
+every later command uses it, or choose a [profile](docs/configuration.md#settings-files-and-profiles) that has them (the
+Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 
 | Model | `WEIGHTS` | Downloads (into `./hf`) | Size |
 | --- | --- | --- | ---: |
@@ -341,7 +342,7 @@ first in either case.
 
 Run `update.cmd` in the package's folder (from v0.3.1): it downloads the latest
 [release](https://github.com/mkyt/qjet/releases), checks its SHA-256, quits the tray app, replaces the program and
-starts the tray app again. `settings.ini`, the weights and the log stay ([docs/configuration.md](docs/configuration.md#updating):
+starts the tray app again. `qjet.toml`, the weights and the log stay ([docs/configuration.md](docs/configuration.md#updating):
 other versions, and by hand).
 
 ### From a version before v0.10.0
@@ -392,13 +393,13 @@ qjet-v0.10.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
 the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
-http://127.0.0.1:8000 and the browser opens its stats page. For another model, set `WEIGHTS` in `settings.ini`
-(copied from `settings.example.ini`, or **Settings** in the tray menu) to one of
-[Models and downloads](#models-and-downloads) before the start; its weights are downloaded then.
+http://127.0.0.1:8000 and the browser opens its stats page. For another model, choose its profile (`profile =
+"qwen4-35b"` in `qjet.toml`, copied from `qjet.example.toml`, or **Settings** in the tray menu) before the start; its
+weights are downloaded then. The `settings.ini` of an older package becomes `qjet.toml` at the first start.
 
-The package is portable: its settings (`settings.ini`), weights and log stay in its folder, so
+The package is portable: its settings (`qjet.toml`), weights and log stay in its folder, so
 it needs one you can write to. Versions before the tray app downloaded the weights to
-`%USERPROFILE%\.cache\huggingface`: set `HF_HOME` there in `settings.ini` to use them instead of downloading again
+`%USERPROFILE%\.cache\huggingface`: set `hf_home` there under `[server]` in `qjet.toml` to use them instead of downloading again
 ([docs/configuration.md](docs/configuration.md#windows-package)). Reading the weights from a Windows disk is also
 faster natively (about 5.8 GB/s against 2.6–2.8 GB/s from WSL2's `/mnt`).
 
@@ -472,8 +473,9 @@ bytes, which can end inside a character (its `token` then shows U+FFFD). Not for
 
 ## Configuration
 
-Settings are variables with the same names everywhere: in `.env` (or the shell) with Docker, in `settings.ini` in the
-Windows package. [How settings work](docs/configuration.md#how-settings-work) says where each one goes and what it takes
+Settings are in `qjet.toml` (global settings and [profiles](docs/configuration.md#settings-files-and-profiles), the
+same file with Docker and the Windows package), and each has a variable of the same meaning everywhere, which wins
+over the file: in `.env` (or the shell) with Docker. [How settings work](docs/configuration.md#how-settings-work) says where each one goes and what it takes
 to change it. The most useful ones:
 
 | Variable | Default | Meaning |
